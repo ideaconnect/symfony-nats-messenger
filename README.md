@@ -216,9 +216,11 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   as Symfony's own transports hand it on. In symfony mode Symfony's retry strategy and failure transport now see it, so
   a failure transport receives a copy of it; in nats mode it is TERMed. Before 8.1 nothing changes.
 - **Only a `MessageDecodingFailedException` of the serializer is a decode failure.** Any other exception propagates
-  and leaves the message for redelivery, where 5.9.x TERMed it. A custom serializer should throw a
-  `MessageDecodingFailedException` for a payload it cannot decode; `AbstractEnveloperSerializer` does so for every
-  failure of its decoder (see [Creating Custom Serializers](#creating-custom-serializers)).
+  and leaves the message for redelivery, where 5.9.x TERMed it; through FrameworkBundle, Messenger 8.1 and later
+  turn that exception into one too, for a message type that requires a signature (see
+  ["What `decode()` must throw"](#creating-custom-serializers) under Creating Custom Serializers). A custom
+  serializer should throw a `MessageDecodingFailedException` for a payload it cannot decode;
+  `AbstractEnveloperSerializer` does so for every failure of its decoder.
 - **Nats mode TERMs a failure Symfony marks as unrecoverable,** which ran on every delivery `max_deliver` allowed.
 - **New warnings,** through the transport's logger: a retry published without its delay, and at setup a nats-mode
   stream from which NATS deletes a message stopped at `max_deliver` (see [Logging](#logging)). A log alert on warnings
@@ -234,8 +236,10 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   decoded, and it was TERMed without its handler running. A warning of the decoder itself is still a decode failure
   (see [Creating Custom Serializers](#creating-custom-serializers)).
 - **An exception the application's error handler throws for such an error propagates from the transport,** with the
-  message left for redelivery after `ack_wait`, as for any exception of a serializer other than a decode failure.
-  Symfony's error handler throws a warning or notice that is not suppressed as an `ErrorException` in debug mode.
+  message left for redelivery after `ack_wait`, as for any exception of a serializer other than a decode failure
+  (see ["What `decode()` must throw"](#creating-custom-serializers) under Creating Custom Serializers for what that
+  costs, and how Messenger 8.1 and later narrow it through FrameworkBundle). Symfony's error handler throws a
+  warning or notice that is not suppressed as an `ErrorException` in debug mode.
 - **Client 2.30.1 or later.** The transport requires `idct/php-nats-jetstream-client` `^2.30.1`, which
   `composer update` installs (#131). With `reconnect: true` and a user allowed to pull but not to ask for consumer
   info, a pull's 503 from a server going away was an empty batch only once the client's reconnect was over: client
@@ -419,26 +423,48 @@ class MyCustomSerializer extends AbstractEnveloperSerializer
 
 > **Tested by:** `readmeCustomSerializerExample_EncodeDecode_RoundTrips`, `readmeCustomSerializerExample_DecodeInvalidBody_ThrowsException` - the exact code above is compiled and exercised via `ReadmeExampleSerializer` in the unit tests.
 
-**What `decode()` must throw.** What it throws decides what happens to the message: a `MessageDecodingFailedException`
-makes it one that cannot be decoded (see [Retry Handler Behavior](#retry-handler-behavior) below); any other
-exception leaves `get()` as it is thrown. With any other exception, nothing settles the message: `messenger:consume`
-stops with the exception, NATS delivers the message again after `ack_wait` to whichever worker pulls next, and that
-worker stops too, for ever without `max_deliver`. From Symfony Messenger 8.1.12 on, with `batching` above 1, the
-other messages of that pull are not handled either and come back too. Messenger 8.2's `cooldown_strategy` does not
-catch it, since it takes only a `TransportException` of `get()`. This is what Symfony's Doctrine, Redis and AMQP
-transports do: it lets a fault that passes (a schema registry or a key service that is away) leave a good message
-for later. A serializer that extends `AbstractEnveloperSerializer` gets a `MessageDecodingFailedException` for every
-exception `deserialize()` throws, with that exception as its previous one, so a fault that passes is a decode
+**What `decode()` must throw.** What decides is the serializer the transport gets, not only what `decode()` throws.
+Through FrameworkBundle, Symfony Messenger 8.1 and later put a `SigningSerializer` around every transport
+serializer whenever a message type requires a signature, as Symfony's own handlers of `RedispatchMessage`,
+`RunCommandMessage` and `RunProcessMessage` do
+([wiring in `MessengerBundle`](https://github.com/symfony/messenger/blob/v8.2.0/MessengerBundle.php#L677-L682),
+removed only when no message type requires one
+([`MessengerPass`](https://github.com/symfony/messenger/blob/v8.2.0/DependencyInjection/MessengerPass.php#L263-L271));
+on 8.1.12 [`MessengerPass`](https://github.com/symfony/messenger/blob/v8.1.12/DependencyInjection/MessengerPass.php#L200-L211)
+decorates every transport serializer). That wrapper turns any exception of `decode()` into a
+`MessageDecodingFailedException`
+([thrown from 8.1.11 on](https://github.com/symfony/messenger/blob/v8.1.11/Transport/Serialization/SigningSerializer.php#L129-L131),
+[returned as the decoding failure before that, by reading](https://github.com/symfony/messenger/blob/v8.1.9/Transport/Serialization/SigningSerializer.php#L127-L128),
+for 8.1.0 to 8.1.10, neither measured here), so the serializer it wraps never meets any other exception: the
+message is one that cannot be decoded (see
+[what makes a message one that cannot be decoded](#retry-handler-behavior) below), and the worker runs on. A fault
+that passes (a schema registry or a key service that is away) costs the message unless a failure transport keeps
+it, measured without one on Messenger 8.1.12 and 8.2.0.
+
+Before Symfony Messenger 8.1
+([which only catches a signature failure](https://github.com/symfony/messenger/blob/v7.4.24/Transport/Serialization/SigningSerializer.php#L109-L111)),
+and for a transport built without the bundle, as `serializer-exception.php` builds it, what `decode()` throws
+decides: a `MessageDecodingFailedException` makes it one that cannot be decoded; any other exception leaves `get()`
+as it is thrown. With any other exception, nothing settles the message: `messenger:consume` stops with the
+exception, NATS delivers the message again after `ack_wait` to whichever worker pulls next, and that worker stops
+too, for ever without `max_deliver`. From Symfony Messenger 8.1.12 on, with `batching` above 1 and no bundle
+wrapper in the way, the other messages of that pull are not handled either and come back too. Messenger 8.2's
+`cooldown_strategy` does not catch it either way, since it takes only a `TransportException` of `get()`.
+
+On every release, throw a `MessageDecodingFailedException` for a payload the serializer cannot read: this is what
+Symfony's Doctrine, Redis and AMQP transports do with their own decoders, and it lets a fault that passes leave a
+good message for later. A serializer that extends `AbstractEnveloperSerializer` gets a `MessageDecodingFailedException`
+for every exception `deserialize()` throws, with that exception as its previous one, so a fault that passes is a decode
 failure there too, as it is in Symfony's own serializers. A serializer that has to tell the two apart implements
 Symfony's `SerializerInterface` itself: it throws a `MessageDecodingFailedException` for a payload it cannot read,
 and lets an exception about its own services through. `max_deliver` bounds the redeliveries: after that many
 deliveries NATS stops delivering the message and publishes
 `$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.<stream>.<consumer>`, whose payload names the stream sequence
 (`stream_seq`) and the deliveries. Whether the message stays in the stream depends on the stream (see
-[Retry Handler Behavior](#retry-handler-behavior) below). With `retry_via: nak`, keep `max_deliver` above
-`max_retries + 1` (see [Retry Handler Behavior](#retry-handler-behavior) below).
+[what the stream keeps after `max_deliver`](#retry-handler-behavior) below). With `retry_via: nak`, keep
+`max_deliver` above `max_retries + 1` (see [`retry_via: nak`'s own `max_deliver`](#retry-handler-behavior) below).
 
-> **Tested by:** `testAnErrorOfTheSerializerOtherThanADecodingFailurePropagatesWithTheMessageUnsettled`, `testTheWorkerReadingTheWholePullFirstLeavesNoMessageHandledWhenTheSecondsDecodeFails`, `decode_WhoseDeserializeThrows_ThrowsMessageDecodingFailedWithTheCause`, the Behat scenarios `An exception of the serializer other than a decoding failure leaves the message to come back every ack_wait, and stops a worker each time` and `An exception of the serializer other than a decoding failure stops redelivery at max_deliver` (`nats_term.feature`), the example `serializer-exception.php`.
+> **Tested by:** `testAnErrorOfTheSerializerOtherThanADecodingFailurePropagatesWithTheMessageUnsettled`, `testTheWorkerReadingTheWholePullFirstLeavesNoMessageHandledWhenTheSecondsDecodeFails`, `decode_WhoseDeserializeThrows_ThrowsMessageDecodingFailedWithTheCause`, the Behat scenarios `An exception of the serializer other than a decoding failure is handled as this Symfony Messenger release handles it` and `An exception of the serializer other than a decoding failure is handled as this Symfony Messenger release handles it, with max_deliver: 1` (`nats_term.feature`), the example `serializer-exception.php`.
 
 **Which warnings make a message one that cannot be decoded.** `decode()` turns into a `MessageDecodingFailedException`
 an exception `deserialize()` throws, and a warning or notice the decoder raises itself, whatever the application's
@@ -456,8 +482,9 @@ that is an object of its own, which `deserialize()` calls, counts as the applica
 PHP gives the error handler there was back without the error levels it was set for, so it is called for every level: a
 handler set with `set_error_handler($handler, E_WARNING)` is called for an `E_USER_NOTICE` too, and should check the
 type it gets. An exception it throws propagates from `decode()` as it is, not as a decode failure, so the transport
-leaves the message for redelivery after `ack_wait`, as for any other exception of a serializer, and the worker stops.
-Symfony's error handler throws a warning or notice that is not suppressed as an `ErrorException` in debug mode.
+leaves the message for redelivery after `ack_wait`, as for any other exception of a serializer, and the worker stops
+(see ["What `decode()` must throw"](#creating-custom-serializers) above). Symfony's error handler throws a warning
+or notice that is not suppressed as an `ErrorException` in debug mode.
 
 > **Tested by:** `readmeCustomSerializerExample_OfAMessageWhoseRestoreRaisesAnError_DecodesAndPassesTheErrorOn`, `readmeCustomSerializerExample_OfAMessageWhoseClassAnAutoloaderLoadsWithAWarning_DecodesAndPassesTheWarningOn`, `decode_OfAPayloadWithATrailingByte_ThrowsMessageDecodingFailedWhereverUnserializeIsCalled`, `decode_OfAPayloadCutShort_ThrowsMessageDecodingFailedWhereverUnserializeIsCalled`, `decode_OfAMessageWhoseClassAClosureOfDeserializeLoads_DecodesAndPassesTheWarningOn`, `decode_WhoseInheritedDeserializeRaisesANotice_ThrowsMessageDecodingFailed`, `decode_WhoseCodecHelperRaisesAWarningItself_PassesItOnAndDecodes`, `decode_WhoseErrorHandlerThereWasThrows_PropagatesItsExceptionAsItIs`, `decode_WhoseErrorHandlerThereWasLeavesTheErrorToPhp_DecodesAndPhpRecordsIt`, `decode_OfAPayloadIgbinaryCannotRead_ThrowsMessageDecodingFailedWithItsWarning`, `testAMessageWhoseWakeupRaisesASuppressedWarningIsHandledAndAcknowledgedOnce`, `testAnExceptionOfTheApplicationsErrorHandlerPropagatesFromGetWithTheMessageUnsettled`, the Behat scenarios `A message whose __wakeup raises a suppressed warning is handled and acknowledged in nats mode` and `A message whose __wakeup raises a suppressed warning is handled and acknowledged in symfony mode`.
 
@@ -975,12 +1002,13 @@ application's error handler instead, and the message decodes (see
   it fails as a missing handler and goes through the retry strategy.
 - **Before 8.1** the transport TERMs it, since a redelivery cannot decode it either, and throws the decode error,
   which stops the worker that pulled it, as Symfony's own transports do. The next worker does not get it.
-- **Any other exception of the serializer** propagates, and the message is left for redelivery after `ack_wait` (5.10.0):
-  a serializer whose store or service failed for a moment may decode it then. Up to 5.9.x the transport took any
-  exception for a decode failure and TERMed the message. From Symfony Messenger 8.1.12 on, with `batching` above 1,
-  the messages of the same pull decoded before the failing one are not handled either, and are left for redelivery
-  the same way (see [Batching Explained](#batching-explained)). What to throw a custom serializer's own exception as,
-  and what it costs until `max_deliver` stops it, is "What `decode()` must throw" under
+- **Any other exception of the serializer** propagates, and the message is left for redelivery after `ack_wait` (5.10.0),
+  before Symfony Messenger 8.1 and for a transport built without FrameworkBundle: a serializer whose store or
+  service failed for a moment may decode it then. Up to 5.9.x the transport took any exception for a decode
+  failure and TERMed the message. From Symfony Messenger 8.1.12 on, with `batching` above 1, the messages of the
+  same pull decoded before the failing one are not handled either, and are left for redelivery the same way (see
+  [Batching Explained](#batching-explained)). What to throw a custom serializer's own exception as, and what it
+  costs until `max_deliver` stops it, is "What `decode()` must throw" under
   [Creating Custom Serializers](#creating-custom-serializers) above.
 
 In symfony mode, `retry_via` chooses how a retry Symfony decides on reaches NATS: as a copy (the default) or as a

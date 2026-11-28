@@ -131,11 +131,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   8.2; run against `symfony/messenger` 8.2.0-RC1.
 - **Two Behat scenarios and the example `serializer-exception.php` pin what an exception of the serializer other
   than a `MessageDecodingFailedException` costs** (#126), through a serializer whose `decode()` always throws a
-  `\RuntimeException`: without `max_deliver`, it comes back every `ack_wait` and stops a worker each time, the
-  same in `retry_handler: symfony` and `nats`; with `max_deliver: 1` and two consumers, the first stops on the
-  exception and the second finds nothing to deliver once its own pull makes NATS publish `MAX_DELIVERIES` for the
-  first delivery. The functional app gains `App\Serializer\ErrorSerializer` (encodes through Symfony's
-  `PhpSerializer`, always throws from `decode()`), registered by its class name like every service under `src/`.
+  `\RuntimeException`. What settles it depends on the installed Symfony Messenger release: from 8.1 on,
+  FrameworkBundle's `SigningSerializer` wraps the transport's serializer whenever a message type requires a
+  signature, so the first consumer settles it as a decoding failure, with one delivery, one `MSG_TERMINATED` and
+  no `MAX_DELIVERIES`, and the second, which never meets it, runs to its time limit too, with or without
+  `max_deliver`. Before 8.1, and for a transport built without the bundle: without `max_deliver` it comes back
+  every `ack_wait` and stops a worker each time, the same in `retry_handler: symfony` and `nats`; with
+  `max_deliver: 1` and two consumers, the first stops on the exception and the second runs to its time limit, with
+  NATS publishing `MAX_DELIVERIES` once the delivery's `ack_wait` expires, with nobody pulling. The functional app
+  gains `App\Serializer\ErrorSerializer` (encodes through Symfony's `PhpSerializer`, always throws from
+  `decode()`), registered by its class name like every service under `src/`.
 - **Two new unit tests pin what Symfony Messenger 8.1.12 changed in its `Worker`** (#140):
   `testTheWorkerReadingTheWholePullFirstLeavesNoMessageHandledWhenTheSecondsDecodeFails` (a pull of two messages,
   the second's decode throwing a plain exception: before 8.1.12 the first message is handled and acknowledged
@@ -165,9 +170,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   messages of the same pull decoded before the failing one are not handled either, and are left for redelivery the
   same way (#140).
 - **README, "Creating Custom Serializers"**: a new paragraph, "What `decode()` must throw", on what decides
-  whether a message is one that cannot be decoded or an exception that leaves it for redelivery, what each costs,
-  and how `AbstractEnveloperSerializer` and Symfony's `SerializerInterface` tell the two apart; one sentence added
-  to "Any other exception of the serializer" that links back to it (#126).
+  whether a message is one that cannot be decoded or an exception that leaves it for redelivery, per Symfony
+  Messenger release (through FrameworkBundle, 8.1 and later wrap every transport serializer that needs a signature
+  into one that always throws `MessageDecodingFailedException`; before 8.1, and for a transport built without the
+  bundle, what `decode()` throws decides), what each costs, and how `AbstractEnveloperSerializer` and Symfony's
+  `SerializerInterface` tell the two apart; one clause each added to "Upgrading from 5.9.1", "Upgrading from
+  5.10.0", "Which warnings make a message one that cannot be decoded" and `docs/symfony_retry_via.md`'s "A message
+  that cannot be decoded" linking back to it, and one sentence added to "Any other exception of the serializer"
+  (#126).
+- **`examples/serializer-exception.php`**: one sentence that it builds the transport directly, without
+  FrameworkBundle, so the `SigningSerializer` wrapper above never applies to it (#126).
 - **README, "Batching Explained"**: one sentence that from Messenger 8.1.12 on the Worker reads the whole pull
   before it handles the first message, linking to the paragraph above (#140).
 - **`docs/TESTS.md` and `docs/PROJECT_MEMORY.md`** updated for the tests and the Worker behavior above (#140).

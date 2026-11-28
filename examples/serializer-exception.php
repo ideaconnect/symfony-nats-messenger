@@ -5,7 +5,9 @@
  * Custom Serializers" describes: nothing settles the message, so it comes back after ack_wait to whichever get()
  * call runs next, which throws again, for ever without max_deliver. The serializer here encodes through Symfony's
  * PhpSerializer and always throws a \RuntimeException from decode(), as a schema registry or another service a
- * real decoder depends on being away would.
+ * real decoder depends on being away would. Built directly, without FrameworkBundle: the SigningSerializer
+ * wrapper Messenger 8.1 and later put around a bundle's serializer for a message type requiring a signature never
+ * applies here.
  *
  * (a) Without max_deliver: two get() calls an ack_wait apart each throw the exception, and the delivery is left
  *     pending acknowledgement.
@@ -42,7 +44,7 @@ $errorSerializer = new class () implements SerializerInterface {
 };
 
 /** @return list<?Throwable> what each get() call threw, null when it returned nothing */
-$pullFor = static function (NatsTransport $transport, float $seconds) use (&$pullFor): array {
+$pullFor = static function (NatsTransport $transport, float $seconds): array {
     $thrown = [];
     $deadline = microtime(true) + $seconds;
     while (microtime(true) < $deadline) {
