@@ -94,13 +94,15 @@ examples/                                       # Runnable scripts, one per beha
 ├── _bootstrap.php                              # shared setup: autoloader, server, stream, test cluster and docker helpers
 ├── _retry_via.php                              # shared by the retry-via-* examples and nats-retry-backoff: Symfony's Worker
                                                 # with its retry and failure-transport listeners, and a record of one run
+├── _signing-service.php                        # the process that holds the seed: used by external-signer and by the signer
+                                                # scenarios of nats_nkey.feature and nats_jwt.feature
 └── *.php                                       # send-and-consume, duplicate-protection, nats-retry, request-timeout, keepalive,
                                                 # connection-checks, jwt-login, nkey-login, token-login, reconnect, cluster-failover,
                                                 # handler-failing-during-failover, handler-succeeding-during-failover,
                                                 # stream-placement, delayed-messages, retry-via-nak, retry-via-nak-edge-cases,
                                                 # retry-via-nak-past-max-deliver, retry-via-nak-server-behaviour,
                                                 # retry-via-nak-across-a-restart, retry-via-copy-or-nak,
-                                                # nats-retry-several-handlers, retry-via-copy, nats-retry-backoff
+                                                # nats-retry-several-handlers, retry-via-copy, nats-retry-backoff, external-signer
 
 scripts/
 ├── run-examples.sh                             # runs examples/*.php, strict mode for CI
