@@ -16,10 +16,10 @@ use InvalidArgumentException;
  *
  * For each CONNECT the client asks for the JWT ({@see jwt()}, its jwtProvider) and then signs the server's nonce
  * ({@see sign()}, its nonce signer). Both come from one read of the file: the JWT goes to the client, and the seed waits
- * for the sign() that follows and is dropped there. A second read for the seed could meet a file replaced in between
- * and sign the first user's JWT with the second user's seed, which the server refuses with a bare Authorization
- * Violation. A file that is missing or cannot be used fails that connection; nothing of an earlier read is kept to fall
- * back on.
+ * for the sign() that follows and is dropped there, or, when the connect fails before it signs (a server that sends no
+ * nonce), until a later connect reads the file. A second read for the seed could meet a file replaced in between and
+ * sign the first user's JWT with the second user's seed, which the server refuses with a bare Authorization Violation.
+ * A file that is missing or cannot be used fails that connection; nothing of an earlier read is used to fall back on.
  *
  * What this class keeps is a reference, which it drops. It does not overwrite memory: PHP copies strings as it parses
  * and trims them, so overwriting one copy would leave the others, and nothing here is a promise about the process's
@@ -34,7 +34,10 @@ final class CredentialsFile implements NonceSignerInterface
     /** What a JWT looks like: three base64url parts separated by dots, as the jwt option requires. */
     private const JWT_PATTERN = '/^[\w-]+\.[\w-]+\.[\w-]+$/';
 
-    /** The seed of the latest read, kept for the sign() that follows it, and null after that. */
+    /**
+     * The seed of the latest read, kept for the sign() that follows it, and null after that. A connect that fails before
+     * it signs leaves it here until a later jwt() replaces it.
+     */
     private ?string $seedOfTheLatestRead = null;
 
     private function __construct(public readonly string $path)

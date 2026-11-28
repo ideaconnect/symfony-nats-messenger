@@ -838,9 +838,10 @@ framework:
   logs in with the new JWT, without a restart or a redeploy.
 - Each connect takes the JWT and the seed that signs the server's nonce from one read of the file, so a file replaced in
   between cannot pair one user's JWT with another user's seed. The transport holds on to that seed only until that
-  signature, and it does not fall back on an earlier read: a file that is missing or cannot be used at a connect fails
-  that connection, with an error that names `creds_file` and the path, never the file's text. This says what the
-  transport keeps, not what PHP's memory holds: the process can read the file, so treat it as holding the seed.
+  signature, or, when the connect fails before it signs (a server that sends no nonce), until a later connect reads the
+  file. It does not fall back on an earlier read: a file that is missing or cannot be used at a connect fails that
+  connection, with an error that names `creds_file` and the path, never the file's text. This says what the transport
+  keeps, not what PHP's memory holds: the process can read the file, so treat it as holding the seed.
 - At the JWT's expiry the server sends `User Authentication Expired` and closes the connection. A running worker then
   goes on while the file holds a JWT that has not expired (no `exp` claim, or one later than now): the pull the expiry
   ended reads as an empty batch, the next operation checks the connection first, and the next connection logs in with
