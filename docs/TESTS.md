@@ -682,7 +682,7 @@ does not survive it.
 Mutation testing is configured via [Infection](https://infection.github.io/) (`infection.json5`) and run
 with `composer test:mutation`. It enforces a minimum MSI of 90% and a minimum covered MSI of 95%; CI runs it
 on the PHP 8.5 job and daily (`.github/workflows/mutation.yml`). The suite scores 98.6% MSI and covered
-MSI: 1879 of 1906 mutants killed, none timed out, with 100% mutation code coverage.
+MSI: 1958 of 1986 mutants killed, none timed out, with 100% mutation code coverage.
 
 Scores reported before, 100% among them, were not real. Infection runs each mutant in a PHPUnit process
 whose bootstrap puts its include interceptor on `file://`; the interceptor dropped the wrapper BypassFinals
@@ -711,9 +711,9 @@ mutation step fails.
 
 ### Surviving mutants
 
-Of the 27 mutants that survive:
+Of the 28 mutants that survive:
 
-- **21 are equivalent**: no input makes them behave differently.
+- **22 are equivalent**: no input makes them behave differently.
 - **2 make no difference with the real client**: its acknowledgement calls do not read the `sid` of the
   message `buildAckMessage()` gives them. A test could kill them only by asserting on the `sid` its client
   double receives, which would pin a detail rather than behaviour.
@@ -738,7 +738,7 @@ Of the 27 mutants that survive:
 | `requiredString()`: `&&` instead of `\|\|` | `parseDsn()` already requires a host, and `parse_url()` never gives an empty one |
 | `resolveNkeySigner()`: `\Error` removed from the catch, and `\|\|` for either `&&` of the condition on the seed advice (3 mutants) | Between them `testADisabledSodiumFunctionIsRefusedWhenTheTransportIsBuiltWithoutChainingTheError` and `testAFailureInsideSodiumIsRefusedWithoutSayingWhatASeedLooksLike` fail on each, but they run in a child process, which the mutant does not reach |
 | `CredentialsFile::signerFor()`: `\Error` removed from the catch | `testADisabledSodiumFunctionIsRefusedWhenBuiltWithoutChainingTheError` (in `CredsFileOptionTest`) fails on it, but it runs in a child process, which the mutant does not reach |
-| `build()`: the client's nonce signer `$nkeySigner ?? $credentialsFile` instead of `$credentialsFile ?? $nkeySigner` | The builder refuses `creds_file` next to `nkey_seed`, so at most one of the two is set |
+| `build()`: the client's nonce signer `$nkeySigner ?? $credentialsFile` instead of `$credentialsFile ?? $nkeySigner` | The builder refuses `creds_file` next to `nkey_seed` and `nonce_signer`, the two sources of `$nkeySigner`, so at most one of the two is set |
 | `raisedByTheDecoder()`: the walk out of the call stack stopped by the `deserializeOrFail()` of any serializer, not only this one's | The nearest `deserializeOrFail()` is that of the decode whose handler PHP calls. The handler of a decode further out runs only when that one hands it an error, and then the frame running is the other serializer's handler, which neither form takes for this serializer's code, while a parser call on the stack lies at the same depth or deeper, which neither takes for the decoder |
 | `IDCTNatsMessengerBundle::build()`: `parent::build()` removed | The `build()` of Symfony's `AbstractBundle` is empty, in HttpKernel 7.4 and in DependencyInjection 8.2; the call keeps whatever a later release adds there |
 
