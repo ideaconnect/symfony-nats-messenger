@@ -9,12 +9,14 @@ use IDCT\NatsMessenger\Options\CredentialsFile;
 use IDCT\NatsMessenger\Options\NatsTransportConfiguration;
 use IDCT\NatsMessenger\Options\NatsTransportConfigurationBuilder;
 use IDCT\NatsMessenger\Tests\Support\PhpProcess;
+use IDCT\NatsMessenger\Tests\Support\RecordingNonceSigner;
 use IDCT\NatsMessenger\Tests\Support\TestCredsFiles;
 use IDCT\NatsMessenger\Tests\Support\TestNkeys;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\DependencyInjection\ServiceLocator;
 use Throwable;
 
 /**
@@ -28,6 +30,9 @@ use Throwable;
 final class CredsFileOptionTest extends TestCase
 {
     private const DSN = 'nats://localhost:4222/test-stream/test-topic';
+
+    /** The id of the signer service nonce_signer names in the cases that give one. */
+    private const SIGNER = 'app.nonce_signer';
 
     private TestCredsFiles $files;
 
@@ -133,16 +138,24 @@ final class CredsFileOptionTest extends TestCase
         yield 'jwt' => [self::DSN, ['jwt' => 'a.user.jwt']];
         yield 'nkey' => [self::DSN, ['nkey' => 'UAPUBLICKEY']];
         yield 'nkey_seed' => [self::DSN, ['nkey_seed' => 'SEED']];
+        yield 'nonce_signer' => [self::DSN, ['nonce_signer' => self::SIGNER]];
+        yield 'nonce_signer with nkey' => [self::DSN, ['nonce_signer' => self::SIGNER, 'nkey' => 'UAPUBLICKEY']];
+        yield 'nonce_signer with jwt' => [self::DSN, ['nonce_signer' => self::SIGNER, 'jwt' => 'a.user.jwt']];
         yield 'a username option' => [self::DSN, ['username' => 'admin']];
         yield 'a password option' => [self::DSN, ['password' => 'a-password']];
         yield 'a token option' => [self::DSN, ['token' => 'a-token']];
         yield 'a user in the DSN' => ['nats://admin:a-password@localhost:4222/test-stream/test-topic', []];
         yield 'a token in the DSN query' => [self::DSN . '?token=a-token', []];
         yield 'a jwt in the DSN query' => [self::DSN . '?jwt=a.user.jwt', []];
+        yield 'nonce_signer in the DSN query' => [self::DSN . '?nonce_signer=' . self::SIGNER, []];
+        yield 'nonce_signer with nkey in the DSN query' => [self::DSN . '?nonce_signer=' . self::SIGNER . '&nkey=UAPUBLICKEY', []];
     }
 
     /**
      * The file holds the whole login. Another credential would contradict it, or go to the server next to its JWT.
+     *
+     * The transport is built with a locator that holds the signer nonce_signer names, so that the refusal is creds_file's
+     * own and not the one of a name no locator has. The signer is never asked to sign.
      *
      * @param array<string, mixed> $options
      */
@@ -152,15 +165,22 @@ final class CredsFileOptionTest extends TestCase
         if (($options['nkey_seed'] ?? null) === 'SEED') {
             $options['nkey_seed'] = TestNkeys::seed();
         }
+        $signer = new RecordingNonceSigner();
+        $nonceSigners = new ServiceLocator([self::SIGNER => static fn (): RecordingNonceSigner => $signer]);
 
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage(
-            'The creds_file option cannot be combined with jwt, nkey, nkey_seed, a username, a password or a token, from the '
-            . 'DSN or the options: the file holds the user\'s JWT and seed, and the transport logs in with those alone. Remove '
-            . 'the others, or remove creds_file.'
-        );
+        try {
+            (new NatsTransportConfigurationBuilder())->build($dsn, $options + ['creds_file' => $this->files->write()], null, $nonceSigners);
+            self::fail('The credentials were accepted next to the file.');
+        } catch (InvalidArgumentException $refused) {
+            self::assertSame(
+                'The creds_file option cannot be combined with jwt, nkey, nkey_seed, nonce_signer, a username, a password or a '
+                . 'token, from the DSN or the options: the file holds the user\'s JWT and seed, and the transport logs in with '
+                . 'those alone. Remove the others, or remove creds_file.',
+                $refused->getMessage(),
+            );
+        }
 
-        (new NatsTransportConfigurationBuilder())->build($dsn, $options + ['creds_file' => $this->files->write()]);
+        self::assertSame([], $signer->nonces);
     }
 
     /**

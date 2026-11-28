@@ -1098,12 +1098,14 @@ final class NatsTransportConfigurationBuilder
      * Only null means "no signer", as for nkey_seed. A signer needs nkey or jwt: the client signs the nonce only for one of
      * those two logins, and with neither it would send no credentials at all, so the connection would log in as the
      * server's no_auth_user or anonymously. A seed next to it would be a second signer, which is refused here, as only one
-     * of them reaches the checks after this.
+     * of them reaches the checks after this. Next to creds_file the check for nkey or jwt is left out: the file holds the
+     * login, and resolveCredentialsFile() refuses the signer next to it with its own message.
      *
      * @param array<string, mixed> $configuration Merged option map
      *
-     * @throws InvalidArgumentException When the option is not a non-empty string, comes with nkey_seed or with neither nkey
-     *                                  nor jwt, or names no service that implements NonceSignerInterface.
+     * @throws InvalidArgumentException When the option is not a non-empty string, comes with nkey_seed or, without
+     *                                  creds_file, with neither nkey nor jwt, or names no service that implements
+     *                                  NonceSignerInterface.
      */
     private function resolveNonceSigner(#[\SensitiveParameter] array $configuration, ?ContainerInterface $nonceSigners): ?NonceSignerInterface
     {
@@ -1123,7 +1125,9 @@ final class NatsTransportConfigurationBuilder
             throw new InvalidArgumentException(self::NONCE_SIGNER_STANDS_ALONE);
         }
 
-        if ($this->toNullableString($configuration[TransportOption::NKEY->value]) === null
+        // The check for nkey or jwt is left out next to creds_file (see above).
+        if ($configuration[TransportOption::CREDS_FILE->value] === null
+            && $this->toNullableString($configuration[TransportOption::NKEY->value]) === null
             && $this->toNullableString($configuration[TransportOption::JWT->value]) === null
         ) {
             throw new InvalidArgumentException(
@@ -1269,8 +1273,9 @@ final class NatsTransportConfigurationBuilder
      * a path that can never log in fails when the transport is built, and nothing of what was read is kept. A file
      * replaced later is read again at the next connect.
      *
-     * The file holds the whole login, so no other credential may come with it, from the DSN or the options: a jwt, nkey
-     * or nkey_seed would contradict it, and a username, password or token would go to the server next to the JWT.
+     * The file holds the whole login, so no other credential may come with it, from the DSN or the options: a jwt, nkey,
+     * nkey_seed or nonce_signer would contradict it, and a username, password or token would go to the server next to the
+     * JWT. The signer is nkey_seed's or nonce_signer's, whichever was given: only whether there is one matters here.
      *
      * @param array<string, mixed> $configuration Merged option map
      *
@@ -1301,9 +1306,9 @@ final class NatsTransportConfigurationBuilder
             || $this->toNullableString($configuration[TransportOption::NKEY->value]) !== null;
         if ($others) {
             throw new InvalidArgumentException(
-                'The creds_file option cannot be combined with jwt, nkey, nkey_seed, a username, a password or a token, from '
-                . 'the DSN or the options: the file holds the user\'s JWT and seed, and the transport logs in with those '
-                . 'alone. Remove the others, or remove creds_file.'
+                'The creds_file option cannot be combined with jwt, nkey, nkey_seed, nonce_signer, a username, a password or '
+                . 'a token, from the DSN or the options: the file holds the user\'s JWT and seed, and the transport logs in '
+                . 'with those alone. Remove the others, or remove creds_file.'
             );
         }
 
