@@ -217,7 +217,7 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   a failure transport receives a copy of it; in nats mode it is TERMed. Before 8.1 nothing changes.
 - **Only a `MessageDecodingFailedException` of the serializer is a decode failure.** Any other exception propagates
   and leaves the message for redelivery, where 5.9.x TERMed it; through FrameworkBundle, Messenger 8.1 and later
-  turn that exception into one too, for a message type that requires a signature (see
+  turn that exception into one too, whenever a message type requires a signature (see
   ["What `decode()` must throw"](#creating-custom-serializers) under Creating Custom Serializers). A custom
   serializer should throw a `MessageDecodingFailedException` for a payload it cannot decode;
   `AbstractEnveloperSerializer` does so for every failure of its decoder.
@@ -483,8 +483,9 @@ PHP gives the error handler there was back without the error levels it was set f
 handler set with `set_error_handler($handler, E_WARNING)` is called for an `E_USER_NOTICE` too, and should check the
 type it gets. An exception it throws propagates from `decode()` as it is, not as a decode failure, so the transport
 leaves the message for redelivery after `ack_wait`, as for any other exception of a serializer, and the worker stops
-(see ["What `decode()` must throw"](#creating-custom-serializers) above). Symfony's error handler throws a warning
-or notice that is not suppressed as an `ErrorException` in debug mode.
+(see ["What `decode()` must throw"](#creating-custom-serializers) above for what that costs, and how Messenger 8.1
+and later narrow it through FrameworkBundle). Symfony's error handler throws a warning or notice that is not
+suppressed as an `ErrorException` in debug mode.
 
 > **Tested by:** `readmeCustomSerializerExample_OfAMessageWhoseRestoreRaisesAnError_DecodesAndPassesTheErrorOn`, `readmeCustomSerializerExample_OfAMessageWhoseClassAnAutoloaderLoadsWithAWarning_DecodesAndPassesTheWarningOn`, `decode_OfAPayloadWithATrailingByte_ThrowsMessageDecodingFailedWhereverUnserializeIsCalled`, `decode_OfAPayloadCutShort_ThrowsMessageDecodingFailedWhereverUnserializeIsCalled`, `decode_OfAMessageWhoseClassAClosureOfDeserializeLoads_DecodesAndPassesTheWarningOn`, `decode_WhoseInheritedDeserializeRaisesANotice_ThrowsMessageDecodingFailed`, `decode_WhoseCodecHelperRaisesAWarningItself_PassesItOnAndDecodes`, `decode_WhoseErrorHandlerThereWasThrows_PropagatesItsExceptionAsItIs`, `decode_WhoseErrorHandlerThereWasLeavesTheErrorToPhp_DecodesAndPhpRecordsIt`, `decode_OfAPayloadIgbinaryCannotRead_ThrowsMessageDecodingFailedWithItsWarning`, `testAMessageWhoseWakeupRaisesASuppressedWarningIsHandledAndAcknowledgedOnce`, `testAnExceptionOfTheApplicationsErrorHandlerPropagatesFromGetWithTheMessageUnsettled`, the Behat scenarios `A message whose __wakeup raises a suppressed warning is handled and acknowledged in nats mode` and `A message whose __wakeup raises a suppressed warning is handled and acknowledged in symfony mode`.
 

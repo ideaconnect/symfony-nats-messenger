@@ -1091,8 +1091,7 @@ class NatsSetupContext implements Context
      * as this Symfony Messenger release does (#126): from 8.1 on, through FrameworkBundle's SigningSerializer
      * wrapper {@see messengerWrapsTheSerializersExceptionAsADecodingFailure()}, the first consumer settles it as a
      * decoding failure and runs to its time limit, and the second, which never meets it (the message is already
-     * settled), does too. Before 8.1, and for a transport built without the bundle, nothing settles it, and both
-     * consumers stop on it.
+     * settled), does too. Before 8.1, nothing settles it, and both consumers stop on it.
      */
     #[Then('both consumers\' exit codes should match what this Symfony Messenger release does with the serializer\'s exception')]
     public function bothConsumersExitCodesShouldMatchWhatThisSymfonyMessengerReleaseDoesWithTheSerializersException(): void
@@ -1136,9 +1135,9 @@ class NatsSetupContext implements Context
      * exception as this Symfony Messenger release does, with max_deliver: 1 (#126): from 8.1 on, through
      * FrameworkBundle's SigningSerializer wrapper
      * {@see messengerWrapsTheSerializersExceptionAsADecodingFailure()}, the first consumer settles it as a decoding
-     * failure with one delivery, and the second, which never meets it, runs to its time limit too. Before 8.1, and
-     * for a transport built without the bundle, the first stops on the exception and the second, finding nothing
-     * left to deliver once NATS stopped redelivering at max_deliver, runs to its time limit.
+     * failure with one delivery, and the second, which never meets it, runs to its time limit too. Before 8.1, the
+     * first stops on the exception and the second, finding nothing left to deliver once NATS stopped redelivering
+     * at max_deliver, runs to its time limit.
      */
     #[Then('the two consumers\' exit codes should match what this Symfony Messenger release does with the serializer\'s exception at max_deliver')]
     public function theTwoConsumersExitCodesShouldMatchWhatThisSymfonyMessengerReleaseDoesWithTheSerializersExceptionAtMaxDeliver(): void
@@ -1184,8 +1183,8 @@ class NatsSetupContext implements Context
      * (#126): from 8.1 on, through FrameworkBundle's SigningSerializer wrapper
      * {@see messengerWrapsTheSerializersExceptionAsADecodingFailure()}, it is a decoding failure, settled with one
      * delivery, as {@see theMessageThatCouldNotBeDecodedShouldHaveBeenDeliveredOnceAndSettled()} asserts. Before
-     * 8.1, and for a transport built without the bundle, nothing settles it: the message is delivered twice, an
-     * ack_wait apart, with one redelivery and one pending acknowledgement.
+     * 8.1, nothing settles it: the message is delivered twice, an ack_wait apart, with one redelivery and one
+     * pending acknowledgement.
      */
     #[Then('the message the serializer could not decode should have been delivered as this Symfony Messenger release delivers it')]
     public function theMessageTheSerializerCouldNotDecodeShouldHaveBeenDeliveredAsThisSymfonyMessengerReleaseDeliversIt(): void
@@ -1219,8 +1218,8 @@ class NatsSetupContext implements Context
      * serializer's exception (#126): from 8.1 on, through FrameworkBundle's SigningSerializer wrapper
      * {@see messengerWrapsTheSerializersExceptionAsADecodingFailure()}, it is settled with one delivery, so the
      * server published one MSG_TERMINATED and no MAX_DELIVERIES, whether max_deliver is set or not. Before 8.1,
-     * and for a transport built without the bundle, nothing settles it: without max_deliver the server published
-     * no advisory; with max_deliver it published one MAX_DELIVERIES once the delivery's ack_wait expired.
+     * nothing settles it: without max_deliver the server published no advisory; with max_deliver it published one
+     * MAX_DELIVERIES once the delivery's ack_wait expired.
      */
     #[Then('the transport\'s consumer should have published the advisories this Symfony Messenger release publishes for the serializer\'s exception :withMaxDeliver max_deliver')]
     public function theTransportsConsumerShouldHavePublishedTheAdvisoriesThisSymfonyMessengerReleasePublishesForTheSerializersException(string $withMaxDeliver): void
@@ -1243,8 +1242,8 @@ class NatsSetupContext implements Context
     /**
      * No NAK, TERM or MAX_DELIVERIES advisory of the transport's consumer, for
      * {@see theTransportsConsumerShouldHavePublishedTheAdvisoriesThisSymfonyMessengerReleasePublishesForTheSerializersException()}:
-     * before Symfony Messenger 8.1, and for a transport built without the bundle, nothing settles the serializer's
-     * exception, so the server published none (#126).
+     * before Symfony Messenger 8.1, nothing settles the serializer's exception, so the server published none
+     * (#126).
      */
     private function theTransportsConsumerShouldHavePublishedNoAdvisory(): void
     {

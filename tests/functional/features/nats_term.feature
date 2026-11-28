@@ -72,10 +72,11 @@ Feature: Symfony failure transport via TERM
   # serializer whenever a message type requires a signature (Symfony's own RedispatchMessage, RunCommandMessage and
   # RunProcessMessage do), and that wrapper turns any exception of decode() into a MessageDecodingFailedException
   # before the transport sees it, so the first consumer settles it as a decoding failure, with one delivery, and the
-  # second, which never meets it, runs to its time limit too. Before 8.1, and for a transport built without the
-  # bundle (as this suite's transport is), nothing settles the message: the worker stops with the exception, and NATS
-  # redelivers the message after ack_wait to whichever worker pulls next, which stops too, for ever without
-  # max_deliver. The same in either retry mode, since the exception never reaches Symfony's retry strategy (#126).
+  # second, which never meets it, runs to its time limit too. Before 8.1, nothing settles the message: the worker
+  # stops with the exception, and NATS redelivers the message after ack_wait to whichever worker pulls next, which
+  # stops too, for ever without max_deliver. In this suite, which builds its transport through the bundle, only the
+  # installed release decides which of the two happens; examples/serializer-exception.php covers a transport built
+  # by hand. The same in either retry mode, since the exception never reaches Symfony's retry strategy (#126).
   @term
   Scenario Outline: An exception of the serializer other than a decoding failure is handled as this Symfony Messenger release handles it
     Given NATS server is running
