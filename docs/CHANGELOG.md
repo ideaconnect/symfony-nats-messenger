@@ -24,6 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   NATS publishing `MAX_DELIVERIES` once the delivery's `ack_wait` expires, with nobody pulling. The functional app
   gains `App\Serializer\ErrorSerializer` (encodes through Symfony's `PhpSerializer`, always throws from
   `decode()`), registered by its class name like every service under `src/`.
+- **Three new unit tests pin "each warning once per transport object"** (README, "Logging"; #129):
+  `testAConsumerUnreadableForTwoReasonsIsLoggedOnce` (two retries unreadable for two different messages still log
+  one warning, with the first), `testAConsumersLimitThatChangesIsLoggedOnce` (the consumer's limit read as 4 and
+  then, a minute later, as 6, both above the option, still log one warning, with the first value),
+  `testASendThatIsNoRetryLeavesTheDelayWarningForTheFirstRetry` (data provider: an application's own delayed
+  message, a received message with no retry count, and a delayed message not received here, each followed by a
+  genuine retry, which still gets the delay warning).
 
 ### Documentation
 

@@ -44,7 +44,7 @@ php examples/keepalive.php          # or one at a time
 
 `NATS_DSN` points the single-server examples at another server, as `nats-jetstream://[user:password@]host:port`.
 Each example works on a stream of its own and deletes it when done. `_bootstrap.php` holds what they share, and
-`_retry_via.php` what the `retry-via-*` examples and `nats-retry-backoff.php` share (Symfony's Worker with its retry and
+`_retry_via.php` what the examples that wire Symfony's retry listener share (Symfony's Worker with its retry and
 failure-transport listeners), and `_signing-service.php` is the process that holds the seed for `external-signer.php`;
 none is an example.
 

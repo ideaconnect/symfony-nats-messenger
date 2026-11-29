@@ -92,7 +92,7 @@ tests/
 
 examples/                                       # Runnable scripts, one per behaviour (composer examples)
 ├── _bootstrap.php                              # shared setup: autoloader, server, stream, test cluster and docker helpers
-├── _retry_via.php                              # shared by the retry-via-* examples and nats-retry-backoff: Symfony's Worker
+├── _retry_via.php                              # shared by the examples that wire Symfony's retry listener: Symfony's Worker
                                                 # with its retry and failure-transport listeners, and a record of one run
 ├── _signing-service.php                        # the process that holds the seed: used by external-signer and by the signer
                                                 # scenarios of nats_nkey.feature and nats_jwt.feature
