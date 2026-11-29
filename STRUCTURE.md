@@ -82,7 +82,7 @@ tests/
 │       ├── AbstractEnveloperSerializerTest.php
 │       └── IgbinarySerializerTest.php
 ├── functional/                                 # Behat - requires a running NATS server (Docker)
-│   ├── features/*.feature                      # setup, batching, consumer, nak, term, retry_via, retry_copy, delayed, tls, mtls, stream_limits, nkey, jwt, token
+│   ├── features/*.feature                      # setup, batching, consumer, nak, term, retry_via, retry_copy, delayed, tls, mtls, stream_limits, nkey, jwt, token, pull_permission
 │   ├── tests/Behat/NatsSetupContext.php        # all step definitions
 │   └── src/, config/, bin/, public/            # a minimal Symfony app exercising the transport end-to-end
 └── nats/                                       # Docker Compose + NATS configs + test TLS certificate generator
@@ -103,7 +103,7 @@ examples/                                       # Runnable scripts, one per beha
                                                 # retry-via-nak-past-max-deliver, retry-via-nak-server-behaviour,
                                                 # retry-via-nak-across-a-restart, retry-via-copy-or-nak,
                                                 # nats-retry-several-handlers, retry-via-copy, nats-retry-backoff, external-signer,
-                                                # serializer-exception
+                                                # serializer-exception, refused-pull
 
 scripts/
 ├── run-examples.sh                             # runs examples/*.php, strict mode for CI

@@ -13,8 +13,9 @@
  * who may do everything but pull from a consumer named "worker", then pulls, with auto_setup off, as a worker in
  * production runs. The admin's worker receives the message afterwards: the refused pull took nothing.
  *
- * Mirrors the README "Non-obvious behavior" of get() and its list of the permissions a worker needs. Needs the test
- * server (composer nats:start), which knows the user nopull. Run: php examples/refused-pull.php
+ * Mirrors the README section "Permissions a Worker Needs": the refused pull of get() and the list of the permissions
+ * a worker needs. Needs the test server (composer nats:start), which knows the user nopull. Run:
+ * php examples/refused-pull.php
  */
 
 declare(strict_types=1);
