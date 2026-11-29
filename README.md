@@ -17,7 +17,8 @@ A Symfony Messenger transport integration for [NATS JetStream](https://docs.nats
 - 📦 **Symfony Integration** - Implements Messenger's `TransportInterface`, `MessageCountAwareInterface`, `SetupableTransportInterface`, `KeepaliveReceiverInterface`, and `CloseableTransportInterface`
 - ⚙️ **Configurable Consumers** - Support for multiple consumer strategies
 - 🔄 **Flexible Batching** - Adjustable message batch sizes and timeouts
-- 🔐 **Authentication Support** - User and password, token, NKey and JWT logins (see [NKey Authentication](#nkey-authentication))
+- 🔐 **Authentication Support** - User and password, token, NKey and JWT logins (see [NKey Authentication](#nkey-authentication)),
+  also with a signer that keeps the seed out of PHP (see [External Signer](#external-signer-nonce_signer))
 - 📊 **Stream Configuration** - Configurable retention policies and replication
 - 📍 **Stream Placement** - Pin a stream to a JetStream cluster and to tagged servers; an option you set
   changes only its own half of an existing placement (see [Stream Placement](#stream-placement))
@@ -25,9 +26,11 @@ A Symfony Messenger transport integration for [NATS JetStream](https://docs.nats
   polls through an outage instead of exiting (see [Automatic Reconnect](#automatic-reconnect))
 - 🌐 **NATS Clusters** - One server in the DSN, the others learned from the cluster; failover, replicated streams
   and TLS on a cluster (see [Using a NATS Cluster](#using-a-nats-cluster))
+- 🍃 **Leaf Nodes and Account Imports** - The JetStream of a hub through a leaf node, or of another account through
+  an import (see [JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes))
 - ↩️ **Retries by Symfony or by NATS** - Symfony's retry strategy carried out as a new message or as a NAK with
   Symfony's delay (`retry_via`), or NATS's own redelivery (see [Retry Handler Behavior](#retry-handler-behavior))
-- 🧪 **Thoroughly Tested** - 1411 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
+- 🧪 **Thoroughly Tested** - 1672 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
 
 ## 🚀 This project looks for funding. Love my work? Support it! 💖
 
@@ -73,6 +76,9 @@ services:
     IDCT\NatsMessenger\NatsTransportFactory:
         tags: [messenger.transport_factory]
 ```
+
+A transport that names a signer in `nonce_signer` needs the factory's second argument as well, and an entry of your own
+replaces the bundle's, so it needs it next to the bundle too: see [External Signer](#external-signer-nonce_signer).
 
 > **Tested by:** `transportFactoryIsRegisteredAndTaggedForMessengerDiscovery`, `withoutTheBundleNoTransportFactorySupportsANatsDsn`, `theReadmesIgbinaryExampleGivesTheTransportTheIgbinarySerializer`, `theReadmesSetupWithoutTheBundleGivesAWorkingTransport` - the functional Behat suite also runs entirely on the bundle's service registration.
 
@@ -161,7 +167,7 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   went away before it answered is sent again on the recovered connection (see
   [Automatic Reconnect](#automatic-reconnect)).
 
-> **Tested by:** `testNatsModeWarnsOnceThatSymfonysRetryStrategyIsOn`, `testAckNaksADeliveryWhoseRetryCopyNatsModeLeftOut`, `testSettlingAFailedDeliveryChecksTheConnectionFirst`, `testSetupAsksForTheConsumerAgainWhileTheClusterIsTemporarilyUnavailable`, `testTheAckOfAHandledMessageReachesTheServerOnTheRecoveredConnectionWithNoCheckFirst`, `testSymfonysRetryCopyAfterTheServerClosedTheConnectionDuringTheHandlerGoesOutOnTheRecoveredConnection`, `testBuildWithResendOnReconnectPropagatesToNatsOptions`, the examples `nats-retry.php`, `handler-failing-during-failover.php` and `handler-succeeding-during-failover.php`, `testBuildRejectsAnNkeyWithoutASeed`, `testBuildRejectsAJwtWithoutASeed`, `testBuildRejectsAMaxReconnectAttemptsThatDoesNotSurviveTheCastToAnInt`, `testBuildRejectsAMaxReconnectAttemptsInTheDsnThatDoesNotSurviveTheCastToAnInt`, `testBuildPassesALargeMaxReconnectAttemptsToTheClient`, `testACredentialTypedAfterASecondQuestionMarkOrASemicolonIsRefusedWithoutRepeatingIt`, `testAValueThatOnlyLooksLikeACredentialInAQueryIsAccepted`, Behat scenario `Credentials that need or exclude a seed are refused when the transport is built, on every command` (`messenger:setup-transports`, `messenger:stats` and a worker on that transport alone). `messenger:stats` naming a transport, and a worker on several transports, were measured by hand.
+> **Tested by:** `testNatsModeWarnsOnceThatSymfonysRetryStrategyIsOn`, `testAckNaksADeliveryWhoseRetryCopyNatsModeLeftOut`, `testSettlingAFailedDeliveryChecksTheConnectionFirst`, `testSetupAsksForTheConsumerAgainWhileTheClusterIsTemporarilyUnavailable`, `testTheAckOfAHandledMessageReachesTheServerOnTheRecoveredConnectionWithNoCheckFirst`, `testSymfonysRetryCopyAfterTheServerClosedTheConnectionDuringTheHandlerGoesOutOnTheRecoveredConnection`, `testBuildWithResendOnReconnectPropagatesToNatsOptions`, the examples `nats-retry.php`, `handler-failing-during-failover.php` and `handler-succeeding-during-failover.php`, `testBuildRejectsAnNkeyWithoutASigner`, `testBuildRejectsAJwtWithoutASigner`, `testBuildRejectsAMaxReconnectAttemptsThatDoesNotSurviveTheCastToAnInt`, `testBuildRejectsAMaxReconnectAttemptsInTheDsnThatDoesNotSurviveTheCastToAnInt`, `testBuildPassesALargeMaxReconnectAttemptsToTheClient`, `testACredentialTypedAfterASecondQuestionMarkOrASemicolonIsRefusedWithoutRepeatingIt`, `testAValueThatOnlyLooksLikeACredentialInAQueryIsAccepted`, Behat scenario `Credentials that need or exclude a signer are refused when the transport is built, on every command` (`messenger:setup-transports`, `messenger:stats` and a worker on that transport alone). `messenger:stats` naming a transport, and a worker on several transports, were measured by hand.
 
 ### Upgrading from 5.8.0
 
@@ -263,8 +269,32 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   it until Symfony 9, so Symfony's `DebugClassLoader` (the dev environment) no longer reports that `get()` will
   require it. The fetch size (`--fetch-size`, and `--concurrency` on Messenger 8.2) was never read and still is
   not: `batching` decides a pull's size (see [Batching Explained](#batching-explained)); there is nothing to do.
+- **`nonce_signer` is new** (#105): an NKey or JWT login can take its signature from a service of the application, so
+  the seed stays out of PHP (see [External Signer](#external-signer-nonce_signer)). Without the option nothing
+  changes; an entry of your own for `NatsTransportFactory` needs its new argument `$nonceSigners` only for it.
+- **`jwt` or `nkey` without a signer is refused in other words:** "The jwt option needs a signer, from nkey_seed or
+  nonce_signer" and "The nkey option needs a signer, from nkey_seed or nonce_signer", where they said "needs nkey_seed".
+  A log alert or a test that matches the old words needs the new ones.
+- **The bundle autoconfigures the client's `IDCT\NATS\Auth\NonceSignerInterface`** with the tag
+  `idct_nats_messenger.nonce_signer`. An application that autoconfigures the interface itself, in its kernel's
+  `build()`, keeps its own tag, and its signers get the bundle's as well. Another bundle that autoconfigures the
+  interface in its extension makes the container fail to build, as Symfony refuses to merge the autoconfiguration of
+  one interface twice: `"IDCT\NATS\Auth\NonceSignerInterface" has already been autoconfigured and merge() does not
+  support merging autoconfiguration for the same class/interface.` Until that bundle does it in its `build()`, leave
+  this bundle out and register the factory yourself (see [Installation](#installation)).
+- **`composer.json` requires `psr/container`** (`^1.1 || ^2.0`), which an application with Symfony's
+  DependencyInjection has installed already.
+- **A positive `nak_delay` with `retry_handler: symfony` now logs a warning once per worker and at
+  `messenger:setup-transports`** (#117): the option only applies to nats mode's NAKs, and in symfony mode the
+  transport TERMs a failed message while Symfony's own retry strategy times the retry, so it had no effect there.
+  Nothing else changes: remove `nak_delay`, or use `retry_handler: nats`.
+- **`jetstream_domain` and `jetstream_api_prefix` are new** (#173): a transport on a leaf node without JetStream of its
+  own uses the JetStream of its hub, and one in an account that imports another account's JetStream API uses that one
+  (see [JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes)). Without them nothing changes.
+- **Client 2.34.0 or later.** The transport requires `idct/php-nats-jetstream-client` `^2.34.0`, which
+  `composer update` installs: 2.34.0 is the first release whose JetStream context takes a domain or an API prefix.
 
-> **Tested by:** `testNatsModeSettlesAFailureOfTwoHandlersByEveryExceptionThroughTheWorker`, `theListenerOfHandlerFailuresIsRegisteredOnceAfterSymfonysCopies`, the Behat scenario `With two handlers, a mix of an unrecoverable failure and an ordinary one is NAKed in either order, and TERMed once the unrecoverable one is left` (`nats_nak.feature`), the example `nats-retry-several-handlers.php`, `testSetupSendsTheLiveConsumerMetadataBackWithTheServersEntries`, `testSetupSendsTheLiveConsumerDescriptionBack`, the Behat scenario `Setup again keeps the consumer metadata and the consumer description another client wrote` (`nats_consumer.feature`), `testGetsFetchSizeParameterSilencesSymfonysDebugClassLoaderDeprecation`, `testGetDeclaresNoRealParameterSoASubclassThatOverridesItStillLoads`
+> **Tested by:** `testNatsModeSettlesAFailureOfTwoHandlersByEveryExceptionThroughTheWorker`, `theListenerOfHandlerFailuresIsRegisteredOnceAfterSymfonysCopies`, the Behat scenario `With two handlers, a mix of an unrecoverable failure and an ordinary one is NAKed in either order, and TERMed once the unrecoverable one is left` (`nats_nak.feature`), the example `nats-retry-several-handlers.php`, `testSetupSendsTheLiveConsumerMetadataBackWithTheServersEntries`, `testSetupSendsTheLiveConsumerDescriptionBack`, the Behat scenario `Setup again keeps the consumer metadata and the consumer description another client wrote` (`nats_consumer.feature`), `testGetsFetchSizeParameterSilencesSymfonysDebugClassLoaderDeprecation`, `testGetDeclaresNoRealParameterSoASubclassThatOverridesItStillLoads`; `testBuildPassesTheNonceSignerServiceAndTheConfiguredNkeyToTheClient`, `anAutoconfiguredNonceSignerServiceReachesTheClient`, `theServiceEntriesUsedBeforeTheBundleKeepWorking`, `anApplicationsOwnFactoryEntryWithoutTheNonceSignersRefusesATransportThatNamesOne`, `theReadmesFactoryEntryWithNonceSignersGivesTheClientTheService`, `testBuildRejectsAnNkeyWithoutASigner`, `testBuildRejectsAJwtWithoutASigner`, `anApplicationThatAutoconfiguresTheNonceSignerInterfaceItselfKeepsItsTagAndGetsTheBundles`, `anotherBundlesExtensionThatAutoconfiguresTheNonceSignerInterfaceIsRefusedWhenTheContainerIsBuilt`; `testGetWarnsOnceAboutANakDelayThatHasNoEffect`, `testSetupAloneWarnsOnceAboutANakDelayThatHasNoEffect`, `testSendNeverWarnsAboutANakDelayThatHasNoEffect`, `testNoNakDelayWarningFromGetSetupOrSend`, `testNakDelayWarningGoesNowhereWithoutALoggerAndGetSetupAndSendStillRun`; `testBuildAcceptsAJetStreamDomainOrApiPrefixFromTheOptionsAndTheDsnQuery`, `testBuildRefusesAJetStreamDomainOrApiPrefixTheClientWouldRefuse`, `testTheContextOfARealConnectHasTheApiPrefixOfTheDomainOrThePrefix`, `testSetupGetAndTheMessageCountSendTheirRequestsUnderTheDomainOrThePrefix`, the Behat feature `nats_leaf_node.feature`, the example `leaf-node.php`.
 
 ### Logging
 
@@ -285,12 +315,17 @@ The transport writes lines of its own to the same logger, each warning once per 
 - a warning from `setup()` in nats mode on a stream from which NATS deletes a message that reached
   `max_deliver`, though not from the setup `auto_setup` runs for a send, which a PHP-FPM process runs once per
   request; and with `scheduled_messages` a warning when the stream and its consumers could not be read;
+- a warning when a positive `nak_delay` has no effect, with `retry_handler: symfony`, where the transport TERMs a
+  failed message and Symfony's own retry strategy times the retry (#117); from `get()` and from `setup()` run
+  directly (`messenger:setup-transports`), not from the setup a send's `auto_setup` runs, for the same reason as
+  above (see [Retry Handler Behavior](#retry-handler-behavior));
 
 With the bundle, the application's `logger` service is handed to the factory, tagged for Monolog's
 `messenger` channel, so the client's lines land next to the worker's. Without that service, or without the
 bundle, the client gets no logger, as before 5.7.0. To wire one yourself, give it to the factory, which hands
 it to every transport it creates, or to a transport constructed directly, as the fourth constructor
-argument: `new NatsTransport($dsn, $options, $serializer, $logger)`.
+argument: `new NatsTransport($dsn, $options, $serializer, $logger)`. The fifth is the services `nonce_signer` can
+name (see [External Signer](#external-signer-nonce_signer)).
 
 ```yaml
 # config/services.yaml (without the bundle, with a logger)
@@ -300,7 +335,9 @@ services:
         tags: [messenger.transport_factory]
 ```
 
-> **Tested by:** `testBuildPassesTheLoggerToTheClientAndNoneByDefault`, `createTransport_HandsTheFactorysLoggerToTheClient`, `theBundleHandsTheApplicationsLoggerToTheFactory`, `theFactoryIsTaggedForMonologsMessengerChannel`, `testAReconnectThatGivesUpWithABufferedAcknowledgementIsReportedToTheLoggerAndTheNextOperationFails`, `testNatsModeWarnsOnceThatSymfonysRetryStrategyIsOn`, the examples `reconnect.php` and `cluster-failover.php`
+With signers as well, name the arguments, as the entry in [External Signer](#external-signer-nonce_signer) does.
+
+> **Tested by:** `testBuildPassesTheLoggerToTheClientAndNoneByDefault`, `createTransport_HandsTheFactorysLoggerToTheClient`, `theBundleHandsTheApplicationsLoggerToTheFactory`, `theFactoryIsTaggedForMonologsMessengerChannel`, `testAReconnectThatGivesUpWithABufferedAcknowledgementIsReportedToTheLoggerAndTheNextOperationFails`, `testNatsModeWarnsOnceThatSymfonysRetryStrategyIsOn`, `testGetWarnsOnceAboutANakDelayThatHasNoEffect`, `testSetupAloneWarnsOnceAboutANakDelayThatHasNoEffect`, `testSendNeverWarnsAboutANakDelayThatHasNoEffect`, `testNoNakDelayWarningFromGetSetupOrSend`, `testNakDelayWarningGoesNowhereWithoutALoggerAndGetSetupAndSendStillRun`, the examples `reconnect.php` and `cluster-failover.php`
 
 ### Development Setup
 
@@ -563,8 +600,11 @@ the test server and print `OK` when what they show held:
 | `keepalive.php` | `keepalive()` from a SIGALRM handler, as `messenger:consume --keepalive` calls it |
 | `connection-checks.php` | `ping_after_idle`, and a new dial once the connection is gone |
 | `jwt-login.php` | `jwt` with `nkey_seed`: a user of a server in operator mode logs in; its JWT with another user's seed and an expired JWT are refused by the server, and the JWT alone when the transport is built |
+| `creds-login.php` | `creds_file`: a user logs in from its `.creds` file, then as another user once that user's file replaced it, and is refused by the server once an expired user's file is in its place; `creds_file` next to a `jwt` and a missing file are refused when the transport is built |
 | `nkey-login.php` | `nkey_seed`: a user the server knows by its public key logs in; a seed it does not know is refused by the server, and the public key alone or a seed next to a password when the transport is built |
+| `external-signer.php` | `nonce_signer` with `nkey`: a signer that asks another process, which holds the seed, logs in; a signing process with another user's seed is refused by the server, and a signer with neither `nkey` nor `jwt` or next to a seed when the transport is built |
 | `token-login.php` | `token`: a client logs in with the server's token, and a wrong one is refused |
+| `leaf-node.php` | `jetstream_domain`: a transport on a leaf node without JetStream sets up, sends, counts, receives and acknowledges through the hub's JetStream, and without the option `setup()` meets no JetStream responder |
 | `reconnect.php` | `reconnect: true`: a worker polls through a restart of its server, and `auto_setup` recreates the memory stream the restart lost |
 | `cluster-failover.php` | `reconnect: true` on a cluster: a worker carries on through another server when the one it is connected to stops |
 | `handler-failing-during-failover.php` | both retry modes on a cluster: a handler fails while the worker's server stops, and the worker carries on through another server; the message comes back at once as Symfony's retry copy, or `nak_delay` later in nats mode |
@@ -649,6 +689,11 @@ framework:
                                             # a DeduplicationIdStamp) whose server went away before it
                                             # answered goes out again on the recovered connection
                                             # (default: false; see Automatic Reconnect)
+          jetstream_domain: null            # The hub's JetStream domain, for a transport on a leaf node
+                                            # without JetStream of its own (null = this account's JetStream)
+          jetstream_api_prefix: null        # The prefix of another account's imported JetStream API, such as
+                                            # 'JS.from-a.API'; not with jetstream_domain (see "JetStream
+                                            # Domains and Leaf Nodes")
 
           # Consumer Flow Control & Lifecycle
           max_ack_pending: 1000             # Max delivered-but-unacked messages outstanding
@@ -729,7 +774,9 @@ framework:
           # NATS-native Redelivery Tuning (mainly relevant with retry_handler: nats)
           nak_delay: 0                      # Seconds to wait before NATS redelivers a NAK'd
                                             # message (default: 0 = immediate). Use to back off
-                                            # instead of hot-looping a failing message.
+                                            # instead of hot-looping a failing message. Only with
+                                            # retry_handler: nats; with retry_handler: symfony it
+                                            # has no effect, and a positive value logs a warning.
           ack_wait: null                    # Seconds JetStream waits for an ACK before redelivering
                                             # (default: null = server default, ~30s). Raise it for
                                             # slow handlers to avoid premature redelivery.
@@ -776,9 +823,13 @@ framework:
           token: null                       # NATS token authentication
           username: null                    # Overrides DSN username if provided
           password: null                    # Overrides DSN password if provided
-          jwt: null                         # User JWT; needs nkey_seed, see NKey Authentication
-          nkey: null                        # Leave unset: the public key is derived from nkey_seed
+          jwt: null                         # User JWT; needs a signer: nkey_seed or nonce_signer
+          nkey: null                        # Leave unset next to nkey_seed: the public key is derived from it.
+                                            # Next to nonce_signer, the user's public key (U...)
           nkey_seed: null                   # NKey seed (SU...) that signs the server's nonce; see NKey Authentication
+          creds_file: null                  # Path of a user's .creds file, read on every connect; see JWT Users
+          nonce_signer: null                # Id of a service that signs the nonce, the seed kept elsewhere;
+                                            # see External Signer
 ```
 
 **An option the transport does not know is refused** (5.10.0), in the `options` and in the DSN query, with the
@@ -838,8 +889,9 @@ authorization {
   the login, as there is nothing to sign, though the password alone would have worked.
 - For a user the server knows by its NKey, the seed is all the transport needs: the public key it sends is derived from
   it, so leave the `nkey` option unset. It may repeat the derived key, but a different one is refused when the transport
-  is built, not on its first connect. So is `nkey` without a seed, which could never log in: the client needs a signer
-  for the nonce, and the seed is where the transport gets one.
+  is built, not on its first connect. So is `nkey` without a signer, which could never log in: the client needs one
+  for the nonce, and the transport gets it from the seed or from `nonce_signer` (see
+  [External Signer](#external-signer-nonce_signer)).
 - A seed needs a server that has NKey users or runs in operator mode, and in a cluster every server must list the user,
   as the client can fail over to any of them. A server with NKey users refuses a seed it does not list with a bare
   `Authorization Violation`. Any other server, a password, token or open one, sends no nonce, so the client refuses the
@@ -862,13 +914,55 @@ authorization {
   A credential typed after a second `?` or a `;` in the query is refused when the transport is built, without repeating
   it, as it would be read as a part of the option before it: separate the options with `&`.
 
-> **Tested by:** `testBuildWithNkeySeedPassesASignerAndTheSeedsPublicKey`, `testBuildReadsTheNkeySeedFromTheDsnQuery`, `testWithoutTheSodiumExtensionASeedIsRefusedWhenTheTransportIsBuilt`, `testADisabledSodiumFunctionIsRefusedWhenTheTransportIsBuiltWithoutChainingTheError`, `testAFailureInsideSodiumIsRefusedWithoutSayingWhatASeedLooksLike`, `testBuildAcceptsAnNkeyThatIsTheSeedsPublicKey`, `testBuildRejectsAnNkeyThatIsNotTheSeedsPublicKey`, `testBuildRejectsAnNkeyWithoutASeed`, `testBuildRejectsASeedNextToAUsernamePasswordOrToken`, `testTheNkeyOptionIsNotDeprecated`, `testBuildRejectsAnInvalidNkeySeedWithoutRepeatingIt`, `testBuildSaysWhatASeedLooksLikeForAValueThatIsNotOne`, `testAMistypedSeedStaysOutOfTheFailure`, `testAContradictingNkeyLeavesTheSeedAndTheSignerOutOfTheFailure`, `testNoFrameOfAFailedBuildHoldsASecret`, `testNoFrameOfAFailedTransportCreationHoldsASecret`, `testEveryParameterThatCanHoldASecretIsMarkedSensitive`, `testASeedTypedIntoTheDsnPathStaysOutOfTheError`, `testTheConfigurationDoesNotKeepTheTextOfTheSeed`, `testBuildRejectsASeedThatIsNotAUserSeed`, `testBuildRejectsAnNkeySeedThatIsNotANonEmptyString`, `testBuildRejectsANkeySeedInTheDsnQueryThatIsNotANonEmptyString`, `testBuildWithANullNkeySeedHasNoSigner`, `testAnExplicitNullNkeySeedOptionHidesASeedInTheDsnQuery`, `theReadmesOptionalSeedFormMeansNoSeedForAnUnsetOrEmptyVariable`, `theReadmesOptionalSeedFormGivesASignerWhenTheVariableHasASeed`, `theReadmesRequiredSeedFormGivesASignerWhenTheVariableHasASeed`, `theReadmesSeedFileFormGivesASignerWhenTheFileHasASeed`, `theReadmesRequiredSeedFormIsRefusedForAnEmptyVariable`, `theReadmesSeedFileFormIsRefusedForAnEmptyFile`, `testASeedTypedIntoAnOptionsValueStaysOutOfTheError`, `testACredentialTypedAfterASecondQuestionMarkOrASemicolonIsRefusedWithoutRepeatingIt`, `testAValueThatOnlyLooksLikeACredentialInAQueryIsAccepted`, `testTheReadmeNamesNoUsableNkey`, `testCredentialsAreRefusedWhenBuiltOrReachTheServerInTheConnect`, `testASeedOnAServerThatSendsNoNonceCannotLogIn`, the Behat scenarios of `nats_nkey.feature` (real logins, in each form of the configuration above, also over TLS and mTLS and across a server restart, and the refusals through the console), the example `nkey-login.php`. Not in the suite: a cluster failover with a seed, and the 43 seconds on a server that sends no nonce, which were measured by hand.
+> **Tested by:** `testBuildWithNkeySeedPassesASignerAndTheSeedsPublicKey`, `testBuildReadsTheNkeySeedFromTheDsnQuery`, `testWithoutTheSodiumExtensionASeedIsRefusedWhenTheTransportIsBuilt`, `testADisabledSodiumFunctionIsRefusedWhenTheTransportIsBuiltWithoutChainingTheError`, `testAFailureInsideSodiumIsRefusedWithoutSayingWhatASeedLooksLike`, `testBuildAcceptsAnNkeyThatIsTheSeedsPublicKey`, `testBuildRejectsAnNkeyThatIsNotTheSeedsPublicKey`, `testBuildRejectsAnNkeyWithoutASigner`, `testBuildRejectsASeedNextToAUsernamePasswordOrToken`, `testTheNkeyOptionIsNotDeprecated`, `testBuildRejectsAnInvalidNkeySeedWithoutRepeatingIt`, `testBuildSaysWhatASeedLooksLikeForAValueThatIsNotOne`, `testAMistypedSeedStaysOutOfTheFailure`, `testAContradictingNkeyLeavesTheSeedAndTheSignerOutOfTheFailure`, `testNoFrameOfAFailedBuildHoldsASecret`, `testNoFrameOfAFailedTransportCreationHoldsASecret`, `testEveryParameterThatCanHoldASecretIsMarkedSensitive`, `testASeedTypedIntoTheDsnPathStaysOutOfTheError`, `testTheConfigurationDoesNotKeepTheTextOfTheSeed`, `testBuildRejectsASeedThatIsNotAUserSeed`, `testBuildRejectsAnNkeySeedThatIsNotANonEmptyString`, `testBuildRejectsANkeySeedInTheDsnQueryThatIsNotANonEmptyString`, `testBuildWithANullNkeySeedHasNoSigner`, `testAnExplicitNullNkeySeedOptionHidesASeedInTheDsnQuery`, `theReadmesOptionalSeedFormMeansNoSeedForAnUnsetOrEmptyVariable`, `theReadmesOptionalSeedFormGivesASignerWhenTheVariableHasASeed`, `theReadmesRequiredSeedFormGivesASignerWhenTheVariableHasASeed`, `theReadmesSeedFileFormGivesASignerWhenTheFileHasASeed`, `theReadmesRequiredSeedFormIsRefusedForAnEmptyVariable`, `theReadmesSeedFileFormIsRefusedForAnEmptyFile`, `testASeedTypedIntoAnOptionsValueStaysOutOfTheError`, `testACredentialTypedAfterASecondQuestionMarkOrASemicolonIsRefusedWithoutRepeatingIt`, `testAValueThatOnlyLooksLikeACredentialInAQueryIsAccepted`, `testTheReadmeNamesNoUsableNkey`, `testCredentialsAreRefusedWhenBuiltOrReachTheServerInTheConnect`, `testASeedOnAServerThatSendsNoNonceCannotLogIn`, the Behat scenarios of `nats_nkey.feature` (real logins, in each form of the configuration above, also over TLS and mTLS and across a server restart, and the refusals through the console), the example `nkey-login.php`. Not in the suite: a cluster failover with a seed, and the 43 seconds on a server that sends no nonce, which were measured by hand.
 
 #### JWT Users (Operator Mode)
 
-On a server in operator mode a user has a JWT as well as an NKey. Give the transport both: `jwt` is the user's JWT, and
-`nkey_seed` is that user's seed. Both values are in the user's `.creds` file, under its `BEGIN NATS USER JWT` and
-`BEGIN USER NKEY SEED` lines. The transport does not read the file itself, so pass the two values:
+On a server in operator mode a user has a JWT as well as an NKey, and `nsc generate creds` writes both into the user's
+`.creds` file. Give the transport the path of that file in `creds_file`, with no other credential:
+
+```yaml
+framework:
+    messenger:
+        transports:
+            orders:
+                dsn: 'nats-jetstream://nats.example.com:4222/orders/orders.created'
+                options:
+                    creds_file: '%env(NATS_CREDS_FILE)%'
+                    reconnect: true             # for a worker that keeps running through a rotation, see below
+                    # Optional: %env(default::NATS_CREDS_FILE)% is null, so no file, when the variable is unset
+                    # creds_file: '%env(default::NATS_CREDS_FILE)%'
+```
+
+- The transport reads the file on every connect, the first one and every one after a lost connection, with or without
+  `reconnect`, not when it is built. To rotate a short-lived JWT, write the new file next to the old one and rename it
+  over the old one (`mv user.creds.new user.creds`), so that a connect never reads half a file: the next connection
+  logs in with the new JWT, without a restart or a redeploy.
+- Each connect takes the JWT and the seed that signs the server's nonce from one read of the file, so a file replaced in
+  between cannot pair one user's JWT with another user's seed. The transport holds on to that seed only until that
+  signature, or, when the connect fails before it signs (a server that sends no nonce), until a later connect reads the
+  file. It does not fall back on an earlier read: a file that is missing or cannot be used at a connect fails that
+  connection, with an error that names `creds_file` and the path, never the file's text. This says what the transport
+  keeps, not what PHP's memory holds: the process can read the file, so treat it as holding the seed.
+- At the JWT's expiry the server sends `User Authentication Expired` and closes the connection. A running worker then
+  goes on while the file holds a JWT that has not expired (no `exp` claim, or one later than now): the pull the expiry
+  ended reads as an empty batch, the next operation checks the connection first, and the next connection logs in with
+  the JWT in the file. While the file still holds the expired JWT, the worker stops with the server's
+  `User Authentication Expired`, which names the cause, rather than one pull later with a bare `Authorization Violation`.
+  Use `reconnect: true` for a worker that keeps running through a rotation: with reconnect off the expiry can also reach
+  the worker as a lost connection with no mention of it (the next write failed before the server's error was read),
+  and a lost connection ends a worker in that mode, as it always has. `Account Authentication Expired` is not read
+  this way, as a new user JWT cannot cure it.
+- The file is checked when the transport is built: a path that is not a readable file, a file without both blocks,
+  a JWT block without a JWT and a seed that is not a user's are refused then, and nothing of the file is kept. Only
+  `null` means no file: an empty or blank value is refused, as for `nkey_seed`. A path is no secret, so it also works in
+  the DSN query (`?creds_file=/run/secrets/orders.creds`).
+- `creds_file` is refused next to `jwt`, `nkey`, `nkey_seed`, `nonce_signer`, a username, a password or a token, from
+  the DSN or the options: the file holds the whole login.
+- It needs the `sodium` extension, as for `nkey_seed`: the signature is made in the process.
+
+The transport also takes the two values themselves: `jwt` is the user's JWT, and `nkey_seed` is that user's seed, from
+the file's `BEGIN NATS USER JWT` and `BEGIN USER NKEY SEED` lines:
 
 ```bash
 export NATS_USER_JWT=$(awk '/BEGIN NATS USER JWT/ { getline; print }' user.creds)
@@ -886,8 +980,8 @@ framework:
                     nkey_seed: '%env(NATS_NKEY_SEED)%'
 ```
 
-- `jwt` without `nkey_seed` is refused when the transport is built: the client needs a signer for the server's nonce and
-  cannot connect without one, and the seed is where the transport gets one. For a bearer JWT (`nsc add user --bearer`) the server does not check that
+- `jwt` without a signer is refused when the transport is built: the client needs one for the server's nonce and
+  cannot connect without it, and the transport gets it from the seed or from `nonce_signer`. For a bearer JWT (`nsc add user --bearer`) the server does not check that
   signature, so there the seed is only what the client asks for, but it is required all the same.
 - `jwt` must be the JWT alone, which has three parts separated by dots. A seed or the whole text of a `.creds` file there
   is refused when the transport is built, without repeating it, as the CONNECT would carry it to the server, in clear
@@ -901,12 +995,109 @@ framework:
   needs one as well, so add `jetstream {}` next to it, as `tests/nats/nats-jwt.conf` does: without it setup fails with
   `No responders for subject $JS.API.STREAM.CREATE.orders`. `tests/nats/auth/generate.sh` has the `nsc` commands for a whole
   test setup.
-- The transport keeps the JWT it was built with and never fetches a new one. At the JWT's expiry the server sends
-  `User Authentication Expired` and closes the connection, which ends a running worker with that message. After that
+- With `jwt` the transport keeps the JWT it was built with and never fetches a new one. At the JWT's expiry the server
+  sends `User Authentication Expired` and closes the connection, which ends a running worker with that message. After that
   each new connection with the same JWT is refused with `Authorization Violation`, which does not mention the expiry.
-  A new JWT needs a new transport, so restart the workers with the new value.
+  A new JWT needs a new transport, so restart the workers with the new value, or use `creds_file`, above, which reads
+  the new JWT at the next connection.
 
-> **Tested by:** `testBuildPassesAJwtWithItsSeedToTheClient`, `theReadmesJwtFormGivesTheClientTheJwtAndASigner`, `testBuildRejectsAJwtWithoutASeed`, `testBuildRejectsAJwtOptionThatIsNotAJwtWithoutRepeatingIt`, `testBuildAcceptsAJwtWithSpaceAroundItAndBase64UrlCharacters`, `testCredentialsAreRefusedWhenBuiltOrReachTheServerInTheConnect`, the Behat scenarios of `nats_jwt.feature` (real logins on a server in operator mode, with a user's JWT and seed as in the configuration above and with a bearer JWT, across a server restart, and what is refused: a value that is not a JWT when the transport is built, and by the server another user's seed, a seed with no JWT, an expired JWT, an account without JetStream), the example `jwt-login.php`. Not in the suite: a JWT that expires under a running worker, which was measured by hand on NATS 2.9.25 and 2.15.1.
+> **Tested by:** `testBuildPassesAJwtWithItsSeedToTheClient`, `theReadmesJwtFormGivesTheClientTheJwtAndASigner`, `testBuildRejectsAJwtWithoutASigner`, `testBuildRejectsAJwtOptionThatIsNotAJwtWithoutRepeatingIt`, `testBuildAcceptsAJwtWithSpaceAroundItAndBase64UrlCharacters`, `testCredentialsAreRefusedWhenBuiltOrReachTheServerInTheConnect`, the Behat scenarios of `nats_jwt.feature` (real logins on a server in operator mode, with a user's JWT and seed as in the configuration above and with a bearer JWT, across a server restart, and what is refused: a value that is not a JWT when the transport is built, and by the server another user's seed, a seed with no JWT, an expired JWT, an account without JetStream), the example `jwt-login.php`. For `creds_file`: `theReadmesCredsFileFormGivesTheClientAProviderAndASignerAndNoStaticJwt`, `testTheClientGetsAProviderAndASignerFromTheFileAndNoStaticJwt`, `testTheDsnQueryTakesThePath`, `testNullMeansNoFile`, `testTheConfigurationKeepsNoSeed`, `testAValueThatIsNoPathIsRefused`, `testAnotherCredentialNextToTheFileIsRefused`, `testAnUnusableFileIsRefusedWhenBuiltWithoutItsSeed`, `testADisabledSodiumFunctionIsRefusedWhenBuiltWithoutChainingTheError`, `testTheSignatureIsMadeWithTheSeedOfTheReadThatGaveTheJwt`, `testTheNextConnectReadsTheReplacedFile`, `testNoSeedIsKeptAfterTheSignatureOrTheCheck`, `testAFileDeletedAfterTheBuildFailsTheConnectNamingTheOptionAndThePath`, `testAFileThatIsNoLongerACredsFileFailsTheConnectWithoutItsText`, `testAMistypedSeedFailsTheSignatureWithoutTheSeed`, the expiry tests of `CredentialsFileTest`, `testTheConnectionAfterALostOneLogsInWithTheReplacedFile`, `testAWorkerKeepsPullingThroughTheExpiryOfItsJwtWhenTheFileWasRenewed`, `testAWorkerStopsWithTheServersReasonWhenTheFileStillHoldsTheExpiredJwt`, `testAnExpiryIsAnEmptyBatchWhileTheFileHoldsAJwtThatHasNotExpired`, `testOtherConnectionFailuresAndAnExpiryNoFileCuresStillEndTheWorker`, the `creds_file` cases of `testCredentialsAreRefusedWhenBuiltOrReachTheServerInTheConnect`, the `@creds` scenarios of `nats_jwt.feature` (a login from nsc's own file, a worker across a server restart that logs in again with another user's file and stops with an expired user's, and the refusals through the console), the example `creds-login.php`. The expiry under a running worker is held by the unit tests over a scripted server, with the server's `-ERR 'User Authentication Expired'`; a live run through an expiry needs a key that can sign users, which `generate.sh` keeps out of the repository (#9), so it is not in the suite: it was measured by hand on NATS 2.10.29 to 2.15.3.
+
+#### External Signer (`nonce_signer`)
+
+An NKey or JWT login needs a signature of the server's nonce. With `nkey_seed` the transport makes it itself, so the
+seed sits in the PHP process, in its environment and usually in a file. To keep the seed in a KMS, an HSM, Vault or a
+sidecar, give the transport a signer instead: a service of your application that implements the client's
+`IDCT\NATS\Auth\NonceSignerInterface`, named by its service id in `nonce_signer`, next to `nkey`, the user's public key,
+or `jwt`, the user's JWT:
+
+```yaml
+framework:
+    messenger:
+        transports:
+            orders:
+                dsn: 'nats-jetstream://nats.example.com:4222/orders/orders.created'
+                options:
+                    nonce_signer: App\Nats\KeyServiceNonceSigner
+                    nkey: '%env(NATS_NKEY)%'   # the user's public key, U...
+                    # on a server in operator mode, the user's JWT, with or without nkey:
+                    # jwt: '%env(NATS_USER_JWT)%'
+```
+
+```php
+namespace App\Nats;
+
+use IDCT\NATS\Auth\NonceSignerInterface;
+
+final class KeyServiceNonceSigner implements NonceSignerInterface
+{
+    public function __construct(private readonly KeyService $keys)
+    {
+    }
+
+    public function sign(string $nonce): string
+    {
+        // The Ed25519 signature of the nonce, made where the user's key is kept, as base64url text.
+        return rtrim(strtr(base64_encode($this->keys->sign('nats-orders-user', $nonce)), '+/', '-_'), '=');
+    }
+}
+```
+
+- With the bundle, a service that implements the interface gets the tag `idct_nats_messenger.nonce_signer` when it is
+  autoconfigured, as the services of `config/services.yaml` are by default, and the transport finds it by its id: for a
+  service registered from `src/`, its class name. Give a service that is not autoconfigured the tag yourself. An
+  application that autoconfigures the interface itself, with a tag of its own, keeps it, and the service gets both. The name
+  can come from the DSN query (`?nonce_signer=...`) or from `%env()%` too, so each transport can name a signer of its
+  own and log in as a user of its own. One signer for a whole factory could not: the second user's key would get
+  `Authorization Violation`.
+- The name is looked up when the transport is built, and the client gets the service itself. A name no tagged service
+  has, a service that does not implement the interface, and a transport built without the services (an entry of your
+  own for the factory without its second argument, below) are refused then, with the id and the tag or the interface
+  in the message. A value that may be more than an id, such as a seed put there by mistake, is not repeated.
+- `nkey` is the public key of the user whose key signs (`U...`). The signer cannot tell the transport which key it
+  holds, so the CONNECT carries `nkey` as it is: any other value, a seed or the key of an account included, is refused
+  when the transport is built, without repeating it. On a server in operator mode the `jwt` is what counts, and `nkey`
+  may be left out.
+- A signer with neither `nkey` nor `jwt` is refused when the transport is built: the client signs only for one of those
+  two logins, so it would send no credentials, and the connection would log in as the server's `no_auth_user` or
+  anonymously.
+- A signer next to `nkey_seed`, `creds_file`, a username, a password or a token, from the DSN or the options, is refused
+  when the transport is built, as a seed next to them is; next to `creds_file` with `creds_file`'s own message, as the file
+  holds the whole login. Only null, or leaving the option out, means no signer: an empty value is refused, so for an
+  optional one use `%env(default::NATS_NONCE_SIGNER)%`.
+- An entry of your own for the factory replaces the bundle's, next to the bundle as without it, so give it the signers
+  too. Without the bundle nothing gives a signer the tag, so tag it by hand:
+
+```yaml
+# config/services.yaml (your own factory entry, with nonce signers)
+services:
+    IDCT\NatsMessenger\NatsTransportFactory:
+        arguments:
+            $logger: '@?logger'
+            $nonceSigners: !tagged_locator idct_nats_messenger.nonce_signer
+        tags: [messenger.transport_factory]
+```
+
+Outside the framework a transport takes the signers as its fifth argument, a PSR-11 container keyed by the name
+`nonce_signer` holds, such as `new ServiceLocator(['app.signer' => fn () => $signer])`: `examples/external-signer.php`
+does that, with the seed in a second process.
+
+What a signer has to live with (measured with client 2.35.0 on NATS 2.10 and 2.15, the TLS figures and the reconnect with
+client 2.28.0):
+
+- It must answer within the server's authorization timeout, 2 seconds by default (`authorization { timeout }` in the
+  server's configuration), and a TLS connection leaves it a little more. A signer that took 1.5 seconds passed and one that
+  took 2.5 seconds failed the login, with an error from the client that does not mention the timeout.
+- `connection_timeout` does not limit `sign()`, and a `sign()` that blocks holds up the whole process while it waits,
+  other connections included.
+- It is called once for each connection, when the server's `INFO` arrives, and again on every reconnect: a setup, a
+  send, a get and an ack on one connection made one call.
+- What it throws ends the login with its own message, as in `Failed to setup NATS stream '...': the signing service is
+  down`, and with `reconnect: true` the client tries again until `Reconnect attempts exhausted`.
+- It returns the signature as base64url text, as the client's own seed signer does. Raw bytes fail with an unrelated
+  JSON error, `Malformed UTF-8 characters, possibly incorrectly encoded`; the transport does not check what it returns.
+
+> **Tested by:** `testBuildPassesTheNonceSignerServiceAndTheConfiguredNkeyToTheClient`, `testBuildReadsTheNonceSignerFromTheDsnQuery`, `testBuildPassesAJwtWithTheNonceSignerAndNoNkeyToTheClient`, `testBuildPassesAJwtAndAnNkeyWithTheNonceSignerToTheClient`, `testBuildRejectsANonceSignerWithNeitherNkeyNorJwt`, `testBuildRejectsANonceSignerNextToASeedUsernamePasswordOrToken`, `testAnotherCredentialNextToTheFileIsRefused` (next to `creds_file`), `testBuildRejectsAnNkeyNextToANonceSignerThatIsNotAUsersPublicKey`, `testBuildRejectsANonceSignerTheLocatorDoesNotHave`, `testBuildRejectsANonceSignerWithoutNonceSigners`, `testBuildRejectsANonceSignerServiceThatIsNotASigner`, `testTheErrorNamesTheServiceIdOfTheNonceSigner`, `testANonceSignerValueThatIsNotAServiceIdIsNotRepeated`, `testBuildRejectsANonceSignerThatIsNotANonEmptyString`, `testBuildRejectsANonceSignerInTheDsnQueryThatIsNotANonEmptyString`, `testASeedIsTheSignerWhenNoNonceSignerIsNamed`, `testBuildRejectsAnNkeyWithoutASigner`, `testBuildRejectsAJwtWithoutASigner`, `testCredentialsAreRefusedWhenBuiltOrReachTheServerInTheConnect` (the 128 combinations of a user, token, `jwt`, `nkey`, seed, signer and `creds_file`), `testANonceSignerOnAServerThatSendsNoNonceCannotLogIn`, `anAutoconfiguredNonceSignerServiceReachesTheClient`, `aNonceSignerServiceTaggedByHandReachesTheClient`, `aNonceSignerServiceWithoutTheTagIsRefused`, `anApplicationThatAutoconfiguresTheNonceSignerInterfaceItselfKeepsItsTagAndGetsTheBundles`, `anotherBundlesExtensionThatAutoconfiguresTheNonceSignerInterfaceIsRefusedWhenTheContainerIsBuilt`, `theNonceSignerNamedByAnEnvironmentVariableReachesTheClient`, `theNonceSignerNamedInTheDsnQueryReachesTheClient`, `twoTransportsWithTwoNonceSignerServicesGetEachTheirOwn`, `anApplicationsOwnFactoryEntryWithoutTheNonceSignersRefusesATransportThatNamesOne`, `theReadmesFactoryEntryWithNonceSignersGivesTheClientTheService`, the Behat scenarios of `nats_nkey.feature` and `nats_jwt.feature` with a signing process that holds the seed (real logins on the NKey server and on the server in operator mode, a signing process with another user's seed refused by the server, and the refusals through the console), the example `external-signer.php`. Not in the suite: the timings above, a reconnect and a signer that throws, which were measured by hand.
 
 ### Retry Handler Behavior
 
@@ -1990,6 +2181,86 @@ those names, or set `tls_peer_name` to a name every server's certificate carries
 > `tls_required: true` the next dial reached it. A server advertising a name its certificate does not carry was
 > refused (`Peer certificate CN=... did not match expected CN=...`) until `tls_peer_name` named one it carries.
 
+## JetStream Domains and Leaf Nodes
+
+A NATS leaf node takes a hub's subjects to a site, a store or an edge service. When the hub runs JetStream under a
+domain and the leaf node has no JetStream of its own, the hub's JetStream answers a client on the leaf node only under
+`$JS.<domain>.API.>`. By default the transport sends its JetStream API requests to `$JS.API.`, where nothing answers on
+such a leaf node. With `jetstream_domain` set to the hub's domain every JetStream API request of the transport (the
+stream and consumer requests of `messenger:setup-transports` and `messenger:stats`, and a worker's pulls) goes to
+`$JS.<domain>.API.`, which the leaf node forwards to the hub. The stream and its consumer live on the hub.
+Publishes and acknowledgements keep their own subjects either way.
+
+The hub names its domain, and the leaf node connects to the hub's leaf node port and has no `jetstream` block:
+
+```text
+# The hub
+jetstream {
+    domain: hub
+}
+leafnodes {
+    port: 7422
+}
+
+# The leaf node
+leafnodes {
+    remotes: [
+        { url: "nats-leaf://hub.internal:7422" }
+    ]
+}
+```
+
+```yaml
+framework:
+  messenger:
+    transports:
+      orders:
+        # The leaf node of this site, with the hub's JetStream.
+        dsn: 'nats-jetstream://leaf.store.internal:4222/orders/orders.created'
+        options:
+          jetstream_domain: 'hub'
+      invoices:
+        # An account that imports another account's JetStream API under JS.from-a.API.
+        dsn: 'nats-jetstream://nats.internal:4222/invoices/invoices.created'
+        options:
+          jetstream_api_prefix: 'JS.from-a.API'
+```
+
+- **`jetstream_domain`** is the `domain` of the hub's `jetstream` block, one subject token. A domain with a `.`, `*`,
+  `>` or whitespace is refused when the transport is built, as the NATS client would refuse it at the first request.
+- **`jetstream_api_prefix`** is the prefix an account imports another account's JetStream API under (an import of
+  `$JS.API.>` with `to: "JS.from-a.API.>"`), with or without its trailing dot. A prefix with an empty token, a
+  wildcard or whitespace is refused. The prefix alone is not enough for that account: it needs what the client's
+  README lists under [Account imports](https://github.com/ideaconnect/php-nats-jetstream-client#account-imports),
+  among it the export of `$JS.API.>` with `response: stream`, an import of `$JS.ACK.>`, without which
+  acknowledgements, NAKs and TERMs reach nobody, and the subjects of the stream the transport publishes to, under
+  their own names.
+- **One or the other:** a domain stands for the prefix `$JS.<domain>.API.`, so the two options together are refused.
+- **Without the option**, on a leaf node without JetStream, `messenger:setup-transports` fails with
+  `No JetStream responder for subject $JS.API.STREAM.INFO.<stream>`, a worker's first pull fails with
+  `JetStream pull request ended with status 503`, and `messenger:stats` shows 0 while the hub's stream holds the
+  messages, as it does for a server it cannot ask. Only `send()` works, and only to a stream that exists already,
+  because a publish goes out on its own subject, which the leaf node forwards like any other.
+
+Two things are different on a leaf node, measured on nats-server 2.10.29, 2.11.17, 2.12.15, 2.14.10 and 2.15.3:
+
+- **A missing consumer does not fail a pull.** On the hub a pull for a consumer that does not exist ends at once with
+  status 503: `get()` throws, or with `auto_setup` the transport creates the consumer and pulls again. Through a leaf
+  node the hub drops such a pull, which ends at the client's own deadline, `max_batch_timeout` plus a second, as an
+  empty batch: a worker whose consumer is missing gets empty pulls and no error. Create the stream and the consumer
+  before the workers start, with `messenger:setup-transports` or with `auto_setup` (which creates them at the first
+  use), and run `messenger:setup-transports` again after a consumer was deleted: with `auto_setup` a consumer deleted
+  while a worker runs is not created again. Through an account import the 503 comes as on the hub, and `auto_setup`
+  creates the consumer again.
+- **The version checks read the leaf node's release.** The transport reads the NATS release of the server it is
+  connected to, the leaf node, not of the hub whose JetStream answers. On a leaf node before 2.12 `setup()` refuses
+  `scheduled_messages` although a hub of 2.12 or later has message schedules. On a leaf node of 2.12 or later with an
+  older hub the stream setting is still refused, as the hub ignores it, but the error names the leaf node's release
+  (`requires NATS Server >= 2.12, but the connected server reports 2.14.10`). Nats mode's warning about a stream that
+  loses what `max_deliver` stops goes by the leaf node's release too. Run the leaf node on the hub's release.
+
+> **Tested by:** `testBuildAcceptsAJetStreamDomainOrApiPrefixFromTheOptionsAndTheDsnQuery`, `testBuildRefusesAJetStreamDomainOrApiPrefixTheClientWouldRefuse`, `testTheContextOfARealConnectHasTheApiPrefixOfTheDomainOrThePrefix`, `testSetupGetAndTheMessageCountSendTheirRequestsUnderTheDomainOrThePrefix`, `testReadmeLeafNodeOptionsAreAccepted`, the Behat scenarios `A transport on the leaf node with the hub's JetStream domain sets up, sends, counts and consumes` and `A transport on the leaf node without a JetStream domain meets no JetStream responder` (`nats_leaf_node.feature`), the example `leaf-node.php` (on the test hub and leaf node, `tests/nats/nats-hub.conf` and `nats-leaf.conf`). The two differences on a leaf node and the account import are measured, not tested.
+
 ## Testing
 
 ### Unit Tests
@@ -2038,9 +2309,9 @@ composer test:mutation:check-log  # no mutant may be killed by the test harness 
 ```
 
 Configuration lives in `infection.json5`. It enforces a minimum MSI of 90% and a minimum covered MSI of
-95%; the suite scores 98.6% (1768 of 1793 mutants killed, with 100% mutation code coverage).
-[docs/TESTS.md](docs/TESTS.md#surviving-mutants) lists the 25 mutants that survive, with the reason for each:
-20 are equivalent, two make no difference with the real client, and three are caught by tests in a child process,
+95%; the suite scores 98.6% (1998 of 2026 mutants killed, with 100% mutation code coverage).
+[docs/TESTS.md](docs/TESTS.md#surviving-mutants) lists the 28 mutants that survive, with the reason for each:
+22 are equivalent, two make no difference with the real client, and four are caught by tests in a child process,
 which a mutant does not reach. CI runs all three commands on the PHP 8.5 job and
 every day. Scores published before, 100% among them, were not
 real: in Infection's mutant processes the client's final classes could not be doubled, so every mutant their

@@ -43,7 +43,8 @@ use IDCT\NatsMessenger\Serializer\IgbinarySerializer;
  *
  * Infrastructure:
  * - Docker Compose manages the NATS containers: plain (4222), TLS (4223), mTLS (4224), a server that drops
- *   idle clients (4225), one in operator mode (4229) and one with a token (4230).
+ *   idle clients (4225), one in operator mode (4229), one with a token (4230), and a leaf node without JetStream
+ *   (4231) with its hub, whose JetStream runs under the domain "hub" (4232).
  * - Connection helpers (`createNatsClient`, `createNatsTlsClient`, `createNatsMtlsClient`, and so on)
  *   route to the correct server based on the `$useTls`/`$useMtls`/... flags.
  *
@@ -59,6 +60,9 @@ class NatsSetupContext implements Context
 
     /** The token of the server in tests/nats/nats-token.conf, for the tests only. */
     private const TEST_TOKEN = 'test-only-token';
+
+    /** The functional app's signer that asks the scenario's signing service, by the id nonce_signer names it with. */
+    private const SIGNING_SERVICE_SIGNER = 'App\Auth\SigningServiceNonceSigner';
 
     private ?Process $natsProcess = null;
     private ?Process $setupProcess = null;
@@ -78,10 +82,16 @@ class NatsSetupContext implements Context
     private bool $useStaleServer = false;
     private bool $useJwtServer = false;
     private bool $useTokenServer = false;
+    /** Whether the scenario's transport is on the leaf node, whose streams live on the hub, where the checks look. */
+    private bool $useLeafNode = false;
     private ?Process $idleSendProcess = null;
     /** @var list<string> The variables of the commands' environment this scenario set. */
     private array $commandEnvironment = [];
     private ?string $seedFile = null;
+    /** The .creds file the scenario's transport reads (creds_file): a copy of one generate.sh wrote, which the scenario replaces. */
+    private ?string $credsFile = null;
+    /** The process that holds a seed and signs nonces for SigningServiceNonceSigner, while a scenario runs one. */
+    private ?Process $signingService = null;
     /** The connection that listens for the MSG_TERMINATED advisories of the transport's consumer, while it does. */
     private ?NatsClient $advisoryClient = null;
     private ?SubscriptionQueue $terminations = null;
@@ -2301,6 +2311,71 @@ class NatsSetupContext implements Context
     }
 
     /**
+     * A second process that holds the seed of a user of the test credentials and signs the nonces it is sent
+     * (examples/_signing-service.php). The commands of the scenario find it through NATS_TEST_SIGNING_SERVICE, and the
+     * functional app's SigningServiceNonceSigner asks it, so that they never have the seed.
+     */
+    #[Given('a signing service holds the seed of :user')]
+    public function aSigningServiceHoldsTheSeedOf(string $user): void
+    {
+        $process = new Process([PHP_BINARY, __DIR__ . '/../../../../examples/_signing-service.php']);
+        $process->setInput($this->credentials()[$user]['seed']);
+        $process->setTimeout(null);
+        $process->start();
+
+        $port = null;
+        $process->waitUntil(static function (string $type, string $output) use (&$port): bool {
+            if (preg_match('/listening on (\d+)/', $output, $match) === 1) {
+                $port = $match[1];
+
+                return true;
+            }
+
+            return false;
+        });
+        if ($port === null) {
+            throw new \RuntimeException('The signing service did not start: ' . $process->getErrorOutput());
+        }
+
+        $this->signingService = $process;
+        $this->setCommandEnvironment('NATS_TEST_SIGNING_SERVICE', 'tcp://127.0.0.1:' . $port);
+    }
+
+    /**
+     * No seed anywhere in the configuration: nonce_signer names the functional app's signer, which asks the signing
+     * service, and nkey names the user the server checks its signature against.
+     */
+    #[Given('I have a messenger transport configured with the signing service and the public key of :user')]
+    public function iHaveAMessengerTransportConfiguredWithTheSigningServiceAndThePublicKeyOf(string $user): void
+    {
+        $this->writeTransportThatLogsInWith(4222, ['nonce_signer' => self::SIGNING_SERVICE_SIGNER, 'nkey' => $this->credentials()[$user]['public']]);
+    }
+
+    #[Given('I have a messenger transport configured with the signing service and no NKey or JWT')]
+    public function iHaveAMessengerTransportConfiguredWithTheSigningServiceAndNoNkeyOrJwt(): void
+    {
+        $this->writeTransportThatLogsInWith(4222, ['nonce_signer' => self::SIGNING_SERVICE_SIGNER]);
+    }
+
+    #[Given('I have a messenger transport configured with the signing service next to a password')]
+    public function iHaveAMessengerTransportConfiguredWithTheSigningServiceNextToAPassword(): void
+    {
+        $this->writeTransportThatLogsInWith(4222, [
+            'nonce_signer' => self::SIGNING_SERVICE_SIGNER,
+            'nkey' => $this->credentials()['nkey_user']['public'],
+            'username' => 'admin',
+            'password' => 'password',
+        ]);
+    }
+
+    #[Given('I have a messenger transport configured with the signing service next to an NKey seed')]
+    public function iHaveAMessengerTransportConfiguredWithTheSigningServiceNextToAnNkeySeed(): void
+    {
+        $user = $this->credentials()['nkey_user'];
+        $this->writeTransportThatLogsInWith(4222, ['nonce_signer' => self::SIGNING_SERVICE_SIGNER, 'nkey' => $user['public'], 'nkey_seed' => $user['seed']]);
+    }
+
+    /**
      * Whatever the command printed, no seed of the test credentials may be in it. A mistyped seed shares its start with
      * the real one, and the console wraps a long line at any character, so this looks for that start without whitespace.
      */
@@ -2755,6 +2830,15 @@ class NatsSetupContext implements Context
     }
 
     /**
+     * The JWT and a signer, with no seed and no nkey: the signing service signs the nonce with the JWT's user's seed.
+     */
+    #[Given('I have a messenger transport on that server with the user\'s JWT and the signing service')]
+    public function iHaveAMessengerTransportOnThatServerWithTheUsersJwtAndTheSigningService(): void
+    {
+        $this->writeTransportThatLogsInWith(4229, ['jwt' => $this->credentials()['jwt_user']['jwt'], 'nonce_signer' => self::SIGNING_SERVICE_SIGNER]);
+    }
+
+    /**
      * The form the README's configuration shows.
      */
     #[Given('I have a messenger transport on that server with the user\'s JWT and seed read from the environment')]
@@ -2840,6 +2924,129 @@ class NatsSetupContext implements Context
     }
 
     /**
+     * The README's creds_file form, with a copy of the user's file that generate.sh wrote (nsc's own output), which the
+     * scenario may replace as a rotation does.
+     */
+    #[Given('I have a messenger transport on that server with the user\'s .creds file')]
+    public function iHaveAMessengerTransportOnThatServerWithTheUsersCredsFile(): void
+    {
+        $this->writeTransportThatLogsInWith(4229, ['creds_file' => $this->credsFileOf('test-user')]);
+    }
+
+    #[Given('I have a messenger transport on that server with the user\'s .creds file and reconnect enabled')]
+    public function iHaveAMessengerTransportOnThatServerWithTheUsersCredsFileAndReconnectEnabled(): void
+    {
+        $this->writeTransportThatLogsInWith(
+            4229,
+            ['creds_file' => $this->credsFileOf('test-user'), 'reconnect' => 'true', 'max_reconnect_attempts' => '30']
+        );
+    }
+
+    /**
+     * The file holds the whole login, so a jwt next to it is refused when the transport is built.
+     */
+    #[Given('I have a messenger transport on that server with the user\'s .creds file and its JWT in the jwt option')]
+    public function iHaveAMessengerTransportOnThatServerWithTheUsersCredsFileAndItsJwtInTheJwtOption(): void
+    {
+        $this->writeTransportThatLogsInWith(4229, ['creds_file' => $this->credsFileOf('test-user'), 'jwt' => $this->credentials()['jwt_user']['jwt']]);
+    }
+
+    #[Given('I have a messenger transport on that server with a .creds file that does not exist')]
+    public function iHaveAMessengerTransportOnThatServerWithACredsFileThatDoesNotExist(): void
+    {
+        $this->credsFile = sys_get_temp_dir() . '/nats-messenger-missing-' . bin2hex(random_bytes(4)) . '.creds';
+        $this->writeTransportThatLogsInWith(4229, ['creds_file' => $this->credsFile]);
+    }
+
+    /**
+     * Stops the server in operator mode, replaces the transport's .creds file while the server is down, as a rotation
+     * would, and starts the server again. A worker that runs through this keeps one process across two connections, so
+     * its second login shows that the transport reads the file on every connect and not once when it was built.
+     */
+    #[When('I restart the NATS server, replacing the .creds file with the bearer user\'s while it is down')]
+    public function iRestartTheNatsServerReplacingTheCredsFileWithTheBearerUsersWhileItIsDown(): void
+    {
+        $this->restartTheServerInOperatorModeReplacingTheCredsFileWith('bearer-user');
+    }
+
+    #[When('I restart the NATS server, replacing the .creds file with the expired user\'s while it is down')]
+    public function iRestartTheNatsServerReplacingTheCredsFileWithTheExpiredUsersWhileItIsDown(): void
+    {
+        $this->restartTheServerInOperatorModeReplacingTheCredsFileWith('expired-user');
+    }
+
+    private function restartTheServerInOperatorModeReplacingTheCredsFileWith(string $user): void
+    {
+        if ($this->credsFile === null) {
+            throw new \RuntimeException('The transport has no .creds file');
+        }
+
+        $this->runDocker(['docker', 'stop', 'nats_test_jwt']);
+        $next = $this->credsFile . '.next';
+        if (!copy($this->generatedCredsFile($user), $next) || !rename($next, $this->credsFile)) {
+            throw new \RuntimeException('Cannot replace ' . $this->credsFile);
+        }
+        $this->runDocker(['docker', 'start', 'nats_test_jwt']);
+
+        $this->waitUntilTheNatsServerAnswersAgain();
+    }
+
+    /**
+     * The worker started earlier stops on its own, and says what the server refused: the file it read for its new
+     * connection holds a JWT that has expired.
+     */
+    #[Then('the consumer should stop with the server\'s authorization error')]
+    public function theConsumerShouldStopWithTheServersAuthorizationError(): void
+    {
+        if (!$this->consumerProcess) {
+            throw new \RuntimeException('Consumer process not started');
+        }
+
+        $deadline = microtime(true) + 90;
+        while ($this->consumerProcess->isRunning()) {
+            if (microtime(true) > $deadline) {
+                $this->consumerProcess->stop(5);
+                throw new \RuntimeException("The consumer did not stop.\nError output: " . $this->consumerProcess->getErrorOutput());
+            }
+            usleep(200000);
+        }
+
+        $this->assertCommandFailedSaying($this->consumerProcess, 'Authorization Violation');
+    }
+
+    /** A copy of the .creds file of $user that generate.sh wrote, for this scenario's transport to read. */
+    private function credsFileOf(string $user): string
+    {
+        $this->credsFile = (string) tempnam(sys_get_temp_dir(), 'nats-messenger-creds-');
+        if (!copy($this->generatedCredsFile($user), $this->credsFile)) {
+            throw new \RuntimeException('Cannot copy the .creds file of ' . $user);
+        }
+
+        return $this->credsFile;
+    }
+
+    private function generatedCredsFile(string $user): string
+    {
+        $file = __DIR__ . '/../../../nats/auth/' . $user . '.creds';
+        if (!is_file($file)) {
+            throw new \RuntimeException('No .creds file of ' . $user . ': run composer nats:start, which generates it (tests/nats/auth/README.md)');
+        }
+
+        return $file;
+    }
+
+    /** @param list<string> $command */
+    private function runDocker(array $command): void
+    {
+        $process = new Process($command);
+        $process->setTimeout(90);
+        $process->run();
+        if (!$process->isSuccessful()) {
+            throw new \RuntimeException(sprintf('%s failed: %s', implode(' ', $command), $process->getErrorOutput()));
+        }
+    }
+
+    /**
      * The test server whose clients log in with a token (tests/nats/nats-token.conf), on port 4230.
      */
     #[Given('the NATS server that logs clients in with a token is running')]
@@ -2872,6 +3079,34 @@ class NatsSetupContext implements Context
     public function theSetupShouldFailWithTheServersAuthorizationError(): void
     {
         $this->assertCommandFailedSaying($this->setupProcess, 'Authorization Violation');
+    }
+
+    /**
+     * The hub whose JetStream runs under the domain "hub" (tests/nats/nats-hub.conf, port 4232) and its leaf node
+     * without JetStream (tests/nats/nats-leaf.conf, port 4231). An open port of the leaf node is not enough: it listens
+     * before its link to the hub is up, so this waits until a client on the leaf node reaches the hub's JetStream.
+     */
+    #[Given('the NATS hub with a JetStream domain and its leaf node are running')]
+    public function theNatsHubWithAJetStreamDomainAndItsLeafNodeAreRunning(): void
+    {
+        $this->shouldNatsBeRunning = true;
+        $this->useLeafNode = true;
+
+        $this->startNatsServer();
+        $this->waitForTestServer('nats-hub', 4232, $this->createNatsHubClient(...));
+        $this->waitForTestServer('nats-leaf', 4231, $this->createNatsLeafClient(...), 'hub');
+    }
+
+    #[Given('I have a messenger transport on the leaf node with the hub\'s JetStream domain')]
+    public function iHaveAMessengerTransportOnTheLeafNodeWithTheHubsJetStreamDomain(): void
+    {
+        $this->writeTransportThatLogsInWith(4231, ['jetstream_domain' => 'hub']);
+    }
+
+    #[Given('I have a messenger transport on the leaf node without a JetStream domain')]
+    public function iHaveAMessengerTransportOnTheLeafNodeWithoutAJetStreamDomain(): void
+    {
+        $this->writeTransportThatLogsInWith(4231, []);
     }
 
     #[Given('I have a messenger transport on that server with ping_after_idle of :seconds second')]
@@ -3233,6 +3468,16 @@ class NatsSetupContext implements Context
             $this->seedFile = null;
         }
 
+        if ($this->credsFile !== null) {
+            @unlink($this->credsFile);
+            $this->credsFile = null;
+        }
+
+        if ($this->signingService !== null) {
+            $this->signingService->stop(0);
+            $this->signingService = null;
+        }
+
         // Remove temporary config file and clear cache
         $configFile = __DIR__ . '/../../config/packages/test_messenger.yaml';
         if (file_exists($configFile)) {
@@ -3249,6 +3494,7 @@ class NatsSetupContext implements Context
         $this->useStaleServer = false;
         $this->useJwtServer = false;
         $this->useTokenServer = false;
+        $this->useLeafNode = false;
         $this->idleSendProcess = null;
         $this->testStreamName = 'stream';
         $this->testSubject = 'test.messages';
@@ -3536,13 +3782,32 @@ class NatsSetupContext implements Context
         return $client;
     }
 
+    /** A client on the hub of the leaf node, whose JetStream it reaches without a domain, as its own. */
+    private function createNatsHubClient(): NatsClient
+    {
+        $client = new NatsClient(new NatsOptions(servers: ['nats://127.0.0.1:4232'], connectTimeoutMs: 5000));
+        $client->connect()->await();
+
+        return $client;
+    }
+
+    /** A client on the leaf node, which reaches the hub's JetStream only with the domain, jetStream(domain: 'hub'). */
+    private function createNatsLeafClient(): NatsClient
+    {
+        $client = new NatsClient(new NatsOptions(servers: ['nats://127.0.0.1:4231'], connectTimeoutMs: 5000));
+        $client->connect()->await();
+
+        return $client;
+    }
+
     /**
-     * Waits until a test server of its own answers JetStream requests. On a stack started before that server was
-     * added, port 4222 is up, so startNatsServer() returned at once, and this port is closed: starts that one service.
+     * Waits until a test server of its own answers JetStream requests, under $domain when one is given. On a stack started
+     * before that server was added, port 4222 is up, so startNatsServer() returned at once, and this port is closed:
+     * starts that one service.
      *
      * @param \Closure(): NatsClient $createClient
      */
-    private function waitForTestServer(string $service, int $port, \Closure $createClient): void
+    private function waitForTestServer(string $service, int $port, \Closure $createClient, ?string $domain = null): void
     {
         $socket = @fsockopen('127.0.0.1', $port, $errno, $errstr, 2);
         if ($socket === false) {
@@ -3554,7 +3819,7 @@ class NatsSetupContext implements Context
         $deadline = microtime(true) + 60;
         while (true) {
             try {
-                $createClient()->jetStream()->accountInfo()->await();
+                $createClient()->jetStream(domain: $domain)->accountInfo()->await();
 
                 return;
             } catch (\Throwable $e) {
@@ -3640,6 +3905,9 @@ class NatsSetupContext implements Context
         }
         if ($this->useTokenServer) {
             return $this->createNatsTokenClient();
+        }
+        if ($this->useLeafNode) {
+            return $this->createNatsHubClient();
         }
         if ($this->useMtls) {
             return $this->createNatsMtlsClient();
