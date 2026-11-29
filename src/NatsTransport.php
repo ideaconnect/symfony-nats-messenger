@@ -1262,11 +1262,18 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
 
     /**
      * Opens NATS connection and initializes JetStream context.
+     *
+     * The context is made for the configured JetStream domain or API prefix, when one is set, so that every JetStream
+     * API request of the transport goes there instead of to `$JS.API.`: the JetStream of a leaf node's hub, or another
+     * account's imported API. Publishes and acknowledgements keep their own subjects either way.
      */
     protected function connect(): void
     {
         $this->client->connect()->await();
-        $this->jetStream = $this->client->jetStream();
+        $this->jetStream = $this->client->jetStream(
+            domain: $this->configuration->jetStreamDomain(),
+            apiPrefix: $this->configuration->jetStreamApiPrefix(),
+        );
     }
 
     /**

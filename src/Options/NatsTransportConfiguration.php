@@ -138,6 +138,32 @@ final readonly class NatsTransportConfiguration
     }
 
     /**
+     * Returns the JetStream domain whose JetStream the transport uses, or null for the JetStream of the connection's
+     * own account.
+     *
+     * With a domain every JetStream API request goes to `$JS.<domain>.API.` instead of `$JS.API.`: a leaf node without
+     * JetStream of its own reaches the JetStream of its hub this way. Publishes and acknowledgements keep their own
+     * subjects. {@see NatsTransport::connect()} hands it to the client's JetStream context. Trimmed, and null when blank
+     * or not a string or integer, as {@see TypeCoercion::nonBlankStringValue()} reads it; the builder refuses a blank
+     * value and one the client would refuse.
+     */
+    public function jetStreamDomain(): ?string
+    {
+        return TypeCoercion::nonBlankStringValue($this->options[TransportOption::JETSTREAM_DOMAIN->value] ?? null);
+    }
+
+    /**
+     * Returns the subject prefix the transport sends its JetStream API requests under in place of `$JS.API.`, or null to
+     * keep that one: the prefix an account imports another account's JetStream API under, such as `JS.from-a.API`. The
+     * client adds the trailing dot when it is missing. Read and checked as {@see jetStreamDomain()} is, which it
+     * excludes.
+     */
+    public function jetStreamApiPrefix(): ?string
+    {
+        return TypeCoercion::nonBlankStringValue($this->options[TransportOption::JETSTREAM_API_PREFIX->value] ?? null);
+    }
+
+    /**
      * Returns stream max age in seconds (0 means unlimited).
      *
      * Used by {@see NatsTransport::setup()} when creating/updating the stream.

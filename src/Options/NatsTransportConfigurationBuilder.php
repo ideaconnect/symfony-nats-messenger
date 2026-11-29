@@ -8,11 +8,13 @@ use IDCT\NATS\Auth\NkeySeedSigner;
 use IDCT\NATS\Auth\NonceSignerInterface;
 use IDCT\NATS\Connection\NatsOptions;
 use IDCT\NATS\Core\NatsClient;
+use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\Exception\NatsException;
 use IDCT\NATS\JetStream\Enum\DiscardPolicy;
 use IDCT\NATS\JetStream\Enum\ReplayPolicy;
 use IDCT\NATS\JetStream\Enum\RetentionPolicy;
 use IDCT\NATS\JetStream\Enum\StorageBackend;
+use IDCT\NATS\JetStream\JetStreamApi;
 use IDCT\NatsMessenger\TypeCoercion;
 use InvalidArgumentException;
 use Psr\Container\ContainerInterface;
@@ -78,6 +80,9 @@ final class NatsTransportConfigurationBuilder
         TransportOption::RECONNECT->value => false,
         TransportOption::MAX_RECONNECT_ATTEMPTS->value => null,
         TransportOption::RESEND_ON_RECONNECT->value => false,
+        // null for both: the JetStream API of the connection's own account, under $JS.API.
+        TransportOption::JETSTREAM_DOMAIN->value => null,
+        TransportOption::JETSTREAM_API_PREFIX->value => null,
         TransportOption::MAX_ACK_PENDING->value => null,
         TransportOption::INACTIVE_THRESHOLD->value => null,
         TransportOption::REPLAY_POLICY->value => null,
@@ -582,6 +587,7 @@ final class NatsTransportConfigurationBuilder
         }
         $this->assertDuplicateWindowNotExceedingMaxAge($configuration);
         $this->assertResendOnReconnect($configuration);
+        $this->assertJetStreamDomainOrApiPrefix($configuration);
         $this->normalizeStorageBackend($configuration);
         $this->normalizeStreamRetention($configuration);
         $this->normalizeStreamDiscard($configuration);
@@ -994,6 +1000,75 @@ final class NatsTransportConfigurationBuilder
                 TypeCoercion::stringValue($configuration[TransportOption::REQUEST_TIMEOUT->value]),
             ));
         }
+    }
+
+    /**
+     * Validates the two options that send the transport's JetStream API requests somewhere other than `$JS.API.`:
+     * jetstream_domain, for the JetStream of a hub that a leaf node without JetStream of its own reaches under
+     * `$JS.<domain>.API.`, and jetstream_api_prefix, for the JetStream API of another account that the connection's
+     * account imports under a prefix of its own. Both default to null, the JetStream of the connection's own account.
+     *
+     * A value must be a non-empty string; surrounding whitespace is ignored, as the configuration accessors trim it. The
+     * rest is the client's own rule, {@see JetStreamApi::resolvePrefix()}, which {@see NatsClient::jetStream()} applies
+     * when the transport connects: it refuses the two options together, a domain that is not a single subject token, and
+     * a prefix with an empty token, a wildcard or whitespace. Asking it here makes a mistake fail when the transport is
+     * built rather than as "no responders" at the first request. Its JetStreamException repeats the value as it was
+     * typed, so it is replaced by an error of the builder's own, which repeats the value only when it is plain
+     * ({@see quotedIfPlain()}) and chains nothing: a DSN query typed with a `;` puts more than the domain into it.
+     *
+     * @param array<string, mixed> $configuration Merged configuration array
+     *
+     * @throws InvalidArgumentException When a value is not a non-empty string, both are set, or the client refuses one.
+     */
+    private function assertJetStreamDomainOrApiPrefix(#[\SensitiveParameter] array $configuration): void
+    {
+        $domain = $this->nonBlankStringOption($configuration, TransportOption::JETSTREAM_DOMAIN);
+        $apiPrefix = $this->nonBlankStringOption($configuration, TransportOption::JETSTREAM_API_PREFIX);
+
+        try {
+            JetStreamApi::resolvePrefix($domain, $apiPrefix);
+        } catch (JetStreamException) {
+            throw new InvalidArgumentException(match (true) {
+                $domain !== null && $apiPrefix !== null => sprintf(
+                    'The %s and %s options cannot be combined: a JetStream domain stands for the API prefix $JS.<domain>.API. Set the one the server needs.',
+                    TransportOption::JETSTREAM_DOMAIN->value,
+                    TransportOption::JETSTREAM_API_PREFIX->value,
+                ),
+                $domain !== null => sprintf(
+                    'Invalid %s option%s. A JetStream domain is a single subject token, without whitespace, control characters, ".", "*" or ">".',
+                    TransportOption::JETSTREAM_DOMAIN->value,
+                    $this->quotedIfPlain($domain),
+                ),
+                default => sprintf(
+                    'Invalid %s option%s. A JetStream API prefix is a subject of non-empty tokens, without whitespace, control characters, "*" or ">".',
+                    TransportOption::JETSTREAM_API_PREFIX->value,
+                    $this->quotedIfPlain($apiPrefix ?? ''),
+                ),
+            });
+        }
+    }
+
+    /**
+     * The value of an optional string option, trimmed, or null when it is not set.
+     *
+     * @param array<string, mixed> $configuration Merged configuration array
+     *
+     * @throws InvalidArgumentException When the option is set to anything but a string or an integer with a character
+     *                                  other than whitespace.
+     */
+    private function nonBlankStringOption(#[\SensitiveParameter] array $configuration, TransportOption $option): ?string
+    {
+        $value = $configuration[$option->value] ?? null;
+        if ($value === null) {
+            return null;
+        }
+
+        $normalized = TypeCoercion::nonBlankStringValue($value);
+        if ($normalized === null) {
+            throw new InvalidArgumentException(sprintf('The %s option must be a non-empty string.', $option->value));
+        }
+
+        return $normalized;
     }
 
     /**

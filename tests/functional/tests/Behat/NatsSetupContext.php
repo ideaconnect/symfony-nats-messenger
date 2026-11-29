@@ -43,7 +43,8 @@ use IDCT\NatsMessenger\Serializer\IgbinarySerializer;
  *
  * Infrastructure:
  * - Docker Compose manages the NATS containers: plain (4222), TLS (4223), mTLS (4224), a server that drops
- *   idle clients (4225), one in operator mode (4229) and one with a token (4230).
+ *   idle clients (4225), one in operator mode (4229), one with a token (4230), and a leaf node without JetStream
+ *   (4231) with its hub, whose JetStream runs under the domain "hub" (4232).
  * - Connection helpers (`createNatsClient`, `createNatsTlsClient`, `createNatsMtlsClient`, and so on)
  *   route to the correct server based on the `$useTls`/`$useMtls`/... flags.
  *
@@ -81,6 +82,8 @@ class NatsSetupContext implements Context
     private bool $useStaleServer = false;
     private bool $useJwtServer = false;
     private bool $useTokenServer = false;
+    /** Whether the scenario's transport is on the leaf node, whose streams live on the hub, where the checks look. */
+    private bool $useLeafNode = false;
     private ?Process $idleSendProcess = null;
     /** @var list<string> The variables of the commands' environment this scenario set. */
     private array $commandEnvironment = [];
@@ -2839,6 +2842,34 @@ class NatsSetupContext implements Context
         $this->assertCommandFailedSaying($this->setupProcess, 'Authorization Violation');
     }
 
+    /**
+     * The hub whose JetStream runs under the domain "hub" (tests/nats/nats-hub.conf, port 4232) and its leaf node
+     * without JetStream (tests/nats/nats-leaf.conf, port 4231). An open port of the leaf node is not enough: it listens
+     * before its link to the hub is up, so this waits until a client on the leaf node reaches the hub's JetStream.
+     */
+    #[Given('the NATS hub with a JetStream domain and its leaf node are running')]
+    public function theNatsHubWithAJetStreamDomainAndItsLeafNodeAreRunning(): void
+    {
+        $this->shouldNatsBeRunning = true;
+        $this->useLeafNode = true;
+
+        $this->startNatsServer();
+        $this->waitForTestServer('nats-hub', 4232, $this->createNatsHubClient(...));
+        $this->waitForTestServer('nats-leaf', 4231, $this->createNatsLeafClient(...), 'hub');
+    }
+
+    #[Given('I have a messenger transport on the leaf node with the hub\'s JetStream domain')]
+    public function iHaveAMessengerTransportOnTheLeafNodeWithTheHubsJetStreamDomain(): void
+    {
+        $this->writeTransportThatLogsInWith(4231, ['jetstream_domain' => 'hub']);
+    }
+
+    #[Given('I have a messenger transport on the leaf node without a JetStream domain')]
+    public function iHaveAMessengerTransportOnTheLeafNodeWithoutAJetStreamDomain(): void
+    {
+        $this->writeTransportThatLogsInWith(4231, []);
+    }
+
     #[Given('I have a messenger transport on that server with ping_after_idle of :seconds second')]
     #[Given('I have a messenger transport on that server with ping_after_idle of :seconds seconds')]
     public function iHaveAMessengerTransportOnThatServerWithPingAfterIdleOfSeconds(int $seconds): void
@@ -3224,6 +3255,7 @@ class NatsSetupContext implements Context
         $this->useStaleServer = false;
         $this->useJwtServer = false;
         $this->useTokenServer = false;
+        $this->useLeafNode = false;
         $this->idleSendProcess = null;
         $this->testStreamName = 'stream';
         $this->testSubject = 'test.messages';
@@ -3511,13 +3543,32 @@ class NatsSetupContext implements Context
         return $client;
     }
 
+    /** A client on the hub of the leaf node, whose JetStream it reaches without a domain, as its own. */
+    private function createNatsHubClient(): NatsClient
+    {
+        $client = new NatsClient(new NatsOptions(servers: ['nats://127.0.0.1:4232'], connectTimeoutMs: 5000));
+        $client->connect()->await();
+
+        return $client;
+    }
+
+    /** A client on the leaf node, which reaches the hub's JetStream only with the domain, jetStream(domain: 'hub'). */
+    private function createNatsLeafClient(): NatsClient
+    {
+        $client = new NatsClient(new NatsOptions(servers: ['nats://127.0.0.1:4231'], connectTimeoutMs: 5000));
+        $client->connect()->await();
+
+        return $client;
+    }
+
     /**
-     * Waits until a test server of its own answers JetStream requests. On a stack started before that server was
-     * added, port 4222 is up, so startNatsServer() returned at once, and this port is closed: starts that one service.
+     * Waits until a test server of its own answers JetStream requests, under $domain when one is given. On a stack started
+     * before that server was added, port 4222 is up, so startNatsServer() returned at once, and this port is closed:
+     * starts that one service.
      *
      * @param \Closure(): NatsClient $createClient
      */
-    private function waitForTestServer(string $service, int $port, \Closure $createClient): void
+    private function waitForTestServer(string $service, int $port, \Closure $createClient, ?string $domain = null): void
     {
         $socket = @fsockopen('127.0.0.1', $port, $errno, $errstr, 2);
         if ($socket === false) {
@@ -3529,7 +3580,7 @@ class NatsSetupContext implements Context
         $deadline = microtime(true) + 60;
         while (true) {
             try {
-                $createClient()->jetStream()->accountInfo()->await();
+                $createClient()->jetStream(domain: $domain)->accountInfo()->await();
 
                 return;
             } catch (\Throwable $e) {
@@ -3615,6 +3666,9 @@ class NatsSetupContext implements Context
         }
         if ($this->useTokenServer) {
             return $this->createNatsTokenClient();
+        }
+        if ($this->useLeafNode) {
+            return $this->createNatsHubClient();
         }
         if ($this->useMtls) {
             return $this->createNatsMtlsClient();

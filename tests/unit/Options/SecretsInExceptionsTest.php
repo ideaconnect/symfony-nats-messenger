@@ -392,15 +392,20 @@ final class SecretsInExceptionsTest extends TestCase
         yield 'stream_storage' => ['nats://localhost:4222/test-stream/test-topic?stream_storage=disk', "Invalid stream_storage option 'disk'."];
         yield 'a boolean' => ['nats://localhost:4222/test-stream/test-topic?stream_deny_delete=perhaps', "Invalid stream_deny_delete option 'perhaps'."];
         yield '50 characters, the longest repeated' => ['nats://localhost:4222/test-stream/test-topic?retry_handler=' . str_repeat('x', 50), "'" . str_repeat('x', 50) . "'"];
+        yield 'a JetStream domain' => ['nats://localhost:4222/test-stream/test-topic?jetstream_domain=a.b', "Invalid jetstream_domain option 'a.b'."];
+        yield 'a JetStream API prefix' => ['nats://localhost:4222/test-stream/test-topic?jetstream_api_prefix=a..b', "Invalid jetstream_api_prefix option 'a..b'."];
     }
 
     #[DataProvider('plainMistakes')]
     public function testAPlainMistakeIsRepeatedInTheError(string $dsn, string $expected): void
     {
-        $this->expectException(\InvalidArgumentException::class);
-        $this->expectExceptionMessage($expected);
-
-        (new NatsTransportConfigurationBuilder())->build($dsn);
+        try {
+            (new NatsTransportConfigurationBuilder())->build($dsn);
+            self::fail('The mistake was accepted.');
+        } catch (\InvalidArgumentException $thrown) {
+            self::assertStringContainsString($expected, $thrown->getMessage());
+            self::assertNull($thrown->getPrevious());
+        }
     }
 
     /**
@@ -432,7 +437,8 @@ final class SecretsInExceptionsTest extends TestCase
     }
 
     /**
-     * The same for a name in the DSN's path, where a query typed with & instead of ? ends up.
+     * The same for a name in the DSN's path, where a query typed with & instead of ? ends up, and for a JetStream domain
+     * or API prefix, whose own error the client would give with the value as typed (#173).
      *
      * @return iterable<string, array{string, string}>
      */
@@ -440,6 +446,9 @@ final class SecretsInExceptionsTest extends TestCase
     {
         yield 'a stream' => ['nats://localhost:4222/orders&seed=abc/test-topic', 'NATS stream name contains invalid characters.'];
         yield 'a topic' => ['nats://localhost:4222/test-stream/orders&seed=abc', 'NATS topic name contains invalid characters.'];
+        yield 'a JetStream domain with a ;' => ['nats://localhost:4222/test-stream/test-topic?jetstream_domain=a.b;seed=abc', 'Invalid jetstream_domain option. A JetStream domain is'];
+        yield 'a JetStream domain with a second ?' => ['nats://localhost:4222/test-stream/test-topic?jetstream_domain=a.b?seed=abc', 'Invalid jetstream_domain option. A JetStream domain is'];
+        yield 'a JetStream API prefix with an encoded &' => ['nats://localhost:4222/test-stream/test-topic?jetstream_api_prefix=a..b%26seed=abc', 'Invalid jetstream_api_prefix option. A JetStream API prefix is'];
     }
 
     #[DataProvider('shortNamesWithACharacterOfAQuery')]
@@ -450,6 +459,8 @@ final class SecretsInExceptionsTest extends TestCase
             self::fail('An invalid name was accepted.');
         } catch (\InvalidArgumentException $thrown) {
             self::assertStringStartsWith($expectedStart, $thrown->getMessage());
+            self::assertStringNotContainsString('seed', $thrown->getMessage());
+            self::assertNull($thrown->getPrevious());
         }
     }
 
