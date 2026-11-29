@@ -220,6 +220,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **`docs/PROJECT_MEMORY.md`**: `LoginCombinationsTest` has 128 combinations since `creds_file` (#104), not 64 (#171).
 - **README, "Long-Running Handlers" and "Batching Explained"**: from Messenger 8.1.12 on (8.2 included), a
   keepalive covers the message being handled and the messages of the same pull that still wait for their
   turn; before, the message being handled only. What `ack_wait` and `batching` must cover without

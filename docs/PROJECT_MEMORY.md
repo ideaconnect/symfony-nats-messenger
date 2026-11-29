@@ -262,7 +262,7 @@ apply only with the option on.
   dump and its first 32 bytes are the seed; its frames and `encodeConnect`'s are unmarked; the wording of a seed on a
   server with no nonce, which `reconnect: true` retries for about 43 s. Real logins run in the functional suite and
   the examples: NKey on `nats`, `nats-tls` and `nats-mtls`, JWT on `nats-jwt`, token on `nats-token`, also across a restart
-  for NKey and JWT. On every `composer test` the 64 combinations in `LoginCombinationsTest` are refused when built, or go
+  for NKey and JWT. On every `composer test` the 128 combinations in `LoginCombinationsTest` are refused when built, or go
   through the real client as a CONNECT that carries them. Measured by hand, not in the suite: cluster failover with a seed, a JWT that expires under a worker.
   A scenario that restarts a server must wait for the worker's connection first, as `I start a messenger consumer expecting
   :count messages` does: on CI's runners the console boots after the restart begins, so without the wait nothing reconnects
