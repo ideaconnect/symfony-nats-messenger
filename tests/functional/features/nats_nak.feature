@@ -159,7 +159,7 @@ Feature: NATS-native retry via NAK
     And the test cluster is running
     And the retry state directory is clean
     And the test files directory is clean
-    And I have a messenger transport on the test cluster configured with "stream_max_age=900&stream_replicas=3&retry_handler=<mode>&nak_delay=1&ack_wait=30&reconnect=1&max_reconnect_attempts=30" and the retry strategy "{ max_retries: 3, delay: 1000, multiplier: 2, jitter: 0 }"
+    And I have a messenger transport on the test cluster configured with "stream_max_age=900&stream_replicas=3&retry_handler=<mode><nak_delay>&ack_wait=30&reconnect=1&max_reconnect_attempts=30" and the retry strategy "{ max_retries: 3, delay: 1000, multiplier: 2, jitter: 0 }"
     And the NATS stream is set up
     And the transport connects to the server that leads its stream
     When I send 1 retryable failing message whose first run is held
@@ -172,6 +172,6 @@ Feature: NATS-native retry via NAK
     And the transport's consumer should have nothing left to deliver or to wait for
 
     Examples:
-      | mode    | wait |
-      | symfony | 0    |
-      | nats    | 1000 |
+      | mode    | nak_delay    | wait |
+      | symfony |              | 0    |
+      | nats    | &nak_delay=1 | 1000 |
