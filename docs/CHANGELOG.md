@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing & CI
 
+- **A pull request's CI run is cancelled when a newer commit of the pull request starts one** (#170), running or
+  pending, so the runners go to the current heads. Runs started by a push to `main` or `new-client` are never
+  cancelled: each has a concurrency group of its own.
 - **Two Behat scenarios and the example `serializer-exception.php` pin what an exception of the serializer other
   than a `MessageDecodingFailedException` costs** (#126), through a serializer whose `decode()` always throws a
   `\RuntimeException`. What settles it depends on the installed Symfony Messenger release: from 8.1 on,
@@ -184,10 +187,6 @@ nats-server 2.14.10 and 2.15.3 as the releases whose stop gives a pull no 503 (#
   need. `composer update` installs it.
 
 ### Testing & CI
-
-- **A pull request's CI run is cancelled when a newer commit of the pull request starts one** (#170), running or
-  pending, so the runners go to the current heads. Runs started by a push to `main` or `new-client` are never
-  cancelled: each has a concurrency group of its own.
 
 - **A transport whose JetStream API requests go under a domain or a prefix (#173)**:
   `testBuildAcceptsAJetStreamDomainOrApiPrefixFromTheOptionsAndTheDsnQuery`,
