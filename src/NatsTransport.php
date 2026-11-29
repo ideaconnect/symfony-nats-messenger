@@ -36,6 +36,7 @@ use IDCT\NatsMessenger\Stamp\DeduplicationIdStamp;
 use IDCT\NatsMessenger\Stamp\ReceivedInNatsModeStamp;
 use IDCT\NatsMessenger\Stamp\UnrecoverableFailureStamp;
 use LogicException;
+use Psr\Container\ContainerInterface;
 use Psr\Log\LoggerInterface;
 use RuntimeException;
 use Symfony\Component\Messenger\Envelope;
@@ -104,9 +105,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
 
     /**
      * Whether the setup() now running warns about a nats-mode stream that loses what max_deliver stops
-     * ({@see warnIfNatsModeLosesWhatMaxDeliverStops()}): not when auto_setup runs it for a send.
+     * ({@see warnIfNatsModeLosesWhatMaxDeliverStops()}) and about a positive nak_delay that has no effect in
+     * symfony mode ({@see warnIfNakDelayHasNoEffect()}): not when auto_setup runs it for a send.
      */
-    private bool $warnAboutWhatMaxDeliverStops = true;
+    private bool $setupWarnsTheOperator = true;
 
     /** Tracks whether the one-shot {@see autoSetupIfEnabled()} provisioning has already run this instance. */
     private bool $autoSetupDone = false;
@@ -223,6 +225,11 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     private bool $retryDelayDroppedReported = false;
 
     /**
+     * Whether {@see warnIfNakDelayHasNoEffect()} has logged, which it does once.
+     */
+    private bool $nakDelayWithoutEffectReported = false;
+
+    /**
      * Creates a transport instance from DSN/options and optional serializer override.
      *
      * Parses the DSN and options via {@see NatsTransportConfigurationBuilder}, sets up
@@ -238,8 +245,13 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      *                                           keeps it as well, for a warning in nats mode when Symfony's retry
      *                                           strategy is on ({@see warnThatSymfonysRetryStrategyIsOn()}). The
      *                                           bundle hands the application's logger to {@see NatsTransportFactory}.
+     * @param ContainerInterface|null $nonceSigners The services the nonce_signer option can name, by their ids: a
+     *                                           signer of the server's nonce that keeps the seed out of this process.
+     *                                           The bundle hands the factory a locator of the services tagged
+     *                                           {@see NatsTransportConfigurationBuilder::NONCE_SIGNER_TAG}. Without
+     *                                           it a transport that names a signer is refused when it is built.
      */
-    public function __construct(#[\SensitiveParameter] string $dsn, #[\SensitiveParameter] array $options, ?SerializerInterface $serializer = null, ?LoggerInterface $logger = null)
+    public function __construct(#[\SensitiveParameter] string $dsn, #[\SensitiveParameter] array $options, ?SerializerInterface $serializer = null, ?LoggerInterface $logger = null, ?ContainerInterface $nonceSigners = null)
     {
         $this->logger = $logger;
 
@@ -258,7 +270,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             $this->serializer = new PhpSerializer();
         }
 
-        $configuration = (new NatsTransportConfigurationBuilder())->build($dsn, $options, $logger);
+        $configuration = (new NatsTransportConfigurationBuilder())->build($dsn, $options, $logger, $nonceSigners);
         $this->configuration = $configuration;
         $this->topic = $configuration->topic;
         $this->streamName = $configuration->streamName;
@@ -774,6 +786,35 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     }
 
     /**
+     * Logs a warning, once per transport object, when symfony mode has a positive nak_delay, which has no effect
+     * there (#117): only {@see sendNak()} reads {@see NatsTransportConfiguration::nakDelayMs()}, and only nats
+     * mode reaches it, through {@see handleFailedDelivery()} and through the NAK of a retry nats mode left out
+     * ({@see nakForRetry()}). Symfony mode TERMs a failed message instead, and Symfony's own retry strategy times
+     * its retry.
+     *
+     * Called from {@see get()} (a worker) and from {@see setup()}, guarded there the same as
+     * {@see warnIfNatsModeLosesWhatMaxDeliverStops()}: not when auto_setup runs setup() for a send. A send is not
+     * provisioning and never calls this on its own, for the same reason that guard exists - the transport is
+     * built once per request under PHP-FPM, and a warning at every send would repeat on every such request.
+     */
+    private function warnIfNakDelayHasNoEffect(): void
+    {
+        if ($this->nakDelayWithoutEffectReported || $this->configuration->nakDelayMs() === 0 || $this->configuration->retryHandler() !== RetryHandler::SYMFONY) {
+            return;
+        }
+
+        $this->nakDelayWithoutEffectReported = true;
+        $this->logger?->warning(sprintf(
+            'nak_delay=%s on stream "%s", subject "%s" has no effect with retry_handler: symfony: the transport'
+            . ' TERMs a failed message, and Symfony\'s retry strategy times its retry. Remove nak_delay, or use'
+            . ' retry_handler: nats.',
+            $this->configuration->nakDelayMs() / 1000,
+            $this->streamName,
+            $this->topic,
+        ));
+    }
+
+    /**
      * Pulls and decodes a batch of envelopes from JetStream.
      *
      * Fetches up to {@see NatsTransportConfiguration::batching()} messages with the
@@ -800,6 +841,9 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * instead, in either mode ({@see pullEndedByTheServer()}). So is a 503 from a server that is going
      * away, in a graceful stop or lame duck mode, which the client's diagnosis of the 503 tells from a
      * missing consumer ({@see pullMetAServerGoingAway()}, #106).
+     * With creds_file, a pull the server ended at the expiry of the JWT the connection logged in with
+     * (`User Authentication Expired`) is an empty batch too while the file holds a JWT that has not expired, which the
+     * next connection logs in with ({@see pullEndedByAnExpiryTheFileRenewed()}).
      *
      * A pull the server refuses because the connection is at its subscription limit fails with a
      * TransportException that names the stream, the consumer and the limit ({@see fetchBatchMessages()}).
@@ -820,6 +864,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      */
     public function get(/* int $fetchSize = 1 */): iterable // @phpstan-ignore parameter.notFound (declared in a comment, as ReceiverInterface declares it until Symfony 9)
     {
+        $this->warnIfNakDelayHasNoEffect();
         $this->autoSetupIfEnabled();
         // A worker is the process that sends Symfony's delayed retries, so it checks before its first pull.
         $this->assertTheStreamKeepsDelayedMessages(null);
@@ -832,6 +877,12 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             if ($messages === null) {
                 return [];
             }
+        } catch (ConnectionException $exception) {
+            if (!$this->pullEndedByAnExpiryTheFileRenewed($exception)) {
+                throw $exception;
+            }
+
+            return [];
         }
 
         foreach ($messages as $message) {
@@ -1211,11 +1262,18 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
 
     /**
      * Opens NATS connection and initializes JetStream context.
+     *
+     * The context is made for the configured JetStream domain or API prefix, when one is set, so that every JetStream
+     * API request of the transport goes there instead of to `$JS.API.`: the JetStream of a leaf node's hub, or another
+     * account's imported API. Publishes and acknowledgements keep their own subjects either way.
      */
     protected function connect(): void
     {
         $this->client->connect()->await();
-        $this->jetStream = $this->client->jetStream();
+        $this->jetStream = $this->client->jetStream(
+            domain: $this->configuration->jetStreamDomain(),
+            apiPrefix: $this->configuration->jetStreamApiPrefix(),
+        );
     }
 
     /**
@@ -1316,8 +1374,9 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             }
 
             // The live stream: an update leaves an existing stream's retention as it was.
-            if ($this->warnAboutWhatMaxDeliverStops) {
+            if ($this->setupWarnsTheOperator) {
                 $this->warnIfNatsModeLosesWhatMaxDeliverStops($streamInfo);
+                $this->warnIfNakDelayHasNoEffect();
             }
 
             $consumerConfiguration = ConsumerConfiguration::create()
@@ -1398,9 +1457,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * done-flag is set only after {@see setup()} succeeds, so a transient provisioning failure is
      * retried on the next call rather than silently skipped.
      *
-     * A setup for a send does not warn about a nats-mode stream that loses what max_deliver stops: that warning is
-     * for the operator, who runs `messenger:setup-transports` or a worker, and a process that only sends sets the
-     * stream up once per transport object, which is once per request under PHP-FPM.
+     * A setup for a send does not warn about a nats-mode stream that loses what max_deliver stops, nor about a
+     * nak_delay without effect: those warnings are for the operator, who runs `messenger:setup-transports` or a
+     * worker, and a process that only sends sets the stream up once per transport object, which is once per request
+     * under PHP-FPM.
      */
     private function autoSetupIfEnabled(bool $toSend = false): void
     {
@@ -1417,11 +1477,11 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             return;
         }
 
-        $this->warnAboutWhatMaxDeliverStops = !$toSend;
+        $this->setupWarnsTheOperator = !$toSend;
         try {
             $this->setup();
         } finally {
-            $this->warnAboutWhatMaxDeliverStops = true;
+            $this->setupWarnsTheOperator = true;
         }
         $this->autoSetupDone = true;
         $this->reconnectsAtSetup = $this->clientOwnsRecovery() ? $this->client->statistics()->reconnects : null;
@@ -1601,6 +1661,41 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
         }
 
         return $cause === NoRespondersCause::ServerGoingAway;
+    }
+
+    /**
+     * Whether a pull failed because the server ended the connection at the expiry of the JWT it logged in with, while the
+     * creds_file holds a JWT that has not expired.
+     *
+     * At the expiry of a user's JWT nats-server sends `-ERR 'User Authentication Expired'` and closes the connection. The
+     * pull in flight fails with that frame's error, or with reconnect off as `Reconnect is disabled` with the frame's
+     * error as its previous one, and a running worker stops on it, though the next connection reads the file again and
+     * logs in with the JWT it holds now ({@see Options\CredentialsFile}). So while that JWT has not expired the pull is an
+     * empty batch. The next operation checks the connection first, as the failed pull armed that check
+     * ({@see awaitOnConnection()}): without reconnect the client is closed and the transport dials again, with it the
+     * client has recovered or is recovering on its own.
+     *
+     * Only with creds_file: a jwt option is fixed for the life of the transport, and stopping with the server's error
+     * is the clearer outcome there. Only for the user's JWT: a new user JWT cannot cure `Account Authentication Expired`.
+     * And only while the file's JWT has not expired, so that a file nobody renewed stops the worker with the server's
+     * reason rather than with a bare `Authorization Violation` at the next connect. A connection lost without that
+     * frame, such as `Reconnect is disabled` over a broken pipe, stays a lost connection. The text is matched, as
+     * {@see pullEndedByTheServer()} matches it: the client's own classifier is internal.
+     */
+    private function pullEndedByAnExpiryTheFileRenewed(ConnectionException $exception): bool
+    {
+        $credentialsFile = $this->configuration->credentialsFile();
+        if ($credentialsFile === null) {
+            return false;
+        }
+
+        for ($cause = $exception; $cause !== null; $cause = $cause->getPrevious()) {
+            if (stripos($cause->getMessage(), 'User Authentication Expired') !== false) {
+                return $credentialsFile->holdsAnUnexpiredJwt();
+            }
+        }
+
+        return false;
     }
 
     /**

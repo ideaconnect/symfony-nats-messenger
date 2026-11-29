@@ -16,13 +16,18 @@ behaviour still works. In an application the same DSN and options go under `fram
 | `retry-via-nak-server-behaviour.php` | what the server does with a NAK retry it holds: a delay too long for it is cut and the message held, a retry that waits longer than `stream_max_age` loses its message, and a consumer's `backoff` adds `backoff[n] - backoff[0]` to each retry |
 | `retry-via-nak-across-a-restart.php` | a NAK retry that waits while the server restarts is still redelivered, once, up to a second early (needs docker) |
 | `retry-via-copy-or-nak.php` | the same failure under `retry_via: copy` and `nak`: what a second consumer on the subject receives and the stream stores, what a waiting retry holds back with `max_ack_pending: 1`, and how long a 0.3 s retry waits, with `scheduled_messages` as well on NATS 2.12 and later |
+| `retry-via-copy.php` | `retry_via: copy`, the default, under Symfony's Worker with its retry and failure-transport listeners: a message that keeps failing is retried through copies that run at once, as a copy drops its delay without `scheduled_messages`, then TERMed with one copy in the failure transport and the message and its copies in the stream; a message given up on without a failure transport, under `copy` and `nak`, stays on a limits stream and leaves a work-queue or interest one; an unrecoverable failure runs once; a `RecoverableMessageHandlingException` is retried past `max_retries` until it is handled; a message that cannot be decoded fails once as unrecoverable on Symfony Messenger 8.1.11 and later, and before 8.1 is TERMed at once with `get()` throwing the decode error |
+| `nats-retry-backoff.php` | `retry_handler: nats` with `max_deliver: 3` and `backoff: [1, 2]` under Symfony's Worker: with `nak_delay` the redeliveries of a message that keeps failing come `nak_delay` plus `backoff[n] - backoff[0]` after the failures, without it a plain NAK comes back at once, and a delivery nobody settled comes back after the backoff, which replaces `ack_wait` |
 | `delayed-messages.php` | `scheduled_messages`: a message sent with a `DelayStamp` arrives when its time has come, on NATS 2.12 and later; on an older server `setup()` and the send of a delayed message are refused, so nothing is stored that would never be delivered; on a stream with interest retention `setup()` is refused until a consumer has interest in the delayed subjects |
 | `request-timeout.php` | `request_timeout`, and sending again, with the same deduplication id, a message whose send timed out |
 | `keepalive.php` | `keepalive()` from a SIGALRM handler, as `messenger:consume --keepalive` calls it (needs pcntl) |
 | `connection-checks.php` | `ping_after_idle`, and a new dial once the connection is gone |
 | `jwt-login.php` | `jwt` with `nkey_seed` logs in as a user of a server in operator mode, for `setup()`, sending and receiving; the JWT with another user's seed and an expired JWT are refused by the server, and the JWT alone or a seed in the `jwt` option when the transport is built |
+| `creds-login.php` | `creds_file` logs in from a user's `.creds` file on the same server, for `setup()`, sending and receiving; one transport then logs in as another user once that user's file replaced the first and the transport closed, and is refused by the server once an expired user's file is in its place, as the file is read on every connect; `creds_file` next to a `jwt` and a missing file are refused when the transport is built |
 | `nkey-login.php` | `nkey_seed` alone logs in as a user the server knows by its public key, for `setup()`, sending and receiving; a seed the server does not know is refused by the server, and the public key alone or a seed next to a password when the transport is built |
+| `external-signer.php` | `nonce_signer` with `nkey`: a signer that asks another process, which holds the seed, logs in as a user the server knows by its public key, for `setup()`, sending and receiving; a signing process with another user's seed is refused by the server, and a signer with neither `nkey` nor `jwt` or next to a seed when the transport is built |
 | `token-login.php` | `token` logs in to a server whose clients share one token, for `setup()`, sending and receiving; a wrong token is refused |
+| `leaf-node.php` | `jetstream_domain: hub` on a leaf node without JetStream: `setup()`, sending, the queue depth, receiving and acknowledging through the hub's JetStream, with the stream on the hub; without the option `setup()` meets no JetStream responder |
 | `reconnect.php` | `reconnect: true`: a worker polls through a restart of its server, the pull in flight ends empty (`409 Server Shutdown`), `auto_setup` recreates the memory stream the restart lost, and the client logs through the transport's logger (needs docker) |
 | `cluster-failover.php` | `reconnect: true` on a cluster: the server a worker is connected to stops, the client fails over to a server it learned from the cluster, and the worker receives everything (needs the cluster and docker) |
 | `handler-failing-during-failover.php` | both retry modes with `reconnect: true` on a cluster, under Symfony's Worker and retry listener: the handler stops the worker's server and fails, and the worker carries on through another server. In symfony mode Symfony's retry copy is stored there and handled at once; in nats mode the NAK reaches the cluster and the message comes back `nak_delay` later (needs the cluster and docker) |
@@ -38,21 +43,27 @@ php examples/keepalive.php          # or one at a time
 
 `NATS_DSN` points the single-server examples at another server, as `nats-jetstream://[user:password@]host:port`.
 Each example works on a stream of its own and deletes it when done. `_bootstrap.php` holds what they share, and
-`_retry_via.php` what the `retry-via-*` examples share (Symfony's Worker with its retry and failure-transport
-listeners); neither is an example.
+`_retry_via.php` what the `retry-via-*` examples and `nats-retry-backoff.php` share (Symfony's Worker with its retry and
+failure-transport listeners), and `_signing-service.php` is the process that holds the seed for `external-signer.php`;
+none is an example.
 
 ## The login examples
 
-A login example needs a server that knows the credentials it shows, so `NATS_DSN` does not move it:
+A login example needs a server that knows the credentials it shows, and `leaf-node.php` a leaf node and its hub, so
+`NATS_DSN` does not move them:
 
 | Example | Test server (and container) | Port |
 |---|---|---|
 | `nkey-login.php` | `nats_test` (`tests/nats/nats.conf`) | 4222 |
+| `external-signer.php` | `nats_test` (`tests/nats/nats.conf`) | 4222 |
 | `jwt-login.php` | `nats_test_jwt` (`tests/nats/nats-jwt.conf`, in operator mode) | 4229 |
+| `creds-login.php` | `nats_test_jwt` (`tests/nats/nats-jwt.conf`, in operator mode) | 4229 |
 | `token-login.php` | `nats_test_token` (`tests/nats/nats-token.conf`) | 4230 |
+| `leaf-node.php` | `nats_test_leaf` (`tests/nats/nats-leaf.conf`, without JetStream), and its hub `nats_test_hub` (`tests/nats/nats-hub.conf`, JetStream under the domain `hub`) | 4231, 4232 |
 
-Each prints `SKIP` when its server is not running. `nkey-login.php` also prints `SKIP` when `NATS_DSN` is set, since it
-shares port 4222 with the server `NATS_DSN` replaces. `jwt-login.php` and `nkey-login.php` print `SKIP` as well when the
+Each prints `SKIP` when its server is not running. `nkey-login.php` and `external-signer.php` also print `SKIP` when
+`NATS_DSN` is set, since they share port 4222 with the server `NATS_DSN` replaces. `jwt-login.php`, `creds-login.php`,
+`nkey-login.php` and `external-signer.php` print `SKIP` as well when the
 credentials are missing, which `composer nats:start` generates (`tests/nats/auth/README.md`). `EXAMPLES_STRICT=1` fails
 the run on any of these skips, as it does for the others.
 

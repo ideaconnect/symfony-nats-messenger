@@ -74,12 +74,14 @@ tests/
 │   │   ├── nats_mtls.feature                   # mTLS with client certificates
 │   │   ├── nats_nkey.feature                   # Logins with an NKey seed, and credentials refused when built
 │   │   ├── nats_jwt.feature                    # Logins with a JWT and its seed on a server in operator mode
-│   │   └── nats_token.feature                  # Logins with a token
+│   │   ├── nats_token.feature                  # Logins with a token
+│   │   └── nats_leaf_node.feature              # A transport on a leaf node with the hub's JetStream domain
 │   └── tests/Behat/NatsSetupContext.php        # All step definitions
 └── nats/                                       # Docker Compose + NATS configs for testing
     ├── docker-compose.yaml
     ├── nats.conf / nats-tls.conf / nats-mtls.conf
     ├── nats-jwt.conf / nats-token.conf         # operator mode and token logins
+    ├── nats-hub.conf / nats-leaf.conf          # a hub with JetStream under the domain "hub", and its leaf node
     ├── auth/                                   # generate.sh for the test NKey and JWT credentials (generated, not committed)
     └── certs/                                  # generate.sh for the test TLS certificates (generated, not committed)
 ```
@@ -102,10 +104,13 @@ tests/
   before NATS 2.12, at `setup()` and at the send of a delayed message
 - **Option names**: an option that is not a `TransportOption` case (or `transport_name`) is refused, with the closest one
 - **TLS/mTLS**: full TLS config options including client certificates
-- **Authentication**: username/password, token, NKey (`nkey_seed`), JWT (`jwt` with `nkey_seed`)
+- **Authentication**: username/password, token, NKey (`nkey_seed`), JWT (`jwt` with `nkey_seed`, or `creds_file`: a
+  `.creds` file read on every connect, so a rotated JWT is picked up without a restart), and either login with a
+  signer service of the application instead of the seed (`nonce_signer` with `nkey` or `jwt`), which keeps the seed out of PHP
 - **Serialization**: igbinary (default with fallback) or custom via `AbstractEnveloperSerializer`
 - **Publish validation**: JetStream publish responses are parsed and validated
 - **Connection checks**: a lost connection is dialled again; `ping_after_idle` PINGs a connection that sat idle, or that an operation failed on, before reuse, and before the NAK or TERM of a failed delivery
+- **JetStream domains**: `jetstream_domain` (the JetStream of a leaf node's hub, `$JS.<domain>.API.`) or `jetstream_api_prefix` (another account's imported JetStream API), handed to the client's `jetStream()` in `connect()`; checked when built with the client's own `JetStreamApi::resolvePrefix()`
 - **Timeouts**: `connection_timeout` (the dial), `request_timeout` (replies from the server), `max_batch_timeout` (pulls)
 - **Duplicate protection**: the `deduplicate` option and `DeduplicationIdStamp`, sent as `Nats-Msg-Id`; with `reconnect: true`, `resend_on_reconnect` sends such a publish again on the recovered connection
 - **Keepalive**: `messenger:consume --keepalive`, an in-progress acknowledgement queued from the signal handler
@@ -116,6 +121,8 @@ tests/
 ```bash
 composer test                    # PHPStan (level max) + fast unit tests
 ```
+
+A change to a retry path comes with a Behat scenario on a real server and an example.
 
 ### Unit tests with coverage
 ```bash
