@@ -2,7 +2,7 @@
 
 [![PHP Version](https://img.shields.io/badge/PHP-^8.2-787CB5?logo=php&logoColor=white)](https://php.net)
 [![Symfony Version](https://img.shields.io/badge/Symfony-^7.3%20%7C%20^8.0-000000?logo=symfony&logoColor=white)](https://symfony.com)
-[![Unit Tests Coverage](https://img.shields.io/badge/Coverage-99.79%25-brightgreen)](https://github.com/ideaconnect/symfony-nats-messenger/actions)
+[![Unit Tests Coverage](https://img.shields.io/badge/Coverage-99.81%25-brightgreen)](https://github.com/ideaconnect/symfony-nats-messenger/actions)
 [![Mutation MSI](https://img.shields.io/badge/Mutation%20MSI-98.6%25-brightgreen)](https://infection.github.io/)
 [![Functional Tests](https://img.shields.io/badge/Functional%20Tests-Behat-blue)](tests/functional)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
@@ -175,9 +175,11 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   installs. Its `diagnoseNoResponders()` tells a pull's 503 from a server that is going away apart from a missing
   consumer, and its JetStream API calls report a request nothing answers as `JetStreamException` code 503.
 - **A pull that gets 503 costs one round trip more:** the client asks for the consumer
-  (`$JS.API.CONSUMER.INFO.<stream>.<consumer>`), so that a pull in the last moments of a graceful stop of the server,
-  or during lame duck mode, which gets that 503 for a consumer the server has already stopped, is an empty batch
-  instead of the end of the worker (#106, see [Note on a server that stops](#provisioning-the-stream--consumer)). A
+  (`$JS.API.CONSUMER.INFO.<stream>.<consumer>`), so that a pull in the last moments of a graceful stop of a server
+  released before nats-server 2.14.10 and 2.15.3, or during lame duck mode on such a server, which gets that 503 for a
+  consumer the server has already stopped, is an empty batch instead of the end of the worker (#106, see
+  [Note on a server that stops](#provisioning-the-stream--consumer)). Those two releases close the client connections
+  first and give no 503 from a stop. A
   missing consumer still ends a worker without `auto_setup`, as before. For a user allowed to pull but not to ask for
   consumer info, it ends it only after `request_timeout`, as the server leaves the question unanswered; allow that
   subject to have it at once.
@@ -222,9 +224,11 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   as Symfony's own transports hand it on. In symfony mode Symfony's retry strategy and failure transport now see it, so
   a failure transport receives a copy of it; in nats mode it is TERMed. Before 8.1 nothing changes.
 - **Only a `MessageDecodingFailedException` of the serializer is a decode failure.** Any other exception propagates
-  and leaves the message for redelivery, where 5.9.x TERMed it. A custom serializer should throw a
-  `MessageDecodingFailedException` for a payload it cannot decode; `AbstractEnveloperSerializer` does so for every
-  failure of its decoder (see [Creating Custom Serializers](#creating-custom-serializers)).
+  and leaves the message for redelivery, where 5.9.x TERMed it; through FrameworkBundle, Messenger 8.1 and later
+  turn that exception into one too, whenever a message type requires a signature (see
+  ["What `decode()` must throw"](#creating-custom-serializers) under Creating Custom Serializers). A custom
+  serializer should throw a `MessageDecodingFailedException` for a payload it cannot decode;
+  `AbstractEnveloperSerializer` does so for every failure of its decoder.
 - **Nats mode TERMs a failure Symfony marks as unrecoverable,** which ran on every delivery `max_deliver` allowed.
 - **New warnings,** through the transport's logger: a retry published without its delay, and at setup a nats-mode
   stream from which NATS deletes a message stopped at `max_deliver` (see [Logging](#logging)). A log alert on warnings
@@ -240,8 +244,10 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   decoded, and it was TERMed without its handler running. A warning of the decoder itself is still a decode failure
   (see [Creating Custom Serializers](#creating-custom-serializers)).
 - **An exception the application's error handler throws for such an error propagates from the transport,** with the
-  message left for redelivery after `ack_wait`, as for any exception of a serializer other than a decode failure.
-  Symfony's error handler throws a warning or notice that is not suppressed as an `ErrorException` in debug mode.
+  message left for redelivery after `ack_wait`, as for any exception of a serializer other than a decode failure
+  (see ["What `decode()` must throw"](#creating-custom-serializers) under Creating Custom Serializers for what that
+  costs, and how Messenger 8.1 and later narrow it through FrameworkBundle). Symfony's error handler throws a
+  warning or notice that is not suppressed as an `ErrorException` in debug mode.
 - **Client 2.30.1 or later.** The transport requires `idct/php-nats-jetstream-client` `^2.30.1`, which
   `composer update` installs (#131). With `reconnect: true` and a user allowed to pull but not to ask for consumer
   info, a pull's 503 from a server going away was an empty batch only once the client's reconnect was over: client
@@ -456,6 +462,49 @@ class MyCustomSerializer extends AbstractEnveloperSerializer
 
 > **Tested by:** `readmeCustomSerializerExample_EncodeDecode_RoundTrips`, `readmeCustomSerializerExample_DecodeInvalidBody_ThrowsException` - the exact code above is compiled and exercised via `ReadmeExampleSerializer` in the unit tests.
 
+**What `decode()` must throw.** What decides is the serializer the transport gets, not only what `decode()` throws.
+Through FrameworkBundle, Symfony Messenger 8.1 and later put a `SigningSerializer` around every transport
+serializer whenever a message type requires a signature, as Symfony's own handlers of `RedispatchMessage`,
+`RunCommandMessage` and `RunProcessMessage` do
+([wiring in `MessengerBundle`](https://github.com/symfony/messenger/blob/v8.2.0/MessengerBundle.php#L677-L682),
+removed only when no message type requires one
+([`MessengerPass`](https://github.com/symfony/messenger/blob/v8.2.0/DependencyInjection/MessengerPass.php#L263-L271));
+on 8.1.12 [`MessengerPass`](https://github.com/symfony/messenger/blob/v8.1.12/DependencyInjection/MessengerPass.php#L200-L211)
+decorates every transport serializer). That wrapper turns any exception of `decode()` into a
+`MessageDecodingFailedException`
+([thrown from 8.1.11 on](https://github.com/symfony/messenger/blob/v8.1.11/Transport/Serialization/SigningSerializer.php#L129-L131),
+[returned as the decoding failure before that, by reading](https://github.com/symfony/messenger/blob/v8.1.9/Transport/Serialization/SigningSerializer.php#L127-L128),
+for 8.1.0 to 8.1.10, neither measured here), so the serializer it wraps never meets any other exception: the
+message is one that cannot be decoded (see
+[what makes a message one that cannot be decoded](#retry-handler-behavior) below), and the worker runs on. A fault
+that passes (a schema registry or a key service that is away) costs the message unless a failure transport keeps
+it, measured without one on Messenger 8.1.12 and 8.2.0.
+
+Before Symfony Messenger 8.1
+([which only catches a signature failure](https://github.com/symfony/messenger/blob/v7.4.24/Transport/Serialization/SigningSerializer.php#L109-L111)),
+and for a transport built without the bundle, as `serializer-exception.php` builds it, what `decode()` throws
+decides: a `MessageDecodingFailedException` makes it one that cannot be decoded; any other exception leaves `get()`
+as it is thrown. With any other exception, nothing settles the message: `messenger:consume` stops with the
+exception, NATS delivers the message again after `ack_wait` to whichever worker pulls next, and that worker stops
+too, for ever without `max_deliver`. From Symfony Messenger 8.1.12 on, with `batching` above 1 and no bundle
+wrapper in the way, the other messages of that pull are not handled either and come back too. Messenger 8.2's
+`cooldown_strategy` does not catch it either way, since it takes only a `TransportException` of `get()`.
+
+On every release, throw a `MessageDecodingFailedException` for a payload the serializer cannot read: this is what
+Symfony's Doctrine, Redis and AMQP transports do with their own decoders, and it lets a fault that passes leave a
+good message for later. A serializer that extends `AbstractEnveloperSerializer` gets a `MessageDecodingFailedException`
+for every exception `deserialize()` throws, with that exception as its previous one, so a fault that passes is a decode
+failure there too, as it is in Symfony's own serializers. A serializer that has to tell the two apart implements
+Symfony's `SerializerInterface` itself: it throws a `MessageDecodingFailedException` for a payload it cannot read,
+and lets an exception about its own services through. `max_deliver` bounds the redeliveries: after that many
+deliveries NATS stops delivering the message and publishes
+`$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.<stream>.<consumer>`, whose payload names the stream sequence
+(`stream_seq`) and the deliveries. Whether the message stays in the stream depends on the stream (see
+[what the stream keeps after `max_deliver`](#retry-handler-behavior) below). With `retry_via: nak`, keep
+`max_deliver` above `max_retries + 1` (see [`retry_via: nak`'s own `max_deliver`](#retry-handler-behavior) below).
+
+> **Tested by:** `testAnErrorOfTheSerializerOtherThanADecodingFailurePropagatesWithTheMessageUnsettled`, `testTheWorkerReadingTheWholePullFirstLeavesNoMessageHandledWhenTheSecondsDecodeFails`, `decode_WhoseDeserializeThrows_ThrowsMessageDecodingFailedWithTheCause`, the Behat scenarios `An exception of the serializer other than a decoding failure is handled as this Symfony Messenger release handles it` and `An exception of the serializer other than a decoding failure is handled as this Symfony Messenger release handles it, with max_deliver: 1` (`nats_term.feature`), the example `serializer-exception.php`.
+
 **Which warnings make a message one that cannot be decoded.** `decode()` turns into a `MessageDecodingFailedException`
 an exception `deserialize()` throws, and a warning or notice the decoder raises itself, whatever the application's
 error handler does with warnings: one the outermost `igbinary_unserialize()` or `unserialize()` call raises (igbinary
@@ -472,8 +521,10 @@ that is an object of its own, which `deserialize()` calls, counts as the applica
 PHP gives the error handler there was back without the error levels it was set for, so it is called for every level: a
 handler set with `set_error_handler($handler, E_WARNING)` is called for an `E_USER_NOTICE` too, and should check the
 type it gets. An exception it throws propagates from `decode()` as it is, not as a decode failure, so the transport
-leaves the message for redelivery after `ack_wait`, as for any other exception of a serializer, and the worker stops.
-Symfony's error handler throws a warning or notice that is not suppressed as an `ErrorException` in debug mode.
+leaves the message for redelivery after `ack_wait`, as for any other exception of a serializer, and the worker stops
+(see ["What `decode()` must throw"](#creating-custom-serializers) above for what that costs, and how Messenger 8.1
+and later narrow it through FrameworkBundle). Symfony's error handler throws a warning or notice that is not
+suppressed as an `ErrorException` in debug mode.
 
 > **Tested by:** `readmeCustomSerializerExample_OfAMessageWhoseRestoreRaisesAnError_DecodesAndPassesTheErrorOn`, `readmeCustomSerializerExample_OfAMessageWhoseClassAnAutoloaderLoadsWithAWarning_DecodesAndPassesTheWarningOn`, `decode_OfAPayloadWithATrailingByte_ThrowsMessageDecodingFailedWhereverUnserializeIsCalled`, `decode_OfAPayloadCutShort_ThrowsMessageDecodingFailedWhereverUnserializeIsCalled`, `decode_OfAMessageWhoseClassAClosureOfDeserializeLoads_DecodesAndPassesTheWarningOn`, `decode_WhoseInheritedDeserializeRaisesANotice_ThrowsMessageDecodingFailed`, `decode_WhoseCodecHelperRaisesAWarningItself_PassesItOnAndDecodes`, `decode_WhoseErrorHandlerThereWasThrows_PropagatesItsExceptionAsItIs`, `decode_WhoseErrorHandlerThereWasLeavesTheErrorToPhp_DecodesAndPhpRecordsIt`, `decode_OfAPayloadIgbinaryCannotRead_ThrowsMessageDecodingFailedWithItsWarning`, `testAMessageWhoseWakeupRaisesASuppressedWarningIsHandledAndAcknowledgedOnce`, `testAnExceptionOfTheApplicationsErrorHandlerPropagatesFromGetWithTheMessageUnsettled`, the Behat scenarios `A message whose __wakeup raises a suppressed warning is handled and acknowledged in nats mode` and `A message whose __wakeup raises a suppressed warning is handled and acknowledged in symfony mode`.
 
@@ -537,6 +588,7 @@ the test server and print `OK` when what they show held:
 | `duplicate-protection.php` | `DeduplicationIdStamp` and `deduplicate: true`: a message sent again is stored once |
 | `nats-retry.php` | `retry_handler: nats` with Symfony's default retry strategy: NATS redelivers a message whose handler failed, and the transport warns that the strategy is on; a message that cannot be decoded is TERMed, and stops a worker only before Symfony Messenger 8.1; an unrecoverable failure runs once |
 | `nats-retry-several-handlers.php` | `retry_handler: nats` with two handlers of one message, one failing for good and the other once: the first delivery is NAKed in either order of the handlers, with `max_retries` 0 and 3, and the second is TERMed once the unrecoverable failure is left alone; two handlers failing for good are TERMed at once |
+| `serializer-exception.php` | a serializer whose `decode()` throws something other than a `MessageDecodingFailedException`: without `max_deliver`, two `get()` calls an `ack_wait` apart both throw it, with the delivery still pending acknowledgement; with `max_deliver: 2`, `get()` throws it twice and then returns nothing, with `MAX_DELIVERIES` published for the delivery and nothing pending |
 | `retry-via-nak.php` | `retry_via: nak`: Symfony's retry strategy decides, and NATS redelivers the failed message after a NAK with Symfony's delay; a message Symfony gives up on is TERMed, with one copy in the failure transport |
 | `retry-via-nak-edge-cases.php` | `retry_via: nak` at its edges: a delivery nobody settled, a message that cannot be decoded, the `reject()` of older Symfony Messenger releases, a message published with a retry count, what the builder refuses, and a consumer whose `max_deliver` the option does not say |
 | `retry-via-nak-past-max-deliver.php` | `retry_via: nak` with a low `max_deliver`: the retry of the last delivery it allows goes out as a copy, so Symfony's strategy runs to its end |
@@ -1146,11 +1198,14 @@ application's error handler instead, and the message decodes (see
   it fails as a missing handler and goes through the retry strategy.
 - **Before 8.1** the transport TERMs it, since a redelivery cannot decode it either, and throws the decode error,
   which stops the worker that pulled it, as Symfony's own transports do. The next worker does not get it.
-- **Any other exception of the serializer** propagates, and the message is left for redelivery after `ack_wait` (5.10.0):
-  a serializer whose store or service failed for a moment may decode it then. Up to 5.9.x the transport took any
-  exception for a decode failure and TERMed the message. From Symfony Messenger 8.1.12 on, with `batching` above 1,
-  the messages of the same pull decoded before the failing one are not handled either, and are left for redelivery
-  the same way (see [Batching Explained](#batching-explained)).
+- **Any other exception of the serializer** propagates, and the message is left for redelivery after `ack_wait` (5.10.0),
+  before Symfony Messenger 8.1 and for a transport built without FrameworkBundle: a serializer whose store or
+  service failed for a moment may decode it then. Up to 5.9.x the transport took any exception for a decode
+  failure and TERMed the message. From Symfony Messenger 8.1.12 on, with `batching` above 1, the messages of the
+  same pull decoded before the failing one are not handled either, and are left for redelivery the same way (see
+  [Batching Explained](#batching-explained)). What to throw a custom serializer's own exception as, and what it
+  costs until `max_deliver` stops it, is "What `decode()` must throw" under
+  [Creating Custom Serializers](#creating-custom-serializers) above.
 
 In symfony mode, `retry_via` chooses how a retry Symfony decides on reaches NATS: as a copy (the default) or as a
 NAK with Symfony's delay (see [Retrying through a NAK](#retrying-through-a-nak-retry_via-nak)).
@@ -1731,14 +1786,17 @@ In a DSN: `?reconnect=true&max_reconnect_attempts=20`.
   empty queue, so a worker ends and its supervisor restarts it. The same loop runs for a failed first dial, so
   `messenger:setup-transports` against a server that is down fails only after it.
 - What a worker gets: it polls through an outage shorter than one recovery cycle without exiting, every pull
-  ending empty after `max_batch_timeout` plus a second. That includes the last moments of a graceful stop, which on
-  NATS 2.15 leave the connection open while the server stops each durable consumer on a file stream, in about 10 ms
-  each, and lame duck mode (`nats-server --signal ldm`, SIGUSR2), in which the server stops JetStream at once and
-  keeps the connections for its grace period (`lame_duck_grace_period`, 10 s by default) before it closes them and
-  exits: a pull written then gets 503, the same status a missing consumer gives. After a 503 the client asks for the
-  consumer once. The server going away leaves that question unanswered, and closes the connection or announces lame
-  duck mode, and the pull is an empty batch; a server that stays answers it, and the 503 keeps its reading as a
-  missing consumer (see [Note on a server that stops](#provisioning-the-stream--consumer)). Up to 5.8.0 that pull
+  ending empty after `max_batch_timeout` plus a second. On a server released before nats-server 2.14.10 and 2.15.3,
+  that includes the last moments of a graceful stop, which on NATS 2.15 leave the connection open while the server
+  stops each durable consumer on a file stream, in about 10 ms each, and lame duck mode (`nats-server --signal ldm`,
+  SIGUSR2), in which such a server stops JetStream at once and keeps the connections for its grace period
+  (`lame_duck_grace_period`, 10 s by default) before it closes them and exits: a pull written then gets 503, the same
+  status a missing consumer gives. nats-server 2.14.10 and 2.15.3 close the client connections before they stop
+  JetStream, and keep JetStream running in lame duck mode until they close the connections, so a worker on them sees
+  its connection close, or goes on pulling through the grace period, and gets no 503 from the stop. After a 503 the
+  client asks for the consumer once. The server going away leaves that question unanswered, and closes the connection
+  or announces lame duck mode, and the pull is an empty batch; a server that stays answers it, and the 503 keeps its
+  reading as a missing consumer (see [Note on a server that stops](#provisioning-the-stream--consumer)). Up to 5.8.0 that pull
   ended the worker, with `JetStream pull request ended with status 503` or, with `auto_setup`, `Failed to setup NATS
   stream` (#106). Under a supervisor the worker starts again. `max_reconnect_attempts` sizes the cycle in attempts,
   not in seconds: the client's default of 10 gives about 109 s against a server that refuses connections,
@@ -2440,10 +2498,13 @@ framework:
 > server that is going away. After a shutdown the next operation checks the connection first. Every other
 > 409, `Consumer Deleted` among them, still triggers one re-provisioning attempt, and the 409s that report
 > configuration (`Consumer is push based`, `Exceeded MaxRequestBatch`) still propagate.
-> A pull written while a server is going away gets 503, as the server has stopped the consumer and not yet
-> closed the connection: in the last moments of a graceful stop (NATS 2.15 stops each durable consumer on a file
-> stream in about 10 ms), and for the whole grace period of lame duck mode, in which the server stops JetStream at
-> once and keeps the connections open (10 s by default). A missing consumer gives the same 503, so after a 503 the
+> A pull written while a server released before nats-server 2.14.10 and 2.15.3 is going away gets 503, as the
+> server has stopped the consumer and not yet closed the connection: in the last moments of a graceful stop (NATS
+> 2.15 stops each durable consumer on a file stream in about 10 ms), and for the whole grace period of lame duck
+> mode, in which such a server stops JetStream at once and keeps the connections open (10 s by default). nats-server
+> 2.14.10 and 2.15.3 close the client connections before they stop JetStream, and keep JetStream running in lame
+> duck mode until they close the connections, so a pull there sees the connection close, or is answered as usual
+> through the grace period, and gets no 503 from the stop. A missing consumer gives the same 503, so after a 503 the
 > transport asks the client why (`JetStreamContext::diagnoseNoResponders()`, client 2.29), in either mode; the
 > client asks for the consumer once (CONSUMER.INFO). A server that stays answers at once, with the consumer or with
 > 404, and the 503 keeps the reading above: `auto_setup` provisions again, and without it the 503 propagates. A
