@@ -21,7 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>".`, the client's exception as its previous one. The pull retried after
   `auto_setup` re-provisioned the consumer gets the same treatment. It is no failure of the connection: the server
   answered and keeps it open, so a refused pull leaves the next operation subject to the usual `ping_after_idle`
-  check. Needs the client release that carries the fix for #260.
+  check. Needs client 2.36.1 or later (see Changed).
+
+### Changed
+
+- **`idct/php-nats-jetstream-client` `^2.36.1`** (#130), in `composer.json` and in the functional test app: 2.36.1 is
+  the first release that fails a pull refused for lack of permission instead of ending it as an empty one.
+  `composer update` installs it.
 
 ### Testing & CI
 
