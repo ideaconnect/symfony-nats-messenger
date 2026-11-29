@@ -153,8 +153,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `testSetupGetAndTheMessageCountSendTheirRequestsUnderTheDomainOrThePrefix` (`setup()`, `get()` and
   `getMessageCount()` send every request under the prefix and none under `$JS.API.`). `SubscriptionLimitNatsServer`
   takes the API prefix it answers under (`$JS.API.` by default) and, with `answersSetup`, answers the stream and
-  consumer creation of `setup()`. Each of these turns red with `connect()` without the arguments, with the domain
-  passed as the prefix, with the two swapped, and with the options read from the options map alone.
+  consumer creation of `setup()`. Both `JetStreamDomainTest` tests turn red with `connect()` without the arguments, with
+  the domain passed as the prefix and with the two swapped, and
+  `testTheContextOfARealConnectHasTheApiPrefixOfTheDomainOrThePrefix` also with the options read from the options map
+  alone (its two DSN-query rows).
 - **The Behat feature `nats_leaf_node.feature`** on two new test servers, `nats-hub` (JetStream under the domain
   `hub`, `tests/nats/nats-hub.conf`, port 4232) and `nats-leaf` (no JetStream, `tests/nats/nats-leaf.conf`, port 4231):
   through the leaf node with `jetstream_domain: hub` setup, three sends, `messenger:stats` 3, a worker that handles the
@@ -265,6 +267,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **The counts after #174, and what `JetStreamDomainTest`'s sabotage shows** (#175): the README says 1672 unit tests
+  (was 1641), and the README, `docs/TESTS.md` and the comment in `infection.json5` say 1998 of 2026 mutants killed (was
+  1958 of 1986, stale since #159). `docs/TESTS.md` and the #173 entry under Testing & CI said that every test turns red
+  with the options read from the options map alone; only
+  `testTheContextOfARealConnectHasTheApiPrefixOfTheDomainOrThePrefix` does, through its two DSN-query rows.
+  `examples/leaf-node.php` names the README section it mirrors.
 - **README, "JetStream Domains and Leaf Nodes"** (#173): the hub's `domain` and the leaf node's `remotes`, which option
   to set, what an account import needs beyond the prefix, why `send()` works without the option, and the two things
   that differ on a leaf node: a pull for a missing consumer gets no 503 there, so a worker gets empty pulls and

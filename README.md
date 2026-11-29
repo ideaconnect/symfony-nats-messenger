@@ -30,7 +30,7 @@ A Symfony Messenger transport integration for [NATS JetStream](https://docs.nats
   an import (see [JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes))
 - ↩️ **Retries by Symfony or by NATS** - Symfony's retry strategy carried out as a new message or as a NAK with
   Symfony's delay (`retry_via`), or NATS's own redelivery (see [Retry Handler Behavior](#retry-handler-behavior))
-- 🧪 **Thoroughly Tested** - 1641 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
+- 🧪 **Thoroughly Tested** - 1672 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
 
 ## 🚀 This project looks for funding. Love my work? Support it! 💖
 
@@ -2256,7 +2256,7 @@ composer test:mutation:check-log  # no mutant may be killed by the test harness 
 ```
 
 Configuration lives in `infection.json5`. It enforces a minimum MSI of 90% and a minimum covered MSI of
-95%; the suite scores 98.6% (1958 of 1986 mutants killed, with 100% mutation code coverage).
+95%; the suite scores 98.6% (1998 of 2026 mutants killed, with 100% mutation code coverage).
 [docs/TESTS.md](docs/TESTS.md#surviving-mutants) lists the 28 mutants that survive, with the reason for each:
 22 are equivalent, two make no difference with the real client, and four are caught by tests in a child process,
 which a mutant does not reach. CI runs all three commands on the PHP 8.5 job and

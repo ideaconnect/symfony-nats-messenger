@@ -117,7 +117,9 @@ PINGs too, and `ping_after_idle` stays at 30. Each test but the limit-two guard 
 The real client over the same scripted server, made to answer the JetStream API under one prefix only, as a hub
 answers a leaf node without JetStream under `$JS.<domain>.API.`, and with `answersSetup` to answer the stream and
 consumer creation of `setup()` (#173). Each test turns red with `connect()` making its context without the options, with
-the domain passed as the prefix, with the two swapped, and with the options read from the options map alone.
+the domain passed as the prefix, and with the two swapped;
+`testTheContextOfARealConnectHasTheApiPrefixOfTheDomainOrThePrefix` also with the options read from the options map
+alone (its two DSN-query rows).
 
 | Feature | Tests |
 |---------|-------|
@@ -710,7 +712,7 @@ does not survive it.
 Mutation testing is configured via [Infection](https://infection.github.io/) (`infection.json5`) and run
 with `composer test:mutation`. It enforces a minimum MSI of 90% and a minimum covered MSI of 95%; CI runs it
 on the PHP 8.5 job and daily (`.github/workflows/mutation.yml`). The suite scores 98.6% MSI and covered
-MSI: 1958 of 1986 mutants killed, none timed out, with 100% mutation code coverage.
+MSI: 1998 of 2026 mutants killed, none timed out, with 100% mutation code coverage.
 
 Scores reported before, 100% among them, were not real. Infection runs each mutant in a PHPUnit process
 whose bootstrap puts its include interceptor on `file://`; the interceptor dropped the wrapper BypassFinals

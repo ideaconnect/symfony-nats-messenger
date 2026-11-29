@@ -9,6 +9,7 @@
  * which the leaf node forwards to the hub: setup(), sending, the message count, receiving and acknowledging all work,
  * and the stream lives on the hub.
  *
+ * Mirrors the README "JetStream Domains and Leaf Nodes" section.
  * Needs the hub and the leaf node test servers (composer nats:start). Run: php examples/leaf-node.php
  */
 
