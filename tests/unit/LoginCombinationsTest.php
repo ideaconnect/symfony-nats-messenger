@@ -10,6 +10,7 @@ use IDCT\NATS\Exception\NatsException;
 use IDCT\NatsMessenger\Options\NatsTransportConfigurationBuilder;
 use IDCT\NatsMessenger\Tests\Support\RecordingNonceSigner;
 use IDCT\NatsMessenger\Tests\Support\SubscriptionLimitNatsServer;
+use IDCT\NatsMessenger\Tests\Support\TestCredsFiles;
 use IDCT\NatsMessenger\Tests\Support\TestNkeys;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -38,11 +39,14 @@ final class LoginCombinationsTest extends TestCase
     private const PASSWORD = 'a-password';
     private const SIGNER = 'app.nonce_signer';
 
+    /** The user of the .creds file, whose key is not the one of the nkey_seed option. */
+    private const CREDS_FILE_USER = 'creds-file-user';
+
     /**
-     * Every combination of the six ways to give credentials, the 64 of them, with what should become of it. The signer is
-     * a service nonce_signer names, which signs with the seed's user, as a signer that keeps the seed elsewhere does.
+     * Every combination of the seven ways to give credentials, the 128 of them, with what should become of it. The signer
+     * is a service nonce_signer names, which signs with the seed's user, as a signer that keeps the seed elsewhere does.
      *
-     * @return iterable<string, array{bool, bool, bool, bool, bool, bool}>
+     * @return iterable<string, array{bool, bool, bool, bool, bool, bool, bool}>
      */
     public static function everyCombination(): iterable
     {
@@ -52,9 +56,11 @@ final class LoginCombinationsTest extends TestCase
                     foreach ([false, true] as $nkey) {
                         foreach ([false, true] as $seed) {
                             foreach ([false, true] as $signer) {
-                                $names = array_keys(array_filter(['user in the DSN' => $userInTheDsn, 'token' => $token, 'jwt' => $jwt, 'nkey' => $nkey, 'seed' => $seed, 'signer' => $signer]));
+                                foreach ([false, true] as $credsFile) {
+                                    $names = array_keys(array_filter(['user in the DSN' => $userInTheDsn, 'token' => $token, 'jwt' => $jwt, 'nkey' => $nkey, 'seed' => $seed, 'signer' => $signer, 'creds_file' => $credsFile]));
 
-                                yield $names === [] ? 'no credentials' : implode(', ', $names) => [$userInTheDsn, $token, $jwt, $nkey, $seed, $signer];
+                                    yield $names === [] ? 'no credentials' : implode(', ', $names) => [$userInTheDsn, $token, $jwt, $nkey, $seed, $signer, $credsFile];
+                                }
                             }
                         }
                     }
@@ -63,8 +69,22 @@ final class LoginCombinationsTest extends TestCase
         }
     }
 
+    /**
+     * The .creds file is written for each test, of a user of its own, so that its JWT and key cannot be mistaken for
+     * the jwt and nkey_seed options or the signer's user.
+     */
     #[DataProvider('everyCombination')]
-    public function testCredentialsAreRefusedWhenBuiltOrReachTheServerInTheConnect(bool $userInTheDsn, bool $token, bool $jwt, bool $nkey, bool $seed, bool $signer): void
+    public function testCredentialsAreRefusedWhenBuiltOrReachTheServerInTheConnect(bool $userInTheDsn, bool $token, bool $jwt, bool $nkey, bool $seed, bool $signer, bool $credsFile): void
+    {
+        $files = new TestCredsFiles();
+        try {
+            $this->assertRefusedWhenBuiltOrSentInTheConnect($userInTheDsn, $token, $jwt, $nkey, $seed, $signer, $credsFile ? $files->write('user.creds', self::CREDS_FILE_USER) : null);
+        } finally {
+            $files->remove();
+        }
+    }
+
+    private function assertRefusedWhenBuiltOrSentInTheConnect(bool $userInTheDsn, bool $token, bool $jwt, bool $nkey, bool $seed, bool $signer, ?string $credsFile): void
     {
         $dsn = sprintf('nats://%slocalhost:4222/test-stream/test-topic', $userInTheDsn ? self::USERNAME . ':' . self::PASSWORD . '@' : '');
         $options = array_filter([
@@ -73,15 +93,18 @@ final class LoginCombinationsTest extends TestCase
             'nkey' => $nkey ? TestNkeys::publicKey() : null,
             'nkey_seed' => $seed ? TestNkeys::seed() : null,
             'nonce_signer' => $signer ? self::SIGNER : null,
+            'creds_file' => $credsFile,
         ]);
         $service = new RecordingNonceSigner();
         $nonceSigners = new ServiceLocator([self::SIGNER => static fn (): RecordingNonceSigner => $service]);
 
         $signs = $seed || $signer;
-        $refused = ($seed && $signer)
-            || ($signs && ($userInTheDsn || $token))
-            || (!$signs && ($jwt || $nkey))
-            || ($signer && !$jwt && !$nkey);
+        $refused = $credsFile !== null
+            ? $userInTheDsn || $token || $jwt || $nkey || $seed || $signer
+            : ($seed && $signer)
+                || ($signs && ($userInTheDsn || $token))
+                || (!$signs && ($jwt || $nkey))
+                || ($signer && !$jwt && !$nkey);
         if ($refused) {
             try {
                 (new NatsTransportConfigurationBuilder())->build($dsn, $options, null, $nonceSigners);
@@ -98,12 +121,12 @@ final class LoginCombinationsTest extends TestCase
         self::assertSame($userInTheDsn ? self::USERNAME : null, $connect['user'] ?? null);
         self::assertSame($userInTheDsn ? self::PASSWORD : null, $connect['pass'] ?? null);
         self::assertSame($token ? self::TOKEN : null, $connect['auth_token'] ?? null);
-        self::assertSame($jwt ? self::JWT : null, $connect['jwt'] ?? null);
+        self::assertSame($credsFile !== null ? TestCredsFiles::jwt(self::CREDS_FILE_USER) : ($jwt ? self::JWT : null), $connect['jwt'] ?? null);
         // Derived from a seed; as configured next to a signer, which cannot tell its key.
         self::assertSame($seed || ($signer && $nkey) ? TestNkeys::publicKey() : null, $connect['nkey'] ?? null);
         self::assertSame($signer ? [self::NONCE] : [], $service->nonces);
 
-        if (!$signs) {
+        if (!$signs && $credsFile === null) {
             self::assertArrayNotHasKey('sig', $connect);
 
             return;
@@ -114,7 +137,7 @@ final class LoginCombinationsTest extends TestCase
             sodium_crypto_sign_verify_detached(
                 sodium_base642bin($connect['sig'], SODIUM_BASE64_VARIANT_URLSAFE_NO_PADDING),
                 self::NONCE,
-                TestNkeys::rawPublicKey(),
+                TestNkeys::rawPublicKey($credsFile !== null ? self::CREDS_FILE_USER : 'test-user'),
             ),
             'The signature in the CONNECT does not verify against the public key of the signer\'s user.',
         );
