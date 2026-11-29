@@ -715,3 +715,17 @@ These are posted recommendations; the tests and proposed issue-summary edits are
   `$JS.API.CONSUMER.INFO.>`, the server killed during the watch): `get()` returned after 1.18 s, the client still
   Connecting, where client 2.30.0 took 7.21 s, until after the server was back.
 
+## Dated snapshot: 2026-11-29
+
+- **5.11.0, a minor release,** ships what was merged since 5.10.1: the fixes #125 (with
+  `AddUnrecoverableFailureStampListener`), #145 and #150; the options `creds_file` (#104), `nonce_signer` (#105),
+  `jetstream_domain` and `jetstream_api_prefix` (#173); the warning about `nak_delay` in symfony mode (#117); client
+  `^2.34.0`; and the tests and docs of #123, #140, #141, #149, #154 and #157. The changelog cut is on the branch of #165
+  (#157's docs), and the tag is on its merge commit.
+- Its checks, on PR #165's CI: PHPStan clean; 1672 tests on PHP 8.5 with client 2.36.1 and Symfony Messenger 8.2.0,
+  also stopped at random moments, and 1671, 8 of them skipped, on PHP 8.2 with the lowest releases (client 2.34.0,
+  Messenger 7.4.0); coverage 99.81 % (1622/1625); Infection killed 1998 of 2026 mutants, the 28 survivors
+  `docs/TESTS.md` lists; Behat 151 of 151 on both PHP jobs and 143 of 143 on nats-server 2.10.29; 28 of 28 examples
+  on each.
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.11.0]` without a conflict marker.
