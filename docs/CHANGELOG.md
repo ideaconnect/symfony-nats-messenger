@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.11.0] - 2026-11-29
+
+A **minor** release: two new logins, a transport on a leaf node or behind an account import, and three fixes. In nats
+mode a failure of several handlers is TERMed only when every handler failed for good, and NAKed otherwise, whichever
+handler ran first (#125); the bundle registers the new `AddUnrecoverableFailureStampListener` for it, and an application
+without the bundle registers it itself. `setup()` keeps the metadata and the description of a durable consumer that
+exists, where every `setup()` cleared them (#145). `get()` declares Messenger's fetch size, so Symfony's
+`DebugClassLoader` no longer reports a deprecation (#150). New options: `creds_file`, a JWT login from a `.creds` file
+read on every connect, so a rotated JWT is picked up without a restart (#104); `nonce_signer`, an NKey or JWT login
+whose seed stays out of PHP (#105); `jetstream_domain` and `jetstream_api_prefix`, the JetStream of a leaf node's hub or
+of another account (#173). A positive `nak_delay` with `retry_handler: symfony`, where it has no effect, now logs a
+warning (#117). ⚠️ The refusals of `jwt` and `nkey` without a signer are worded anew. The transport now requires
+`idct/php-nats-jetstream-client` `^2.34.0` and declares `psr/container`. Tests and docs follow Symfony Messenger 8.1.12
+and 8.2 (#140, #141, #149, #154), every retry path has a Behat scenario and an example (#123), and the docs name
+nats-server 2.14.10 and 2.15.3 as the releases whose stop gives a pull no 503 (#157).
+
 ### Fixed
 
 - **`get()` now declares Messenger's fetch size** (#150). Symfony Messenger 8.1 added a `$fetchSize` hint to
@@ -294,10 +310,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **README, "Batching Explained"**: one sentence that from Messenger 8.1.12 on the Worker reads the whole pull
   before it handles the first message, linking to the paragraph above (#140).
 - **`docs/TESTS.md` and `docs/PROJECT_MEMORY.md`** updated for the tests and the Worker behavior above (#140).
+- **README, "Upgrading from 5.8.0", "Automatic Reconnect" and "Note on a server that stops"**: a stopping server
+  gives a pull 503 only on nats-server releases before 2.14.10 and 2.15.3. Those two (both 2026-11-11) close the
+  client connections before they stop JetStream, and keep JetStream running in lame duck mode until they close the
+  connections, so a worker on them sees its connection close, or goes on pulling through the grace period, and gets
+  no 503 from the stop. Nothing changes in the transport. `AGENTS.md`, `CLAUDE.md`, `docs/TESTS.md`,
+  `docs/PROJECT_MEMORY.md` and the comments of `pullMetAServerGoingAway()` and of the tests say the same (#157).
 - **README, "Retry Handler Behavior"**: one paragraph on what a `DispatchOnFailureStamp` (Symfony Messenger 8.2)
   does in nats mode and with `retry_via: nak`, and the sentence in `docs/symfony_retry_via.md` that the stamp's
   failure message is dispatched on each run Symfony gives up on (#154).
-- **README, "Upgrading from 5.10.1"**: a section naming the unreleased changes an operator can notice (nats mode
+- **README, "Upgrading from 5.10.1"**: a section naming the changes since 5.10.1 an operator can notice (nats mode
   with several handlers, #125; `setup()` keeping a consumer's metadata and description, #145), and the sentence
   in `docs/PROJECT_MEMORY.md` that the "Upgrading from" sections get such a bullet on the branch that makes the
   change (#147).
