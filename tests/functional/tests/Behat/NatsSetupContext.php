@@ -1043,6 +1043,245 @@ class NatsSetupContext implements Context
     }
 
     /**
+     * A serializer whose decode() throws a plain \RuntimeException instead of a MessageDecodingFailedException
+     * (#126): App\Serializer\ErrorSerializer, which encodes through Symfony's PhpSerializer and always throws
+     * from decode(). Routes App\Async\TestMessage so "I send :count messages to the transport" can send through it.
+     */
+    #[Given('I have a messenger transport configured with retry handler :handler, an ack wait of 1 second and a serializer whose decode always fails')]
+    public function iHaveAMessengerTransportConfiguredWithRetryHandlerAnAckWaitOfOneSecondAndASerializerWhoseDecodeAlwaysFails(string $handler): void
+    {
+        $configContent = sprintf(
+            "framework:\n    messenger:\n        transports:\n            test_transport:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900&retry_handler=%s&ack_wait=1'\n                serializer: 'App\\Serializer\\ErrorSerializer'\n        routing:\n            'App\\Async\\TestMessage': test_transport\n",
+            $this->testStreamName,
+            $this->testSubject,
+            $handler
+        );
+
+        file_put_contents(__DIR__ . '/../../config/packages/test_messenger.yaml', $configContent);
+
+        $this->resetSymfonyCache();
+    }
+
+    /**
+     * As {@see iHaveAMessengerTransportConfiguredWithRetryHandlerAnAckWaitOfOneSecondAndASerializerWhoseDecodeAlwaysFails()},
+     * with max_deliver added, so NATS stops redelivering the message the serializer cannot decode (#126).
+     */
+    #[Given('I have a messenger transport configured with retry handler :handler, an ack wait of 1 second, max deliver of :maxDeliver and a serializer whose decode always fails')]
+    public function iHaveAMessengerTransportConfiguredWithRetryHandlerAnAckWaitOfOneSecondMaxDeliverAndASerializerWhoseDecodeAlwaysFails(string $handler, int $maxDeliver): void
+    {
+        $configContent = sprintf(
+            "framework:\n    messenger:\n        transports:\n            test_transport:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900&retry_handler=%s&ack_wait=1&max_deliver=%d'\n                serializer: 'App\\Serializer\\ErrorSerializer'\n        routing:\n            'App\\Async\\TestMessage': test_transport\n",
+            $this->testStreamName,
+            $this->testSubject,
+            $handler,
+            $maxDeliver
+        );
+
+        file_put_contents(__DIR__ . '/../../config/packages/test_messenger.yaml', $configContent);
+
+        $this->resetSymfonyCache();
+    }
+
+    /**
+     * Whether a custom serializer's decode() exception becomes a MessageDecodingFailedException before the
+     * transport sees it: the same discriminator
+     * {@see onlyAConsumerBeforeSymfonyMessenger81ShouldHaveStoppedOnTheDecodeError()} uses, since
+     * MessageDecodingFailedException::wrap() was added in Symfony Messenger 8.1.0, the release boundary of
+     * FrameworkBundle's SigningSerializer wrapper too: it puts that serializer around every transport serializer
+     * whenever a message type requires a signature, which turns any exception of decode() into a
+     * MessageDecodingFailedException before the transport sees it (#126).
+     */
+    private function messengerWrapsTheSerializersExceptionAsADecodingFailure(): bool
+    {
+        return (new \ReflectionClass(\Symfony\Component\Messenger\Exception\MessageDecodingFailedException::class))->hasMethod('wrap');
+    }
+
+    /**
+     * Both consumers {@see twoMessengerConsumersRunOneAfterTheOtherForSecondsEach()} met the serializer's exception
+     * as this Symfony Messenger release does (#126): from 8.1 on, through FrameworkBundle's SigningSerializer
+     * wrapper {@see messengerWrapsTheSerializersExceptionAsADecodingFailure()}, the first consumer settles it as a
+     * decoding failure and runs to its time limit, and the second, which never meets it (the message is already
+     * settled), does too. Before 8.1, nothing settles it, and both consumers stop on it.
+     */
+    #[Then('both consumers\' exit codes should match what this Symfony Messenger release does with the serializer\'s exception')]
+    public function bothConsumersExitCodesShouldMatchWhatThisSymfonyMessengerReleaseDoesWithTheSerializersException(): void
+    {
+        if (count($this->consumerRuns) !== 2) {
+            throw new \RuntimeException(sprintf('Expected two consumer runs, got %d', count($this->consumerRuns)));
+        }
+
+        if ($this->messengerWrapsTheSerializersExceptionAsADecodingFailure()) {
+            foreach ($this->consumerRuns as $i => $run) {
+                if ($run['exit code'] !== 0) {
+                    throw new \RuntimeException(sprintf(
+                        'Expected consumer %d to run to its time limit (Symfony Messenger 8.1 or later); it exited with %s: %s',
+                        $i + 1,
+                        var_export($run['exit code'], true),
+                        trim($run['error output']),
+                    ));
+                }
+            }
+            if (!str_contains($this->consumerRuns[0]['error output'], 'schema registry: connection refused')) {
+                throw new \RuntimeException('Expected the first consumer\'s error output to name the serializer\'s exception, got ' . trim($this->consumerRuns[0]['error output']));
+            }
+
+            return;
+        }
+
+        foreach ($this->consumerRuns as $i => $run) {
+            if ($run['exit code'] === 0 || !str_contains($run['error output'], 'schema registry: connection refused')) {
+                throw new \RuntimeException(sprintf(
+                    'Expected consumer %d to stop on the serializer\'s exception; it exited with %s: %s',
+                    $i + 1,
+                    var_export($run['exit code'], true),
+                    trim($run['error output']),
+                ));
+            }
+        }
+    }
+
+    /**
+     * The two consumers {@see twoMessengerConsumersRunOneAfterTheOtherForSecondsEach()} met the serializer's
+     * exception as this Symfony Messenger release does, with max_deliver: 1 (#126): from 8.1 on, through
+     * FrameworkBundle's SigningSerializer wrapper
+     * {@see messengerWrapsTheSerializersExceptionAsADecodingFailure()}, the first consumer settles it as a decoding
+     * failure with one delivery, and the second, which never meets it, runs to its time limit too. Before 8.1, the
+     * first stops on the exception and the second, finding nothing left to deliver once NATS stopped redelivering
+     * at max_deliver, runs to its time limit.
+     */
+    #[Then('the two consumers\' exit codes should match what this Symfony Messenger release does with the serializer\'s exception at max_deliver')]
+    public function theTwoConsumersExitCodesShouldMatchWhatThisSymfonyMessengerReleaseDoesWithTheSerializersExceptionAtMaxDeliver(): void
+    {
+        if (count($this->consumerRuns) !== 2) {
+            throw new \RuntimeException(sprintf('Expected two consumer runs, got %d', count($this->consumerRuns)));
+        }
+
+        [$first, $second] = $this->consumerRuns;
+
+        if ($this->messengerWrapsTheSerializersExceptionAsADecodingFailure()) {
+            foreach ([$first, $second] as $i => $run) {
+                if ($run['exit code'] !== 0) {
+                    throw new \RuntimeException(sprintf(
+                        'Expected consumer %d to run to its time limit (Symfony Messenger 8.1 or later); it exited with %s: %s',
+                        $i + 1,
+                        var_export($run['exit code'], true),
+                        trim($run['error output']),
+                    ));
+                }
+            }
+            if (!str_contains($first['error output'], 'schema registry: connection refused')) {
+                throw new \RuntimeException('Expected the first consumer\'s error output to name the serializer\'s exception, got ' . trim($first['error output']));
+            }
+
+            return;
+        }
+
+        if ($first['exit code'] === 0 || !str_contains($first['error output'], 'schema registry: connection refused')) {
+            throw new \RuntimeException(sprintf(
+                'Expected the first consumer to stop on the serializer\'s exception; it exited with %s: %s',
+                var_export($first['exit code'], true),
+                trim($first['error output']),
+            ));
+        }
+        if ($second['exit code'] !== 0) {
+            throw new \RuntimeException(sprintf('Expected the second consumer to run to its time limit; it exited with %s: %s', var_export($second['exit code'], true), trim($second['error output'])));
+        }
+    }
+
+    /**
+     * The transport's consumer settled the serializer's exception as this Symfony Messenger release settles it
+     * (#126): from 8.1 on, through FrameworkBundle's SigningSerializer wrapper
+     * {@see messengerWrapsTheSerializersExceptionAsADecodingFailure()}, it is a decoding failure, settled with one
+     * delivery, as {@see theMessageThatCouldNotBeDecodedShouldHaveBeenDeliveredOnceAndSettled()} asserts. Before
+     * 8.1, nothing settles it: the message is delivered twice, an ack_wait apart, with one redelivery and one
+     * pending acknowledgement.
+     */
+    #[Then('the message the serializer could not decode should have been delivered as this Symfony Messenger release delivers it')]
+    public function theMessageTheSerializerCouldNotDecodeShouldHaveBeenDeliveredAsThisSymfonyMessengerReleaseDeliversIt(): void
+    {
+        if ($this->messengerWrapsTheSerializersExceptionAsADecodingFailure()) {
+            $this->theMessageThatCouldNotBeDecodedShouldHaveBeenDeliveredOnceAndSettled();
+
+            return;
+        }
+
+        $client = $this->createAppropriateNatsClient();
+        try {
+            $info = $client->jetStream()->getConsumer($this->testStreamName, 'client')->await()->raw;
+        } finally {
+            $client->disconnect()->await();
+        }
+
+        $delivered = is_array($info['delivered'] ?? null) ? ($info['delivered']['consumer_seq'] ?? null) : null;
+        $state = [
+            'deliveries' => $delivered,
+            'redelivered' => $info['num_redelivered'] ?? null,
+            'ack pending' => $info['num_ack_pending'] ?? null,
+        ];
+        if ($state !== ['deliveries' => 2, 'redelivered' => 1, 'ack pending' => 1]) {
+            throw new \RuntimeException('Expected 2 deliveries, 1 redelivered and 1 pending acknowledgement, got ' . json_encode($state));
+        }
+    }
+
+    /**
+     * The transport's consumer published the advisories this Symfony Messenger release publishes for the
+     * serializer's exception (#126): from 8.1 on, through FrameworkBundle's SigningSerializer wrapper
+     * {@see messengerWrapsTheSerializersExceptionAsADecodingFailure()}, it is settled with one delivery, so the
+     * server published one MSG_TERMINATED and no MAX_DELIVERIES, whether max_deliver is set or not. Before 8.1,
+     * nothing settles it: without max_deliver the server published no advisory; with max_deliver it published one
+     * MAX_DELIVERIES once the delivery's ack_wait expired.
+     */
+    #[Then('the transport\'s consumer should have published the advisories this Symfony Messenger release publishes for the serializer\'s exception :withMaxDeliver max_deliver')]
+    public function theTransportsConsumerShouldHavePublishedTheAdvisoriesThisSymfonyMessengerReleasePublishesForTheSerializersException(string $withMaxDeliver): void
+    {
+        if ($this->messengerWrapsTheSerializersExceptionAsADecodingFailure()) {
+            $this->theTransportsConsumerShouldHavePublishedForStreamSequence('MSG_TERMINATED', 1);
+
+            return;
+        }
+
+        if ($withMaxDeliver === 'with') {
+            $this->theTransportsConsumerShouldHavePublishedForStreamSequence('MAX_DELIVERIES', 1);
+
+            return;
+        }
+
+        $this->theTransportsConsumerShouldHavePublishedNoAdvisory();
+    }
+
+    /**
+     * No NAK, TERM or MAX_DELIVERIES advisory of the transport's consumer, for
+     * {@see theTransportsConsumerShouldHavePublishedTheAdvisoriesThisSymfonyMessengerReleasePublishesForTheSerializersException()}:
+     * before Symfony Messenger 8.1, nothing settles the serializer's exception, so the server published none
+     * (#126).
+     */
+    private function theTransportsConsumerShouldHavePublishedNoAdvisory(): void
+    {
+        if ($this->advisoryClient === null || $this->consumerAdvisories === null) {
+            throw new \RuntimeException('Nothing listened for the advisories of the consumer');
+        }
+
+        $published = [];
+        try {
+            $this->consumerAdvisories->setTimeout(0.5);
+            while (($advisory = $this->consumerAdvisories->next()) !== null) {
+                $kind = explode('.', $advisory->subject)[4] ?? '';
+                if (in_array($kind, ['MSG_NAKED', 'MSG_TERMINATED', 'MAX_DELIVERIES'], true)) {
+                    $published[] = $kind;
+                }
+            }
+        } finally {
+            $this->advisoryClient->disconnect()->await();
+            $this->advisoryClient = null;
+            $this->consumerAdvisories = null;
+        }
+
+        if ($published !== []) {
+            throw new \RuntimeException('Expected no NAK, TERM or MAX_DELIVERIES advisory, got ' . json_encode($published));
+        }
+    }
+
+    /**
      * Starts listening for the advisory NATS publishes for each TERM of the transport's consumer, MSG_TERMINATED, which
      * {@see itsOneDeliveryShouldHaveBeenAcknowledgedNotTermed()} counts. An ACK publishes none.
      */

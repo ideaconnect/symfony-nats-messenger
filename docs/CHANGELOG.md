@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Testing & CI
+
+- **Two Behat scenarios and the example `serializer-exception.php` pin what an exception of the serializer other
+  than a `MessageDecodingFailedException` costs** (#126), through a serializer whose `decode()` always throws a
+  `\RuntimeException`. What settles it depends on the installed Symfony Messenger release: from 8.1 on,
+  FrameworkBundle's `SigningSerializer` wraps the transport's serializer whenever a message type requires a
+  signature, so the first consumer settles it as a decoding failure, with one delivery, one `MSG_TERMINATED` and
+  no `MAX_DELIVERIES`, and the second, which never meets it, runs to its time limit too, with or without
+  `max_deliver`. Before 8.1, and for a transport built without the bundle: without `max_deliver` it comes back
+  every `ack_wait` and stops a worker each time, the same in `retry_handler: symfony` and `nats`; with
+  `max_deliver: 1` and two consumers, the first stops on the exception and the second runs to its time limit, with
+  NATS publishing `MAX_DELIVERIES` once the delivery's `ack_wait` expires, with nobody pulling. The functional app
+  gains `App\Serializer\ErrorSerializer` (encodes through Symfony's `PhpSerializer`, always throws from
+  `decode()`), registered by its class name like every service under `src/`.
+
+### Documentation
+
+- **README, "Creating Custom Serializers"**: a new paragraph, "What `decode()` must throw", on what decides
+  whether a message is one that cannot be decoded or an exception that leaves it for redelivery, per Symfony
+  Messenger release (through FrameworkBundle, 8.1 and later wrap every transport serializer that needs a signature
+  into one that always throws `MessageDecodingFailedException`; before 8.1, and for a transport built without the
+  bundle, what `decode()` throws decides), what each costs, and how `AbstractEnveloperSerializer` and Symfony's
+  `SerializerInterface` tell the two apart; one clause each added to "Upgrading from 5.9.1", "Upgrading from
+  5.10.0", "Which warnings make a message one that cannot be decoded" and `docs/symfony_retry_via.md`'s "A message
+  that cannot be decoded" linking back to it, and one sentence added to "Any other exception of the serializer"
+  (#126).
+- **`examples/serializer-exception.php`**: one sentence that it builds the transport directly, without
+  FrameworkBundle, so the `SigningSerializer` wrapper above never applies to it (#126).
+
 ## [5.11.0] - 2026-11-29
 
 A **minor** release: two new logins, a transport on a leaf node or behind an account import, and three fixes. In nats

@@ -201,7 +201,8 @@ release that rejects, 7.4.0 for the unit tests and 7.4.21 in the functional test
 - **Before 8.1** `get()` TERMs it and throws the `MessageDecodingFailedException`, as Symfony's own transports do
   before 8.1, which stops the worker.
 - **Any other exception of the serializer** is no decode failure: it propagates, and the message is left for
-  redelivery (5.10.0).
+  redelivery (5.10.0); see ["What `decode()` must throw"](../README.md#creating-custom-serializers) in the README
+  for what that costs, and how Messenger 8.1 and later narrow it through FrameworkBundle's `SigningSerializer`.
 
 ## What was measured
 
