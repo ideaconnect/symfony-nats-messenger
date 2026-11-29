@@ -14,14 +14,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the server keeps the connection open. The client ended such a pull after `max_batch_timeout` plus a second as the 408
   of an empty pull, which `get()` reads as an empty batch: `messenger:consume` ran on without an error and exited 0,
   and the messages waited for ever, with one error line per pull in the client's log at most (measured on nats-server
-  2.14.2 with client 2.30.1: zero envelopes after 2.005 s with `max_batch_timeout: 1`). The client now fails the pull at
-  once with its `PermissionViolationException` (ideaconnect/php-nats-jetstream-client#260), and
+  2.14.2 with client 2.30.1: zero envelopes after 2.005 s with `max_batch_timeout: 1`). Client 2.36.1 fails a pull that
+  has received no message as soon as it reads the refusal, with its `PermissionViolationException`, and
   `fetchBatchMessages()` turns it into Symfony's `TransportException`, next to the one for the subscription limit:
   `Cannot pull from NATS stream "<stream>", consumer "<consumer>". Grant the worker permission to publish to
   "$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>".`, the client's exception as its previous one. The pull retried after
   `auto_setup` re-provisioned the consumer gets the same treatment. It is no failure of the connection: the server
   answered and keeps it open, so a refused pull leaves the next operation subject to the usual `ping_after_idle`
-  check. Needs client 2.36.1 or later (see Changed).
+  check. What 2.36.1 does not fail, as its release notes say: a pull that has received a message goes on to its usual
+  end, and `get()` returns what it got, so the worker's next pull is the one that fails; and a refusal whose subject
+  the client cannot match to the pull's (a subject the account maps to another one, or a stream or consumer name the
+  server writes with `\u` escapes, ideaconnect/php-nats-jetstream-client#259) is not seen, and such a pull still ends
+  as an empty one. Needs client 2.36.1 or later (see Changed).
 
 ### Changed
 
@@ -105,7 +109,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the message the id the copy keeps; two with it only in the worker's configuration of that transport; none with
   `auto_setup` on the failure transport, whose setup failed first). Checked on
   nats-server 2.15.2 with the flag on and off: a user with exactly these grants pulls, acknowledges and publishes both
-  retry copies; with the flag on, one with the v1 form alone leaves the delivery pending.
+  retry copies; with the flag on, one with the v1 form alone leaves the delivery pending. The same section names what
+  client 2.36.1 does not fail: a pull that has received a message, and a refusal whose subject the client cannot match
+  to the pull's.
+- **README, "Upgrading from 5.11.0"**: a section for the changes since 5.11.0 an operator can notice, a worker whose
+  user may not pull stops with the subject to grant, and client 2.36.1, with its "Tested by" line (#130).
 - **README, "Creating Custom Serializers"**: a new paragraph, "What `decode()` must throw", on what decides
   whether a message is one that cannot be decoded or an exception that leaves it for redelivery, per Symfony
   Messenger release (through FrameworkBundle, 8.1 and later wrap every transport serializer that needs a signature

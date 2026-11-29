@@ -30,7 +30,7 @@ A Symfony Messenger transport integration for [NATS JetStream](https://docs.nats
   an import (see [JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes))
 - ↩️ **Retries by Symfony or by NATS** - Symfony's retry strategy carried out as a new message or as a NAK with
   Symfony's delay (`retry_via`), or NATS's own redelivery (see [Retry Handler Behavior](#retry-handler-behavior))
-- 🧪 **Thoroughly Tested** - 1677 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
+- 🧪 **Thoroughly Tested** - 1687 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
 
 ## 🚀 This project looks for funding. Love my work? Support it! 💖
 
@@ -297,6 +297,20 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   `composer update` installs: 2.34.0 is the first release whose JetStream context takes a domain or an API prefix.
 
 > **Tested by:** `testNatsModeSettlesAFailureOfTwoHandlersByEveryExceptionThroughTheWorker`, `theListenerOfHandlerFailuresIsRegisteredOnceAfterSymfonysCopies`, the Behat scenario `With two handlers, a mix of an unrecoverable failure and an ordinary one is NAKed in either order, and TERMed once the unrecoverable one is left` (`nats_nak.feature`), the example `nats-retry-several-handlers.php`, `testSetupSendsTheLiveConsumerMetadataBackWithTheServersEntries`, `testSetupSendsTheLiveConsumerDescriptionBack`, the Behat scenario `Setup again keeps the consumer metadata and the consumer description another client wrote` (`nats_consumer.feature`), `testGetsFetchSizeParameterSilencesSymfonysDebugClassLoaderDeprecation`, `testGetDeclaresNoRealParameterSoASubclassThatOverridesItStillLoads`; `testBuildPassesTheNonceSignerServiceAndTheConfiguredNkeyToTheClient`, `anAutoconfiguredNonceSignerServiceReachesTheClient`, `theServiceEntriesUsedBeforeTheBundleKeepWorking`, `anApplicationsOwnFactoryEntryWithoutTheNonceSignersRefusesATransportThatNamesOne`, `theReadmesFactoryEntryWithNonceSignersGivesTheClientTheService`, `testBuildRejectsAnNkeyWithoutASigner`, `testBuildRejectsAJwtWithoutASigner`, `anApplicationThatAutoconfiguresTheNonceSignerInterfaceItselfKeepsItsTagAndGetsTheBundles`, `anotherBundlesExtensionThatAutoconfiguresTheNonceSignerInterfaceIsRefusedWhenTheContainerIsBuilt`; `testGetWarnsOnceAboutANakDelayThatHasNoEffect`, `testSetupAloneWarnsOnceAboutANakDelayThatHasNoEffect`, `testSendNeverWarnsAboutANakDelayThatHasNoEffect`, `testNoNakDelayWarningFromGetSetupOrSend`, `testNakDelayWarningGoesNowhereWithoutALoggerAndGetSetupAndSendStillRun`; `testBuildAcceptsAJetStreamDomainOrApiPrefixFromTheOptionsAndTheDsnQuery`, `testBuildRefusesAJetStreamDomainOrApiPrefixTheClientWouldRefuse`, `testTheContextOfARealConnectHasTheApiPrefixOfTheDomainOrThePrefix`, `testSetupGetAndTheMessageCountSendTheirRequestsUnderTheDomainOrThePrefix`, the Behat feature `nats_leaf_node.feature`, the example `leaf-node.php`.
+
+### Upgrading from 5.11.0
+
+- **A worker whose user may not pull now stops with an error naming the subject to grant** (#130). `get()` throws
+  Symfony's `TransportException`, `Cannot pull from NATS stream "<stream>", consumer "<consumer>". Grant the worker
+  permission to publish to "$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>".`, so `messenger:consume` exits nonzero,
+  where up to 5.11.0 each refused pull ended as an empty one: the worker idled without an error, a time limit ended
+  it with 0, and the messages waited. A worker that may pull sees no change; one that may not needs that grant (see
+  [Permissions a Worker Needs](#permissions-a-worker-needs), which also names the refusals the client does not see).
+- **Client 2.36.1 or later.** The transport requires `idct/php-nats-jetstream-client` `^2.36.1`, which
+  `composer update` installs: 2.36.1 is the first release that fails a pull refused for lack of permission instead of
+  ending it as an empty one.
+
+> **Tested by:** `testPullRefusedForLackOfPermissionFailsWithATransportExceptionAndLeavesTheUsualIdleCheck`, `testAutoSetupPullRefusedForLackOfPermissionFailsWithATransportException`, the Behat scenario `A worker whose user may not pull stops with the permission it needs` (`nats_pull_permission.feature`), the example `refused-pull.php`.
 
 ### Logging
 
@@ -1797,9 +1811,9 @@ well.
 > **Tested by:** Behat scenario `A failure transport whose own user may publish to its topic and receive its replies takes one copy and the original is settled` (`nats_term.feature`), `testWithoutAutoSetupAFailureCopyWhoseReplyInboxIsRefusedThrowsTheClientsConnectionException`, `testWithAutoSetupTheFirstFailureCopyWhoseReplyInboxIsRefusedThrowsTheSetupsRuntimeException`, `testAStreamThatCannotBeReadIsLetThroughWithOneWarning`, `testWithAutoSetupAStreamThatCannotBeReadFailsTheSetupBeforeThePull`, `testWithAutoSetupTheFirstSendFailsTheSetupOnAStreamThatCannotBeRead`, `testWithAutoSetupAConsumerListThatCannotBeReadIsLetThroughWithOneWarning`
 
 The server refuses a pull the user may not publish with `-ERR 'Permissions Violation for Publish to "..."'` and keeps
-the connection open. The client fails such a pull at once with its `PermissionViolationException`
-(ideaconnect/php-nats-jetstream-client#260), and `get()` throws Symfony's `TransportException` with it as the previous
-exception, naming the subject to grant:
+the connection open. Client 2.36.1 and later fail such a pull as soon as they read the refusal, with their
+`PermissionViolationException`, and `get()` throws Symfony's `TransportException` with it as the previous exception,
+naming the subject to grant:
 
 ```text
 Cannot pull from NATS stream "orders", consumer "worker". Grant the worker permission to publish to "$JS.API.CONSUMER.MSG.NEXT.orders.worker".
@@ -1810,6 +1824,16 @@ check sees it. Before, each refused pull waited `max_batch_timeout` plus a secon
 ran on, reported nothing, and the messages waited for ever (#130). The refusal is no failure of the connection: the
 server answered and keeps it open, so a refused pull leaves the next operation subject to the usual `ping_after_idle`
 check, counted from the refused pull. With `auto_setup` the pull retried after re-provisioning gets the same treatment.
+
+What client 2.36.1 does not fail (its release notes):
+
+- **A pull that has received a message.** The message shows that the pull's own publish got through, so the client
+  takes a refusal of its subject for the answer to another publish, and the pull goes on to its usual end: its batch,
+  its expiry (`max_batch_timeout`) or a terminal status. `get()` returns what that pull received, and the worker's next
+  pull is the one that fails. A heartbeat does not count as a message.
+- **A refusal whose subject the client cannot match to the pull's**: a subject the account maps to another one, or a
+  stream or consumer name the server writes with `\u` escapes (ideaconnect/php-nats-jetstream-client#259). Such a
+  pull ends as an empty one once it expires, and the worker idles as before 2.36.1.
 
 > **Tested by:** `testPullRefusedForLackOfPermissionFailsWithATransportExceptionAndLeavesTheUsualIdleCheck`, `testAutoSetupPullRefusedForLackOfPermissionFailsWithATransportException`, Behat scenario `A worker whose user may not pull stops with the permission it needs`, the example `refused-pull.php`
 
