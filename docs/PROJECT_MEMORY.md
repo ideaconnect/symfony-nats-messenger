@@ -200,6 +200,13 @@ apply only with the option on.
   each a `HandlerDescriptor` with its own `alias`. A test of the retry path proves that Symfony's retry ran (the example
   reads `willRetry()` after the retry listener, Behat counts the transport's warning that the retry strategy is on):
   the advisories and runs come out the same when it does not.
+- **A `DispatchOnFailureStamp` in nats mode (Symfony Messenger 8.2, #154):** Symfony's `DispatchOnFailureListener`
+  (`WorkerMessageFailedEvent`, priority 0) dispatches the stamp's failure message whenever `willRetry()` is false,
+  and reads nothing else. In nats mode with `max_retries: 0` that is every failed delivery; with retries left on,
+  only an unrecoverable failure; with `retry_via: nak`, the delivery Symfony gives up on. It then adds a
+  `SentToFailureTransportStamp` to the envelope the worker settles, which the transport reads only for the
+  `Nats-Msg-Id` of a send (`src/NatsTransport.php:549`). A subscriber that gave nats mode one failure-transport
+  copy by adding that stamp to the earlier deliveries (the README's sketch) would not hold this listener back.
 - **Scheduled messages need a server that has them:** NATS before 2.12 ignores the stream's `allow_msg_schedules`
   setting without rejecting it, so up to 5.8.1 `setup()` succeeded there and every delayed message was stored on
   `<topic>.delayed.<uuid>` and never delivered (measured on 2.9.25, 2.10.29 and 2.11.17). The client's
@@ -209,7 +216,12 @@ apply only with the option on.
 - **Keepalive:** Symfony invokes it from SIGALRM. It queues `inProgress()->ignore()` without
   awaiting, pinging, or connecting, because a signal handler cannot switch fibers (#48).
   The event loop must run for the queued write to leave. Plain blocking PHP work therefore
-  still needs an `ack_wait` long enough to cover the handler.
+  still needs an `ack_wait` long enough to cover the handler. From Messenger 8.1.12 on (8.2 included), the
+  Worker reads the whole pull before it handles the first message, so the alarm also covers the messages of
+  that pull still waiting for their turn; before, it covers only the message being handled, which still needs
+  `batching: 1` or an `ack_wait` longer than a whole pull. A stop inside a pull (`--limit`, a stop signal)
+  settles only the message in hand: the Worker never registers the rest for keepalive, or clears them from its
+  own bookkeeping once it stops, so none of them is ACKed, NAKed, TERMed or kept alive, on any release.
 - **Deduplication:** `deduplicate` adds a sendable `DeduplicationIdStamp` before encoding.
   An application-supplied stamp works with the option off too. Wire ID is
   `<id>:<topic>:<retry count>`, plus `:failed:<original receiver>` for a failure copy. JetStream
@@ -227,7 +239,11 @@ apply only with the option on.
   not configured. The four older retention limits are authoritative, including clearing them;
   newer `max_msg_size`/`max_consumers` are preserved unless configured. Clamp inherited duplicate
   windows to finite max age; encode empty `metadata`/`consumer_limits` as objects. Older NATS
-  versions reject some updates that newer ones accept.
+  versions reject some updates that newer ones accept. An existing consumer's `metadata` and `description` go back as
+  the lookup for its replay policy reported them (#145): nats-server replaces a durable consumer's whole configuration
+  with the request, so up to 5.10.1 every `setup()` cleared both (measured 2026-11-26 on 2.10.29 and 2.15.3, on one
+  server and on the test cluster with three replicas). A decoded map named `0`, `1`, ... goes as an object and an empty
+  one not at all: the server refuses a JSON list there (`invalid JSON`, on both versions).
 - **Serialization:** strip `NonSendableStampInterface` before encoding (#46); worker `AckStamp`
   contains a closure. A custom serializer takes precedence; otherwise choose igbinary if installed
   or `PhpSerializer` with a warning. Both defaults deserialize PHP objects and require trusted
@@ -235,7 +251,7 @@ apply only with the option on.
 - **NKey and JWT (#89):** `nkey_seed` builds the client's `NkeySeedSigner`, and the public key sent is derived from
   it. Only null means no seed. A blank or non-string value, an invalid seed and a seed that is not a user key are refused
   at build, as are a username, password or token next to it (a server with both kinds of users ignores them without a
-  word) and `jwt` or `nkey` without it (the client throws before the CONNECT without a signer, on every server, and for
+  word) and `jwt` or `nkey` without a signer (the client throws before the CONNECT without one, on every server, and for
   a bearer JWT too, though the server would not check the signature). So are a `jwt` without a JWT's three parts, which the
   CONNECT would carry to the server, and a credential after a second `?` or a `;` in the DSN query, which `parse_str()`
   leaves in the value of the option before it. `nkey` stays as an optional check: it must equal
@@ -246,16 +262,31 @@ apply only with the option on.
   dump and its first 32 bytes are the seed; its frames and `encodeConnect`'s are unmarked; the wording of a seed on a
   server with no nonce, which `reconnect: true` retries for about 43 s. Real logins run in the functional suite and
   the examples: NKey on `nats`, `nats-tls` and `nats-mtls`, JWT on `nats-jwt`, token on `nats-token`, also across a restart
-  for NKey and JWT. On every `composer test` the 32 combinations in `LoginCombinationsTest` are refused when built, or go
+  for NKey and JWT. On every `composer test` the 128 combinations in `LoginCombinationsTest` are refused when built, or go
   through the real client as a CONNECT that carries them. Measured by hand, not in the suite: cluster failover with a seed, a JWT that expires under a worker.
   A scenario that restarts a server must wait for the worker's connection first, as `I start a messenger consumer expecting
   :count messages` does: on CI's runners the console boots after the restart begins, so without the wait nothing reconnects
   and the scenario proves nothing, while a local run looks fine. That step used to pause 300 ms after the connection, to
-  stay out of the 503 of a graceful stop of NATS 2.15 (a worker whose pull ended less than `--sleep` into its iteration
-  waits right into it); since #106 the transport reads that 503 as an empty batch and the pause is gone, so the scenarios
-  run into that moment as a worker would.
+  stay out of the 503 of a graceful stop of NATS 2.15 before 2.15.3 (a worker whose pull ended less than `--sleep` into
+  its iteration waits right into it); since #106 the transport reads that 503 as an empty batch and the pause is gone,
+  so the scenarios run into that moment as a worker would, on a server released before 2.14.10 and 2.15.3 (those two
+  close the client connections first and leave no such moment).
   Docker's CLI takes about 180 ms to reach the server here, through this machine's long PATH, and about 20 ms on
   CI, which hides this: to rehearse, call Docker's API directly and boot the worker at a random phase of the step's poll.
+- **External signer (#105):** `nonce_signer` names a service of the application that implements the client's
+  `NonceSignerInterface`, so the seed stays out of PHP. The bundle autoconfigures the interface with the tag
+  `idct_nats_messenger.nonce_signer` and gives the factory a `tagged_locator` of it (`$nonceSigners`, also the 5th argument
+  of the transport and the 4th of `build()`); the id is looked up when the transport is built and the client gets the
+  service itself. The autoconfiguration is registered in the bundle's `build()`, not in `loadExtension()`: an extension's
+  container is merged into the application's after the kernel's own `build()`, and `merge()` refuses an interface that is
+  autoconfigured on both sides, so in `loadExtension()` it broke an application that autoconfigures the interface itself.
+  Another bundle that does it in its extension is still refused there (`IDCTNatsMessengerBundleTest`). The interface
+  has only `sign()`, so next to it `nkey` names the user's public key and is passed on as
+  it is (a user's key only), or is left out next to a `jwt`. Refused at build: no `nkey` and no `jwt`, a seed, user,
+  password or token next to it, an unknown id, no locator, a service that is not a signer. An application's own factory
+  entry replaces the bundle's and must pass the locator itself. Measured for the README with client 2.35.0: a signer has
+  the server's authorization timeout (2 s by default) to answer, and a slower one fails with a client error that does not
+  name it. Not in the suite: the timings, a reconnect, a signer that throws.
 - **Stats:** consumer `num_pending + num_ack_pending`, falling back to stream messages and then 0.
   Stream count can include already acknowledged messages; outage and empty queue both read as 0.
   A failed initial connection gets one dial attempt, not a second for the fallback (#54).
@@ -270,6 +301,34 @@ apply only with the option on.
   (`EventLoop::defer()`): one passed to `Future::error()` is made before the wait and passes on the broken code too.
   Known and left alone: an unanswered PING's `TimeoutCancellation` leaves one cycle (99 objects) per connection that
   stopped answering, which is then replaced. Measurements: `docs/PRs/PR-114-empty-pull-reference-cycle.md`.
+- **Symfony's Worker, not this transport, decides when it closes a receiver and when it reads a whole pull before
+  handling the first message of it** (#140). Run, with a stubbed `JetStreamContext` and Symfony's Worker over this
+  transport: 7.4.0, 7.4.24, 8.1.11 and 8.1.12. Read from the tagged `Worker.php`: v7.4.23, v8.0.8, v8.0.15 and
+  v8.2.0-RC1.
+
+  | Symfony Messenger | closes its transports when it stops | reads the whole pull first |
+  |---|---|---|
+  | 7.4.0 to 7.4.23, the 8.0 line, 8.1.0 to 8.1.11 | no | no |
+  | 7.4.24 | yes | no |
+  | 8.1.12, 8.2.0-RC1 | yes | yes |
+
+  `NatsTransport::close()` runs unchanged either way; what changed is only whether and when Symfony's Worker calls
+  it, and whether it consumes `get()`'s generator eagerly (decoding every message of the pull before the first
+  handler runs) or one message at a time. A test through the Worker that checks what the transport logs compares
+  the transport's warnings (`RecordingLogger::messagesAt('warning')`), never every record, because the client logs
+  an `info` line of its own when the Worker closes the transport.
+- **From EventDispatcher 8.2 on, an entry of `getSubscribedEvents()` may name its keys** instead of the old
+  `[method, priority]` position. Of the three `WorkerMessageFailedEvent` listeners of Messenger that
+  `testRunsAfterSymfonysListenersHaveTakenTheirCopies` compares the transport's own listener with, Messenger 8.2
+  names the keys of two (`AddErrorDetailsStampListener`, `SendFailedMessageForRetryListener`); the third,
+  `SendFailedMessageToFailureTransportListener`, keeps the positional form. (Messenger v8.2.0-RC1 has seven
+  listeners of that event in all, four of them with named keys; at -101 the transport's own listener runs after
+  all seven of them.)
+  A test reads a listener's priority from an `EventDispatcher` the subscribers were added to
+  (`getListenerPriority()`), never from the array by hand (#149). The transport's own listener,
+  `AddUnrecoverableFailureStampListener`, keeps `['onMessageFailed', self::PRIORITY]`: a named entry needs
+  EventDispatcher 8.2, which `composer.json` does not require, and on an older EventDispatcher `addSubscriber()`
+  throws a `TypeError`, in a dispatcher built by hand and when a container with the bundle is compiled (#153).
 
 ## Cross-library development and verification
 
@@ -284,7 +343,11 @@ apply only with the option on.
    own `vendor/` and client requirement; its autoloader reads transport code directly from `../../src/`.
 5. `TransportOption` defines keys; every case needs a builder default. Prefer `TypeCoercion` and
    sensitive DSN/credential parameters. Update README examples and `docs/TESTS.md` with test changes,
-   `docs/CHANGELOG.md` under Unreleased, and `docs/PRs/` when a PR is merged or adapted.
+   `docs/CHANGELOG.md` under Unreleased, and `docs/PRs/` when a PR is merged or adapted. A change that
+   alters what the operator of an existing deployment sees (behaviour, an option, a requirement, a log
+   line, something to register) gets a bullet in the README's "Upgrading from" section named after the
+   latest release, on the branch that makes the change, with its "Tested by" line; #134 and #146 merged
+   without one (#147).
 
 Transport checks: `composer test` (PHPStan max on `src` plus fast unit tests) after code changes.
 Coverage: `composer test:unit`, then `composer coverage:check` (>= 90%). Live transport changes:
@@ -293,7 +356,8 @@ Coverage: `composer test:unit`, then `composer coverage:check` (>= 90%). Live tr
 `tests/nats/auth/generate.sh` makes the credentials with `nsc` from `natsio/nats-box`, and the unit tests use `TestNkeys`.
 Fixtures expose plain/TLS/mTLS/stale-idle NATS on 4222/4223/4224/4225, a three-server JetStream cluster
 `east` for the examples on 4226-4228 (containers and server names `nats_cluster_1..3`; two servers tagged
-`disk:ssd`, one `disk:hdd`), a server in operator mode on 4229 and one with a token on 4230, these two on the loopback
+`disk:ssd`, one `disk:hdd`), a server in operator mode on 4229 and one with a token on 4230, a leaf node without
+JetStream on 4231 and its hub, whose JetStream runs under the domain `hub`, on 4232 (#173), these four on the loopback
 address only. Examples that stop or restart a server with docker start it again. Measured on it
 (2026-10-19, client 2.27.0): after a graceful `docker stop` of a stream's leader (nats 2.15.1 and 2.10.29) a
 `reconnect: true` worker failed over with no empty pull; after `docker kill` (2.15.1) the first send timed out after
@@ -336,6 +400,12 @@ Two traps when reading results. `nats:alpine` is whatever this machine last pull
 version when it matters: `NATS_IMAGE=nats:2.15.2-alpine composer nats:start`. `gh run view --log` stops at the Large Messages
 feature, probably on its 131 KB lines, which hides every later feature and Behat's summary, so read a CI job's whole log with
 `gh api --allow-escape-sequences repos/ideaconnect/symfony-nats-messenger/actions/jobs/<id>/logs` into a file.
+
+A pull request's CI run is cancelled when a newer commit of the same pull request starts one (`concurrency` in
+`ci.yml`, #170): a leg of a replaced head that had not finished is gone, so read and cite the run of the head.
+GitHub's re-runs keep the event that started the run, so re-running a replaced head's run cancels the head's run while
+it is still going. Runs started by a push to `main` or `new-client` each have a group of their own and are never
+cancelled.
 
 Mutation testing has a specific harness trap: Infection's file interceptor can displace
 BypassFinals and make final-class mock failures look like killed mutants. `tests/bootstrap.php`
@@ -563,6 +633,17 @@ These are posted recommendations; the tests and proposed issue-summary edits are
   that changes the iterator's default behaviour and is the maintainer's call.
 - **Not measured:** a cluster (another server may answer CONSUMER.INFO for an R3 consumer while the local one stops, and
   the 503 then keeps its old reading).
+- **nats-server 2.14.10 and 2.15.3 changed the order (both 2026-11-11; read and measured 2026-11-28, #157).**
+  `Shutdown()` now closes the client connections before `shutdownEventing()` and `shutdownJetStream()`, and
+  `runLameDuckMode()` no longer stops JetStream, which runs until `Shutdown()` (nats-io/nats-server@9cf1ba64d92c, also
+  in 2.14.11-RC.1 and 2.15.4-RC.1). Measured with the raw protocol and 48 consumers on a file stream: after SIGTERM the
+  connection closed within 0.5 ms in 11 of 12 rounds and at 50 ms in one, with no 503; after SIGUSR2 the `ldm` INFO
+  came within 1 ms, and every pull and CONSUMER.INFO was answered for the 1.5 s watched. 2.10.29, 2.11.17, 2.12.15,
+  2.14.9 and 2.15.0 to 2.15.2 keep the order above (read in the source). So in CI only `functional-oldest-nats`
+  (2.10.29) can meet the 503 on a real server; on the PHP jobs' `nats:alpine` (2.15.3 in the run of 2026-11-27) the
+  restart and lame duck scenarios check the reconnect alone, and the diagnosis rests on `GracefulStopPullTest`'s
+  scripted server there. `nats:2.10-alpine` is a moving tag: a 2.10 release with the new order would take that last
+  real-server 503 away without a word.
 
 ## Dated snapshot: 2026-11-17
 
@@ -640,3 +721,17 @@ These are posted recommendations; the tests and proposed issue-summary edits are
   `$JS.API.CONSUMER.INFO.>`, the server killed during the watch): `get()` returned after 1.18 s, the client still
   Connecting, where client 2.30.0 took 7.21 s, until after the server was back.
 
+## Dated snapshot: 2026-11-29
+
+- **5.11.0, a minor release,** ships what was merged since 5.10.1: the fixes #125 (with
+  `AddUnrecoverableFailureStampListener`), #145 and #150; the options `creds_file` (#104), `nonce_signer` (#105),
+  `jetstream_domain` and `jetstream_api_prefix` (#173); the warning about `nak_delay` in symfony mode (#117); client
+  `^2.34.0`; and the tests and docs of #123, #140, #141, #149, #154 and #157. The changelog cut is on the branch of #165
+  (#157's docs), and the tag is on its merge commit.
+- Its checks, on PR #165's CI: PHPStan clean; 1672 tests on PHP 8.5 with client 2.36.1 and Symfony Messenger 8.2.0,
+  also stopped at random moments, and 1671, 8 of them skipped, on PHP 8.2 with the lowest releases (client 2.34.0,
+  Messenger 7.4.0); coverage 99.81 % (1622/1625); Infection killed 1998 of 2026 mutants, the 28 survivors
+  `docs/TESTS.md` lists; Behat 151 of 151 on both PHP jobs and 143 of 143 on nats-server 2.10.29; 28 of 28 examples
+  on each.
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.11.0]` without a conflict marker.

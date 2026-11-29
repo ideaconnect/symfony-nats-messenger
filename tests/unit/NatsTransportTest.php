@@ -40,6 +40,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
 use Revolt\EventLoop;
+use Symfony\Component\ErrorHandler\DebugClassLoader;
 use Symfony\Component\Messenger\Envelope;
 use Symfony\Component\Messenger\EventListener\AddErrorDetailsStampListener;
 use Symfony\Component\Messenger\Exception\HandlerFailedException;
@@ -51,6 +52,7 @@ use Symfony\Component\Messenger\Exception\MessageDecodingFailedException;
 use Symfony\Component\Messenger\Exception\TransportException;
 use Psr\Container\ContainerInterface;
 use Symfony\Component\EventDispatcher\EventDispatcher;
+use Symfony\Component\Messenger\EventListener\DispatchOnFailureListener;
 use Symfony\Component\Messenger\EventListener\SendFailedMessageForRetryListener;
 use Symfony\Component\Messenger\EventListener\SendFailedMessageToFailureTransportListener;
 use Symfony\Component\Messenger\EventListener\StopWorkerOnMessageLimitListener;
@@ -60,6 +62,7 @@ use Symfony\Component\Messenger\MessageBus;
 use Symfony\Component\Messenger\Middleware\HandleMessageMiddleware;
 use Symfony\Component\Messenger\Retry\MultiplierRetryStrategy;
 use Symfony\Component\Messenger\Stamp\DelayStamp;
+use Symfony\Component\Messenger\Stamp\DispatchOnFailureStamp;
 use Symfony\Component\Messenger\Stamp\ErrorDetailsStamp;
 use Symfony\Component\Messenger\Stamp\NonSendableStampInterface;
 use Symfony\Component\Messenger\Stamp\ReceivedStamp;
@@ -915,6 +918,72 @@ final class NatsTransportTest extends TestCase
     }
 
     /**
+     * As {@see testAnErrorOfTheSerializerOtherThanADecodingFailurePropagatesWithTheMessageUnsettled}, through
+     * Symfony's Worker: a pull of two messages, the second of which makes the serializer throw a plain
+     * \RuntimeException. Before Messenger 8.1.12 the Worker decodes one message at a time, so the first message's
+     * handler runs and is acknowledged before the second one's decode failure leaves Worker::run(). From 8.1.12 on,
+     * for a receiver that implements KeepaliveReceiverInterface (this transport), the Worker reads the whole pull
+     * before it handles the first message (see the README, "Retry Handler Behavior"), so the second message's decode
+     * failure leaves Worker::run() before any handler ran, and nothing is settled. expectException() ends a test at
+     * the throw, so the exception is caught here and the handled and settled messages are asserted after. Also pins
+     * close(): the exception that ends Worker::run() here calls it once from Messenger 7.4.24 and 8.1.12 on, the same
+     * releases and count as a normal stop, counted the same way, by overriding close() in an anonymous subclass.
+     */
+    public function testTheWorkerReadingTheWholePullFirstLeavesNoMessageHandledWhenTheSecondsDecodeFails(): void
+    {
+        $handled = [];
+        $bus = new MessageBus([new HandleMessageMiddleware(new HandlersLocator([
+            \stdClass::class => [static function () use (&$handled): void {
+                $handled[] = true;
+            }],
+        ]))]);
+
+        $serializer = $this->createStub(SerializerInterface::class);
+        $serializer->method('decode')->willReturnCallback(static function (array $encoded): Envelope {
+            if ($encoded['body'] === 'second') {
+                throw new \RuntimeException('the schema registry did not answer');
+            }
+
+            return new Envelope(new \stdClass());
+        });
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->method('fetchBatch')->willReturn(Future::complete([
+            new NatsMessage(subject: 'test-topic', sid: 1, replyTo: '$JS.ACK.test-stream.client.1.1.1.0.0', payload: 'first'),
+            new NatsMessage(subject: 'test-topic', sid: 1, replyTo: '$JS.ACK.test-stream.client.1.2.2.0.0', payload: 'second'),
+        ]));
+        if (self::workerReadsTheWholePullFirst()) {
+            $jetStream->expects(self::never())->method('ack');
+        } else {
+            $jetStream->expects(self::once())->method('ack')->with(self::callback(
+                static fn (NatsMessage $message): bool => $message->replyTo === '$JS.ACK.test-stream.client.1.1.1.0.0',
+            ))->willReturn(Future::complete());
+        }
+        $jetStream->expects(self::never())->method('nak');
+        $jetStream->expects(self::never())->method('term');
+
+        $transport = new class (self::VALID_DSN, self::NATS_MODE, $serializer) extends RuntimeTestableNatsTransport {
+            public int $closes = 0;
+
+            public function close(): void
+            {
+                ++$this->closes;
+                parent::close();
+            }
+        };
+        $transport->setJetStreamContext($jetStream);
+
+        try {
+            (new Worker(['async' => $transport], $bus, new EventDispatcher()))->run(['sleep' => 0]);
+            self::fail('Worker::run() should have thrown.');
+        } catch (\RuntimeException $failure) {
+            self::assertSame('the schema registry did not answer', $failure->getMessage());
+        }
+
+        self::assertSame(self::workerReadsTheWholePullFirst() ? [] : [true], $handled);
+        self::assertSame(self::workerClosesTransportsWhenItStops() ? 1 : 0, $transport->closes);
+    }
+
+    /**
      * Through Symfony's Worker, with the transport's igbinary serializer, a message whose __wakeup() raises a warning it
      * suppresses is handled once and acknowledged, in each retry mode, and the warning goes to the application's error
      * handler. On 5.10.0 the warning made it a message that cannot be decoded: its handler never ran, and it was TERMed
@@ -1398,6 +1467,128 @@ final class NatsTransportTest extends TestCase
         $this->expectExceptionMessage('No TransportMessageIdStamp found on the Envelope.');
 
         $transport->keepalive(new Envelope(new \stdClass()));
+    }
+
+    /**
+     * Pins what Symfony's Worker asks this transport to keep alive, release by release, so this test fails
+     * together with the README's "Long-Running Handlers" sentence when a later Messenger changes what a
+     * keepalive covers. From Messenger 8.1.12 on (8.2 included) the Worker reads the whole pull before it
+     * handles the first message, so a keepalive sent while the first of two messages is handled also covers
+     * the second, which still waits for its turn; before 8.1.12, it covers only the message being handled. A
+     * keepalive sent while the second message is handled covers that message alone on every release, since by
+     * then the first has already been acknowledged and dropped from the Worker's own bookkeeping. Through
+     * Symfony's Worker, with `batching: 2`, a pull of two (any later pull returns none), and a handler that
+     * calls `$worker->keepalive(null)` once per run.
+     */
+    public function testKeepaliveThroughTheWorkerCoversTheWholePullFromMessenger8112On(): void
+    {
+        $firstDelivery = '$JS.ACK.test-stream.client.1.1.1.0.0';
+        $secondDelivery = '$JS.ACK.test-stream.client.2.1.2.0.0';
+
+        $jetStream = $this->createStub(JetStreamContext::class);
+        $pulled = false;
+        $jetStream->method('fetchBatch')->willReturnCallback(static function () use (&$pulled, $firstDelivery, $secondDelivery): Future {
+            if ($pulled) {
+                return Future::complete([]);
+            }
+            $pulled = true;
+
+            return Future::complete([
+                new NatsMessage(subject: 'test-topic', sid: 1, replyTo: $firstDelivery, payload: 'p'),
+                new NatsMessage(subject: 'test-topic', sid: 2, replyTo: $secondDelivery, payload: 'p'),
+            ]);
+        });
+
+        $handlerRun = 0;
+        $inProgressByRun = [];
+        $jetStream->method('inProgress')->willReturnCallback(static function (NatsMessage $message) use (&$inProgressByRun, &$handlerRun): Future {
+            $inProgressByRun[$handlerRun][] = $message->replyTo;
+
+            return Future::complete();
+        });
+
+        $settled = [];
+        foreach (['ack', 'ackSync', 'nak', 'nakWithDelay', 'term'] as $method) {
+            $jetStream->method($method)->willReturnCallback(static function (NatsMessage $message) use (&$settled, $method): Future {
+                $settled[] = [$method, $message->replyTo];
+
+                return Future::complete();
+            });
+        }
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['batching' => 2], $this->decodingSerializer());
+        $transport->setJetStreamContext($jetStream);
+
+        $worker = null;
+        $bus = new MessageBus([new HandleMessageMiddleware(new HandlersLocator([
+            \stdClass::class => [static function () use (&$worker, &$handlerRun): void {
+                ++$handlerRun;
+                $worker->keepalive(null);
+            }],
+        ]))]);
+        $dispatcher = new EventDispatcher();
+        $dispatcher->addSubscriber(new StopWorkerOnMessageLimitListener(2));
+
+        $worker = new Worker(['async' => $transport], $bus, $dispatcher);
+        $worker->run(['sleep' => 0]);
+
+        self::assertSame([
+            1 => self::workerReadsTheWholePullFirst() ? [$firstDelivery, $secondDelivery] : [$firstDelivery],
+            2 => [$secondDelivery],
+        ], $inProgressByRun);
+        self::assertSame([
+            ['ack', $firstDelivery],
+            ['ack', $secondDelivery],
+        ], $settled);
+    }
+
+    /**
+     * A worker that stops while messages of a pull still wait handles and settles only the one it has: NATS
+     * redelivers the rest after their own ack_wait runs out, counted against max_deliver, and neither the
+     * transport's keepalive nor any other settlement touches them, even once the Worker itself is asked to
+     * keep its messages alive after run() has already returned. Through Symfony's Worker, with `batching: 3`,
+     * a pull of three, `StopWorkerOnMessageLimitListener(1)`, and a handler that only counts its own runs.
+     */
+    public function testTheWorkerStoppingInsideAPullSettlesNothingForTheRestOfIt(): void
+    {
+        $firstDelivery = '$JS.ACK.test-stream.client.1.1.1.0.0';
+        $secondDelivery = '$JS.ACK.test-stream.client.2.1.2.0.0';
+        $thirdDelivery = '$JS.ACK.test-stream.client.3.1.3.0.0';
+
+        $jetStream = $this->createStub(JetStreamContext::class);
+        $jetStream->method('fetchBatch')->willReturn(Future::complete([
+            new NatsMessage(subject: 'test-topic', sid: 1, replyTo: $firstDelivery, payload: 'p'),
+            new NatsMessage(subject: 'test-topic', sid: 2, replyTo: $secondDelivery, payload: 'p'),
+            new NatsMessage(subject: 'test-topic', sid: 3, replyTo: $thirdDelivery, payload: 'p'),
+        ]));
+
+        $calls = [];
+        foreach (['inProgress', 'ack', 'ackSync', 'nak', 'nakWithDelay', 'term'] as $method) {
+            $jetStream->method($method)->willReturnCallback(static function (NatsMessage $message) use (&$calls, $method): Future {
+                $calls[] = [$method, $message->replyTo];
+
+                return Future::complete();
+            });
+        }
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['batching' => 3], $this->decodingSerializer());
+        $transport->setJetStreamContext($jetStream);
+
+        $handlerRuns = 0;
+        $bus = new MessageBus([new HandleMessageMiddleware(new HandlersLocator([
+            \stdClass::class => [static function () use (&$handlerRuns): void {
+                ++$handlerRuns;
+            }],
+        ]))]);
+        $dispatcher = new EventDispatcher();
+        $dispatcher->addSubscriber(new StopWorkerOnMessageLimitListener(1));
+
+        $worker = new Worker(['async' => $transport], $bus, $dispatcher);
+        $worker->run(['sleep' => 0]);
+        $worker->keepalive(null);
+
+        self::assertSame(1, $handlerRuns);
+        self::assertSame([['ack', $firstDelivery]], $calls);
     }
 
     public function testAckUsesAckSyncWhenEnabled(): void
@@ -2874,15 +3065,14 @@ final class NatsTransportTest extends TestCase
         $transport->setJetStreamContext($jetStream);
         self::runWorkerOverFailingMessages($transport, new MultiplierRetryStrategy(3, 1000, 2), 2);
 
-        self::assertSame([[
-            'level' => 'warning',
-            'message' => 'retry_handler=nats on stream "test-stream", subject "test-topic": Symfony\'s retry strategy retried a message that NATS redelivers itself. Set max_retries: 0 on this transport (Symfony still retries a RecoverableExceptionInterface), or have NATS carry out Symfony\'s retries with retry_handler: symfony and retry_via: nak (README, "Retry Handler Behavior").',
-        ]], $logger->records);
+        self::assertSame([
+            'retry_handler=nats on stream "test-stream", subject "test-topic": Symfony\'s retry strategy retried a message that NATS redelivers itself. Set max_retries: 0 on this transport (Symfony still retries a RecoverableExceptionInterface), or have NATS carry out Symfony\'s retries with retry_handler: symfony and retry_via: nak (README, "Retry Handler Behavior").',
+        ], $logger->messagesAt('warning'));
     }
 
     /**
      * With max_retries: 0, as the README asks for in nats mode, Symfony's Worker sends no retry copy and rejects the
-     * failed delivery, which is NAKed, and nothing is logged (#94).
+     * failed delivery, which is NAKed, and no warning is logged (#94).
      */
     public function testNatsModeWithoutSymfonysRetriesLogsNoWarning(): void
     {
@@ -2898,7 +3088,7 @@ final class NatsTransportTest extends TestCase
         $transport->setJetStreamContext($jetStream);
         self::runWorkerOverFailingMessages($transport, new MultiplierRetryStrategy(0), 1);
 
-        self::assertSame([], $logger->records);
+        self::assertSame([], $logger->messagesAt('warning'));
     }
 
     /**
@@ -3010,6 +3200,53 @@ final class NatsTransportTest extends TestCase
     }
 
     /**
+     * The three rows of {@see sendsThatKeepTheirDelayOrHaveNone()} that carry a delay without scheduled_messages:
+     * none of them is a genuine retry, so none of them must spend the one warning a genuine retry gets.
+     *
+     * @return iterable<string, array{array<string, mixed>, list<StampInterface>}>
+     */
+    public static function delayedSendsThatAreNoRetry(): iterable
+    {
+        $rows = iterator_to_array(self::sendsThatKeepTheirDelayOrHaveNone());
+
+        foreach ([
+            'an application\'s own delayed message',
+            'a received message sent again with a delay and no retry count',
+            'a delayed message with a retry count, not received here',
+        ] as $key) {
+            yield $key => $rows[$key];
+        }
+    }
+
+    /**
+     * A send that carries a delay without scheduled_messages but is no genuine retry - an application's own delayed
+     * message, a received message with no retry count, or a delayed message not received here - still reaches
+     * {@see warnIfARetryLosesItsDelay()}, but must not spend its one warning: the first genuine retry sent after it
+     * still gets the delay warning.
+     *
+     * @param array<string, mixed> $options
+     * @param list<StampInterface> $stamps
+     */
+    #[DataProvider('delayedSendsThatAreNoRetry')]
+    public function testASendThatIsNoRetryLeavesTheDelayWarningForTheFirstRetry(array $options, array $stamps): void
+    {
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::exactly(2))->method('publish')->with('test-topic')->willReturn(Future::complete());
+        $logger = new RecordingLogger();
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, $options, $this->encodingSerializer(), $logger);
+        $transport->setJetStreamContext($jetStream);
+        $transport->send(new Envelope(new \stdClass(), $stamps));
+        $transport->send(new Envelope(new \stdClass(), [new ReceivedStamp('async'), new TransportMessageIdStamp('delivery-1'), new DelayStamp(1000), new RedeliveryStamp(1)]));
+
+        self::assertSame([
+            'retry_via=copy on stream "test-stream", subject "test-topic": Symfony\'s retry was published at once, without'
+            . ' its delay of 1000 ms: a copy waits only with scheduled_messages. Set retry_via: nak to have NATS wait, or'
+            . ' scheduled_messages: true (NATS 2.12+, not on an interest stream).',
+        ], $logger->messagesAt('warning'));
+    }
+
+    /**
      * @return iterable<string, array{array<string, mixed>, list<StampInterface>}>
      */
     public static function sendsThatLeaveOutNoRetryCopy(): iterable
@@ -3045,6 +3282,7 @@ final class NatsTransportTest extends TestCase
 
         $first->send($retry);
         $second->send($retry->with(new TransportMessageIdStamp('delivery-1')));
+        self::assertCount(2, $logger->messagesAt('warning'));
         $first->send($retry->with(new TransportMessageIdStamp('delivery-2')));
         $second->send($retry->with(new RedeliveryStamp(2)));
 
@@ -3053,6 +3291,194 @@ final class NatsTransportTest extends TestCase
             'retry_handler=nats on stream "orders", subject "orders.created": Symfony\'s retry strategy retried a message that NATS redelivers itself. Set max_retries: 0 on this transport (Symfony still retries a RecoverableExceptionInterface), or have NATS carry out Symfony\'s retries with retry_handler: symfony and retry_via: nak (README, "Retry Handler Behavior").',
         ], $logger->messagesAt('warning'));
         self::assertCount(2, $logger->records);
+    }
+
+    /**
+     * In symfony mode, get() warns once about a positive nak_delay, which has no effect there (#117): only nats
+     * mode's sendNak() reads it. A worker pulls repeatedly, so the warning is logged on the first pull and not
+     * again, whether nak_delay comes from the options or the DSN, with retry_via: copy spelled out, or with
+     * auto_setup enabled, where get()'s own call logs it before setup()'s guarded one would. A setup() run
+     * afterwards, as messenger:setup-transports would run between pulls, still leaves that one warning.
+     *
+     * @param array<string, mixed> $options
+     */
+    #[DataProvider('nakDelayConfigurationsWithNoEffectForAWorker')]
+    public function testGetWarnsOnceAboutANakDelayThatHasNoEffect(string $dsn, array $options, string $expectedValue): void
+    {
+        $logger = new RecordingLogger();
+        $transport = $this->transportForNakDelayWarningTests($dsn, $options, $logger);
+
+        iterator_to_array($transport->get(), false);
+        iterator_to_array($transport->get(), false);
+
+        self::assertSame([sprintf(
+            'nak_delay=%s on stream "test-stream", subject "test-topic" has no effect with retry_handler: symfony:'
+            . ' the transport TERMs a failed message, and Symfony\'s retry strategy times its retry. Remove'
+            . ' nak_delay, or use retry_handler: nats.',
+            $expectedValue,
+        )], $logger->messagesAt('warning'));
+
+        $transport->setup();
+
+        self::assertCount(1, $logger->messagesAt('warning'));
+    }
+
+    /**
+     * @return iterable<string, array{string, array<string, mixed>, string}>
+     */
+    public static function nakDelayConfigurationsWithNoEffectForAWorker(): iterable
+    {
+        yield 'nak_delay in the options' => [self::VALID_DSN, ['nak_delay' => 10], '10'];
+        yield 'nak_delay in the DSN' => [self::VALID_DSN . '?nak_delay=2.5', [], '2.5'];
+        yield 'retry_via: copy, spelled out' => [self::VALID_DSN, ['nak_delay' => 10, 'retry_via' => 'copy'], '10'];
+        yield 'auto_setup: true' => [self::VALID_DSN, ['nak_delay' => 10, 'auto_setup' => true], '10'];
+    }
+
+    /**
+     * messenger:setup-transports runs only setup(), never get(): the warning fires from there too.
+     */
+    public function testSetupAloneWarnsOnceAboutANakDelayThatHasNoEffect(): void
+    {
+        $logger = new RecordingLogger();
+        $transport = $this->transportForNakDelayWarningTests(self::VALID_DSN, ['nak_delay' => 10], $logger);
+
+        $transport->setup();
+
+        self::assertSame([
+            'nak_delay=10 on stream "test-stream", subject "test-topic" has no effect with retry_handler: symfony:'
+            . ' the transport TERMs a failed message, and Symfony\'s retry strategy times its retry. Remove'
+            . ' nak_delay, or use retry_handler: nats.',
+        ], $logger->messagesAt('warning'));
+    }
+
+    /**
+     * A process that only sends never triggers this warning, whether or not its send provisions the stream via
+     * auto_setup: that setup runs once per transport object, once per request under PHP-FPM, and would otherwise
+     * repeat the warning on every request (same reason {@see testAutoSetupWarnsAboutAStreamThatLosesWhatMaxDeliverStopsForAWorkerOnly()}
+     * keeps quiet for a send). A setup() run afterwards on the same object, as messenger:setup-transports would,
+     * still warns once.
+     */
+    #[DataProvider('autoSetupOnAndOffForNakDelay')]
+    public function testSendNeverWarnsAboutANakDelayThatHasNoEffect(bool $autoSetup): void
+    {
+        $logger = new RecordingLogger();
+        $transport = $this->transportForNakDelayWarningTests(self::VALID_DSN, ['nak_delay' => 10, 'auto_setup' => $autoSetup], $logger);
+
+        $transport->send(new Envelope(new \stdClass()));
+        $transport->send(new Envelope(new \stdClass()));
+
+        self::assertSame([], self::nakDelayWarnings($logger));
+
+        $transport->setup();
+
+        self::assertSame([
+            'nak_delay=10 on stream "test-stream", subject "test-topic" has no effect with retry_handler: symfony:'
+            . ' the transport TERMs a failed message, and Symfony\'s retry strategy times its retry. Remove'
+            . ' nak_delay, or use retry_handler: nats.',
+        ], self::nakDelayWarnings($logger));
+    }
+
+    /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function autoSetupOnAndOffForNakDelay(): iterable
+    {
+        yield 'auto_setup: true' => [true];
+        yield 'auto_setup: false' => [false];
+    }
+
+    /**
+     * No warning at all: without nak_delay, with nak_delay: 0 (from the options or the DSN, the default), or in
+     * nats mode, where nak_delay applies and sendNak() reads it. get(), setup() and send() each leave no trace.
+     *
+     * @param array<string, mixed> $options
+     */
+    #[DataProvider('configurationsThatNeverWarnAboutNakDelay')]
+    public function testNoNakDelayWarningFromGetSetupOrSend(string $dsn, array $options): void
+    {
+        $logger = new RecordingLogger();
+        $transport = $this->transportForNakDelayWarningTests($dsn, $options, $logger);
+
+        iterator_to_array($transport->get(), false);
+        $transport->setup();
+        $transport->send(new Envelope(new \stdClass()));
+
+        self::assertSame([], self::nakDelayWarnings($logger));
+    }
+
+    /**
+     * @return iterable<string, array{string, array<string, mixed>}>
+     */
+    public static function configurationsThatNeverWarnAboutNakDelay(): iterable
+    {
+        yield 'no nak_delay' => [self::VALID_DSN, []];
+        yield 'nak_delay: 0 in the options' => [self::VALID_DSN, ['nak_delay' => 0]];
+        yield 'nak_delay=0 in the DSN' => [self::VALID_DSN . '?nak_delay=0', []];
+        yield 'nats mode, nak_delay in the options' => [self::VALID_DSN, self::NATS_MODE + ['nak_delay' => 10]];
+        yield 'nats mode, nak_delay in the DSN' => [self::VALID_DSN . '?nak_delay=10', self::NATS_MODE];
+    }
+
+    /**
+     * Without a logger the warning goes nowhere, and get(), setup() and send() all still run (#117): like
+     * {@see testSetupInNatsModeWithoutALoggerStillSetsUpAStreamThatLosesWhatMaxDeliverStops()}, this is what a
+     * transport has without the bundle or without a logger service (README, "Logging").
+     */
+    public function testNakDelayWarningGoesNowhereWithoutALoggerAndGetSetupAndSendStillRun(): void
+    {
+        $jetStream = $this->createStub(JetStreamContext::class);
+        $jetStream->method('addStream')->willReturn(Future::complete(StreamInfo::fromArray(['config' => ['name' => 'test-stream', 'subjects' => ['test-topic']]])));
+        $jetStream->method('addConsumer')->willReturn(Future::complete($this->consumerInfo()));
+        $jetStream->method('publish')->willReturn(Future::complete());
+        $jetStream->method('fetchBatch')->willReturn(Future::complete([]));
+        $client = $this->createStub(NatsClient::class);
+        $client->method('state')->willReturn(ConnectionState::Open);
+        $client->method('serverInfo')->willReturn(new ServerInfo('S', 'n', '2.15.2', true, 1_048_576, true));
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['nak_delay' => 10, 'ping_after_idle' => 0], $this->encodingSerializer());
+        $transport->setClient($client);
+        $transport->setJetStreamContext($jetStream);
+
+        self::assertSame([], iterator_to_array($transport->get(), false));
+        $transport->setup();
+        $transport->send(new Envelope(new \stdClass()));
+    }
+
+    /**
+     * The warnings logged about nak_delay specifically, filtering out any other warning the doubles might cause.
+     *
+     * @return list<string>
+     */
+    private static function nakDelayWarnings(RecordingLogger $logger): array
+    {
+        return array_values(array_filter(
+            $logger->messagesAt('warning'),
+            static fn (string $message): bool => str_contains($message, 'nak_delay'),
+        ));
+    }
+
+    /**
+     * Builds a transport whose client is open and whose JetStream creates the stream and the consumer, publishes,
+     * and returns an empty batch: enough for get(), setup() and send() to run without a live server. ping_after_idle
+     * defaults to 0 unless $options sets it, so no case has to stub a PING.
+     *
+     * @param array<string, mixed> $options
+     */
+    private function transportForNakDelayWarningTests(string $dsn, array $options, RecordingLogger $logger): RuntimeTestableNatsTransport
+    {
+        $jetStream = $this->createStub(JetStreamContext::class);
+        $jetStream->method('addStream')->willReturn(Future::complete(StreamInfo::fromArray(['config' => ['name' => 'test-stream', 'subjects' => ['test-topic']]])));
+        $jetStream->method('addConsumer')->willReturn(Future::complete($this->consumerInfo()));
+        $jetStream->method('publish')->willReturn(Future::complete());
+        $jetStream->method('fetchBatch')->willReturn(Future::complete([]));
+        $client = $this->createStub(NatsClient::class);
+        $client->method('state')->willReturn(ConnectionState::Open);
+        $client->method('serverInfo')->willReturn(new ServerInfo('S', 'n', '2.15.2', true, 1_048_576, true));
+
+        $transport = new RuntimeTestableNatsTransport($dsn, $options + ['ping_after_idle' => 0], $this->encodingSerializer(), $logger);
+        $transport->setClient($client);
+        $transport->setJetStreamContext($jetStream);
+
+        return $transport;
     }
 
     /** A serializer that decodes every payload into an envelope of its own. */
@@ -3628,6 +4054,158 @@ final class NatsTransportTest extends TestCase
         $this->expectExceptionMessage('permissions violation');
 
         $transport->setup();
+    }
+
+    /**
+     * Runs setup() against a stream whose durable consumer the lookup reports with $liveConsumerConfig, or as missing
+     * (404) when it is null, and returns the consumer request as JSON, encoded as the client encodes it: compared with
+     * `==`, as consumerConfigEquals() does, a JSON list and the map it was decoded from look the same.
+     *
+     * @param array<string, mixed>|null $liveConsumerConfig
+     * @param list<Future<ConsumerInfo>> $earlierConsumerLookups Answers the lookup gives before the one with the config
+     */
+    private function consumerRequestJsonOfSetup(?array $liveConsumerConfig, array $earlierConsumerLookups = []): string
+    {
+        $lookups = $earlierConsumerLookups;
+        $lookups[] = $liveConsumerConfig === null
+            ? Future::error(new JetStreamException('consumer not found', 404, null, 10014))
+            : Future::complete(new ConsumerInfo(streamName: 'test-stream', name: 'client', push: false, raw: ['config' => $liveConsumerConfig]));
+
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::once())->method('addStream')->willReturn(Future::complete());
+        $jetStream->expects(self::exactly(count($lookups)))
+            ->method('getConsumer')
+            ->with('test-stream', 'client')
+            ->willReturnOnConsecutiveCalls(...$lookups);
+        $request = null;
+        $jetStream->expects(self::once())
+            ->method('addConsumer')
+            ->willReturnCallback(static function (string $stream, ConsumerConfiguration $configuration) use (&$request): Future {
+                $request = json_encode($configuration->toArray(), JSON_THROW_ON_ERROR);
+
+                return Future::complete(self::liveConsumer('instant'));
+            });
+
+        $transport = new PausingNatsTransport(self::VALID_DSN, []);
+        $transport->setJetStreamContext($jetStream);
+        $transport->setup();
+
+        self::assertIsString($request);
+
+        return $request;
+    }
+
+    /**
+     * The fields of every consumer request in the tests below, up to the replay policy of the live consumer.
+     */
+    private const CONSUMER_REQUEST_FIELDS = '"durable_name":"client","filter_subject":"test-topic","ack_policy":"explicit","deliver_policy":"all","replay_policy":"instant"';
+
+    /**
+     * @param array<string, mixed> $fields
+     * @return array<string, mixed>
+     */
+    private static function liveConsumerConfigWith(array $fields): array
+    {
+        return ['ack_policy' => 'explicit', 'deliver_policy' => 'all', 'filter_subject' => 'test-topic', 'replay_policy' => 'instant'] + $fields;
+    }
+
+    public function testSetupSendsTheLiveConsumerMetadataBackWithTheServersEntries(): void
+    {
+        $request = $this->consumerRequestJsonOfSetup(self::liveConsumerConfigWith(['metadata' => [
+            '_nats.level' => '5',
+            '_nats.req.level' => '0',
+            '_nats.ver' => '2.15.3',
+            'owner' => 'billing-team',
+        ]]));
+
+        self::assertSame(
+            '{' . self::CONSUMER_REQUEST_FIELDS . ',"metadata":{"_nats.level":"5","_nats.req.level":"0","_nats.ver":"2.15.3","owner":"billing-team"}}',
+            $request,
+        );
+    }
+
+    /**
+     * @return iterable<string, array{array<string, mixed>}>
+     */
+    public static function liveConsumersWithoutMetadata(): iterable
+    {
+        yield 'no metadata field (nats-server 2.10 with nothing written)' => [[]];
+        yield 'an empty map, decoded as an empty array' => [['metadata' => []]];
+        yield 'null' => [['metadata' => null]];
+        yield 'a value that is no map' => [['metadata' => 'owner=billing-team']];
+    }
+
+    /**
+     * @param array<string, mixed> $metadataField
+     */
+    #[DataProvider('liveConsumersWithoutMetadata')]
+    public function testSetupSendsNoConsumerMetadataWhenTheLiveConsumerHasNone(array $metadataField): void
+    {
+        // Not "metadata":[]: the server refuses a JSON list where it expects a map, and an empty array is one.
+        self::assertSame('{' . self::CONSUMER_REQUEST_FIELDS . '}', $this->consumerRequestJsonOfSetup(self::liveConsumerConfigWith($metadataField)));
+    }
+
+    public function testSetupSendsConsumerMetadataNamedZeroAndOneAsAMap(): void
+    {
+        // {"0":"a","1":"b"} as the client decodes it: a PHP list, which json_encode() would write as ["a","b"].
+        $request = $this->consumerRequestJsonOfSetup(self::liveConsumerConfigWith(['metadata' => [0 => 'a', 1 => 'b']]));
+
+        self::assertSame('{' . self::CONSUMER_REQUEST_FIELDS . ',"metadata":{"0":"a","1":"b"}}', $request);
+    }
+
+    public function testSetupSendsAConsumerMetadataNameThatStartsWithANulByte(): void
+    {
+        // A cast to an object would drop "\0x": PHP reads such a property name as a mangled private or protected one.
+        $request = $this->consumerRequestJsonOfSetup(self::liveConsumerConfigWith(['metadata' => ["\0x" => '1', 'y' => '2']]));
+
+        self::assertSame('{' . self::CONSUMER_REQUEST_FIELDS . ',"metadata":{"\u0000x":"1","y":"2"}}', $request);
+    }
+
+    public function testSetupSendsNoConsumerMetadataOrDescriptionWithoutAConsumer(): void
+    {
+        self::assertSame(
+            '{"durable_name":"client","filter_subject":"test-topic","ack_policy":"explicit","deliver_policy":"all"}',
+            $this->consumerRequestJsonOfSetup(null),
+        );
+    }
+
+    public function testSetupSendsTheConsumerMetadataOfTheLookupThatAnswered(): void
+    {
+        $request = $this->consumerRequestJsonOfSetup(
+            self::liveConsumerConfigWith(['metadata' => ['owner' => 'billing-team'], 'description' => 'Read by the billing workers']),
+            [Future::error(self::clusterNotAvailable())],
+        );
+
+        self::assertSame(
+            '{' . self::CONSUMER_REQUEST_FIELDS . ',"metadata":{"owner":"billing-team"},"description":"Read by the billing workers"}',
+            $request,
+        );
+    }
+
+    public function testSetupSendsTheLiveConsumerDescriptionBack(): void
+    {
+        $request = $this->consumerRequestJsonOfSetup(self::liveConsumerConfigWith(['description' => 'Read by the billing workers']));
+
+        self::assertSame('{' . self::CONSUMER_REQUEST_FIELDS . ',"description":"Read by the billing workers"}', $request);
+    }
+
+    /**
+     * @return iterable<string, array{array<string, mixed>}>
+     */
+    public static function liveConsumersWithoutADescription(): iterable
+    {
+        yield 'no description field' => [[]];
+        yield 'an empty description' => [['description' => '']];
+        yield 'a value that is no string' => [['description' => ['Read by the billing workers']]];
+    }
+
+    /**
+     * @param array<string, mixed> $descriptionField
+     */
+    #[DataProvider('liveConsumersWithoutADescription')]
+    public function testSetupSendsNoConsumerDescriptionWhenTheLiveConsumerHasNone(array $descriptionField): void
+    {
+        self::assertSame('{' . self::CONSUMER_REQUEST_FIELDS . '}', $this->consumerRequestJsonOfSetup(self::liveConsumerConfigWith($descriptionField)));
     }
 
     /**
@@ -7920,6 +8498,103 @@ final class NatsTransportTest extends TestCase
     }
 
     /**
+     * Symfony's DispatchOnFailureListener (WorkerMessageFailedEvent, priority 0, between the retry listener (100)
+     * and the failure-transport listener (-100)) dispatches the DispatchOnFailureStamp's failure message, on the
+     * bus it is given, whenever willRetry() is false, and reads nothing else about the delivery. In nats mode with
+     * max_retries 0 that is every failed delivery, since nats mode NAKs an ordinary failure regardless of
+     * max_retries, and with max_retries 0 that failure is final to Symfony too; with retries left on it is only
+     * an unrecoverable failure; with retry_via=nak it is the delivery Symfony gives up on. The listener's own
+     * SentToFailureTransportStamp, added right after a dispatch, makes the failure-transport listener skip the
+     * delivery, so no row leaves a copy there.
+     *
+     * @param array<string, mixed> $options
+     * @param list<string>         $settled
+     */
+    #[DataProvider('dispatchOnFailureRows')]
+    public function testDispatchOnFailureStampIsDispatchedOnlyWhenSymfonyGivesUpThroughTheWorker(
+        array $options,
+        int $maxRetries,
+        string $exceptionClass,
+        int $deliveries,
+        array $settled,
+        int $failureMessages,
+    ): void {
+        if (!class_exists(DispatchOnFailureStamp::class)) {
+            self::markTestSkipped('Symfony Messenger before 8.2 has no DispatchOnFailureStamp.');
+        }
+
+        $messages = [];
+        for ($delivery = 1; $delivery <= $deliveries; ++$delivery) {
+            $messages[] = new NatsMessage(subject: 'test-topic', sid: 1, replyTo: sprintf('$JS.ACK.test-stream.client.%d.1.%d.0.0', $delivery, $delivery), payload: 'p');
+        }
+        $jetStream = $this->createStub(JetStreamContext::class);
+        $jetStream->method('fetchBatch')->willReturn(Future::complete($messages));
+        $jetStream->method('getConsumer')->willReturn(Future::complete(self::consumerLimitedTo(null)));
+        $settledCalls = [];
+        foreach (['term', 'nak', 'ack'] as $method) {
+            $jetStream->method($method)->willReturnCallback(static function (NatsMessage $message) use (&$settledCalls, $method): Future {
+                $settledCalls[] = $method;
+
+                return Future::complete();
+            });
+        }
+        $jetStream->method('nakWithDelay')->willReturnCallback(static function (NatsMessage $message, int $delayMs) use (&$settledCalls): Future {
+            $settledCalls[] = 'nak ' . $delayMs;
+
+            return Future::complete();
+        });
+
+        $failureMessage = new class () {};
+        $failureHandlerCalls = 0;
+        $serializer = $this->createStub(SerializerInterface::class);
+        $serializer->method('decode')->willReturnCallback(
+            static fn (): Envelope => new Envelope(new \stdClass(), [new DispatchOnFailureStamp($failureMessage)]),
+        );
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, $options, $serializer);
+        $transport->setJetStreamContext($jetStream);
+        $failureTransport = new InMemoryTransport();
+
+        $bus = new MessageBus([new HandleMessageMiddleware(new HandlersLocator([
+            \stdClass::class => [static function () use ($exceptionClass): void {
+                throw new $exceptionClass('always fails');
+            }],
+            $failureMessage::class => [static function () use (&$failureHandlerCalls): void {
+                ++$failureHandlerCalls;
+            }],
+        ]))]);
+
+        $dispatcher = new EventDispatcher();
+        $dispatcher->addSubscriber(new AddErrorDetailsStampListener());
+        $dispatcher->addSubscriber(new SendFailedMessageForRetryListener(
+            self::singleServiceLocator($transport),
+            self::singleServiceLocator(new MultiplierRetryStrategy($maxRetries, 1000, 2, 0, 0.0)),
+        ));
+        $dispatcher->addSubscriber(new DispatchOnFailureListener($bus));
+        $dispatcher->addSubscriber(new SendFailedMessageToFailureTransportListener(self::singleServiceLocator($failureTransport)));
+        $dispatcher->addSubscriber(new AddUnrecoverableFailureStampListener());
+        $dispatcher->addSubscriber(new StopWorkerOnMessageLimitListener($deliveries));
+
+        (new Worker(['async' => $transport], $bus, $dispatcher))->run(['sleep' => 0]);
+
+        self::assertSame($settled, $settledCalls);
+        self::assertSame($failureMessages, $failureHandlerCalls);
+        self::assertCount(0, $failureTransport->getSent());
+    }
+
+    /**
+     * @return iterable<string, array{array<string, mixed>, int, string, int, list<string>, int}>
+     */
+    public static function dispatchOnFailureRows(): iterable
+    {
+        yield 'nats mode, max_retries 0: at every failed delivery' => [self::NATS_MODE, 0, \RuntimeException::class, 3, ['nak', 'nak', 'nak'], 3];
+        yield 'nats mode, retries left on: never' => [self::NATS_MODE, 1, \RuntimeException::class, 3, ['nak', 'nak', 'nak'], 0];
+        yield 'nats mode, max_retries 0, an unrecoverable failure: once' => [self::NATS_MODE, 0, UnrecoverableMessageHandlingException::class, 1, ['term'], 1];
+        yield 'nats mode, retries left on, an unrecoverable failure: once' => [self::NATS_MODE, 3, UnrecoverableMessageHandlingException::class, 1, ['term'], 1];
+        yield 'retry_via: nak, max_retries 2: once, when Symfony gives up' => [self::NAK_RETRIES, 2, \RuntimeException::class, 3, ['nak 1000', 'nak 2000', 'term'], 1];
+    }
+
+    /**
      * In nats mode get() marks each delivery with a ReceivedInNatsModeStamp holding its token, the one its
      * TransportMessageIdStamp holds: AddUnrecoverableFailureStampListener classifies only the deliveries marked so,
      * since only nats mode reads what it says (#125). Symfony mode, with retry_via=nak too, marks none.
@@ -8190,6 +8865,130 @@ final class NatsTransportTest extends TestCase
         $envelopes = array_values(iterator_to_array($transport->get()));
 
         self::assertSame([], $envelopes);
+    }
+
+    /**
+     * `get($fetchSize)` called directly pulls `batching()`'s own count, whatever is passed or left out: the
+     * method declares no real parameter (#150), and PHP passes an extra argument to a method that does not
+     * declare it without complaint, on every Symfony Messenger release.
+     *
+     * @param array<string, mixed> $options
+     */
+    #[DataProvider('fetchSizesPassedDirectlyToGet')]
+    public function testGetCalledDirectlyPullsBatchingWhateverFetchSizeItIsGiven(array $options, ?int $fetchSize, int $expectedBatchSize): void
+    {
+        $serializer = $this->createMock(SerializerInterface::class);
+        $serializer->expects(self::never())->method('decode');
+
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::once())
+            ->method('fetchBatch')
+            ->with('test-stream', 'client', $expectedBatchSize, self::anything())
+            ->willReturn(Future::complete([]));
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, $options, $serializer);
+        $transport->setJetStreamContext($jetStream);
+
+        $envelopes = $fetchSize === null
+            ? array_values(iterator_to_array($transport->get()))
+            : array_values(iterator_to_array($transport->get($fetchSize)));
+
+        self::assertSame([], $envelopes);
+    }
+
+    /**
+     * @return iterable<string, array{array<string, mixed>, int|null, int}>
+     */
+    public static function fetchSizesPassedDirectlyToGet(): iterable
+    {
+        foreach ([null, 1, 5, 50] as $fetchSize) {
+            $label = $fetchSize === null ? 'left out' : (string) $fetchSize;
+            yield "default options, fetch size {$label}" => [[], $fetchSize, 1];
+            yield "batching: 20, fetch size {$label}" => [['batching' => 20], $fetchSize, 20];
+        }
+    }
+
+    /**
+     * Through Symfony's Worker, the fetch size it passes (`fetch_size`, from Messenger 8.1 on) reaches `get()` but
+     * changes nothing: the pull still asks for `batching()`'s own count. Holds without a version check: before
+     * 8.1 the Worker calls `get()` with no argument, which pulls the same count, since `batching()` decides it
+     * either way (#150).
+     *
+     * @param array<string, mixed> $options
+     */
+    #[DataProvider('optionsAndTheBatchSizeTheyPull')]
+    public function testTheWorkersFetchSizeReachesGetButBatchingDecidesThePullSize(array $options, int $expectedBatchSize): void
+    {
+        $serializer = $this->createStub(SerializerInterface::class);
+        $serializer->method('decode')->willReturn(new Envelope(new \stdClass()));
+
+        $batchSizesPulled = [];
+        $jetStream = $this->createStub(JetStreamContext::class);
+        $jetStream->method('fetchBatch')->willReturnCallback(
+            static function (string $stream, string $consumer, int $batchSize, int $timeoutMs) use (&$batchSizesPulled): Future {
+                $batchSizesPulled[] = $batchSize;
+
+                return Future::complete([new NatsMessage(
+                    subject: 'test-topic',
+                    sid: 1,
+                    replyTo: '$JS.ACK.test-stream.client.1.1.1.0.0',
+                    payload: 'encoded',
+                )]);
+            },
+        );
+        $jetStream->method('ack')->willReturn(Future::complete());
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, $options, $serializer);
+        $transport->setJetStreamContext($jetStream);
+
+        $bus = new MessageBus([new HandleMessageMiddleware(new HandlersLocator([
+            \stdClass::class => [static function (): void {
+            }],
+        ]))]);
+        $dispatcher = new EventDispatcher();
+        $dispatcher->addSubscriber(new StopWorkerOnMessageLimitListener(1));
+
+        (new Worker(['async' => $transport], $bus, $dispatcher))->run(['sleep' => 0, 'fetch_size' => 5]);
+
+        self::assertSame([$expectedBatchSize], $batchSizesPulled);
+    }
+
+    /**
+     * @return iterable<string, array{array<string, mixed>, int}>
+     */
+    public static function optionsAndTheBatchSizeTheyPull(): iterable
+    {
+        yield 'default options' => [[], 1];
+        yield 'batching: 20' => [['batching' => 20], 20];
+    }
+
+    /**
+     * Symfony's `DebugClassLoader` (the dev environment's autoloader) reports that a method of a class will
+     * require a new parameter once its interface announces one the method does not declare. `get()` declares
+     * `$fetchSize` as a comment, with a matching `@param` line ({@see NatsTransport::get()}), which is enough to
+     * silence it (#150). Runs the checker directly, in-process, without registering it as the autoloader.
+     */
+    public function testGetsFetchSizeParameterSilencesSymfonysDebugClassLoaderDeprecation(): void
+    {
+        $deprecations = (new DebugClassLoader(static function (): void {
+        }))->checkAnnotations(new \ReflectionClass(NatsTransport::class), NatsTransport::class);
+
+        self::assertSame([], array_values(array_filter(
+            $deprecations,
+            static fn (string $deprecation): bool => str_contains($deprecation, '::get()'),
+        )));
+    }
+
+    /**
+     * `get()` declares `$fetchSize` in a comment, never as a real parameter: a real parameter would break a
+     * subclass that overrides `get(): iterable` with "Declaration of ...::get() must be compatible with
+     * ...::get(int $fetchSize = 1)" (#150). `ReflectionMethod` sees the method the way PHP does, which is the
+     * one check a passing deprecation test or a clean PHPStan run does not give: both pass just as well with a
+     * real parameter.
+     */
+    public function testGetDeclaresNoRealParameterSoASubclassThatOverridesItStillLoads(): void
+    {
+        self::assertSame(0, (new \ReflectionMethod(NatsTransport::class, 'get'))->getNumberOfParameters());
     }
 
     public function testSetupWrapsConsumerCreationError(): void
@@ -9621,8 +10420,8 @@ final class NatsTransportTest extends TestCase
      * Through Symfony's Worker, its retry listener and its failure-transport listener, with
      * MultiplierRetryStrategy(3, 1000, 2) and no jitter, over four deliveries of a message that keeps failing: the
      * multiplier follows the deliveries (NAKs of 1, 2 and 4 s), willRetry() is true three times and then false, the
-     * fourth delivery is TERMed, and the failure transport receives one copy. Nothing is published to NATS and
-     * nothing is logged.
+     * fourth delivery is TERMed, and the failure transport receives one copy. Nothing is published to NATS and no
+     * warning is logged.
      */
     public function testNakRetryFollowsSymfonysRetryStrategyThroughTheWorker(): void
     {
@@ -9687,7 +10486,7 @@ final class NatsTransportTest extends TestCase
         self::assertSame([true, true, true, false], $willRetry);
         self::assertCount(1, $failureTransport->getSent());
         self::assertNotNull($failureTransport->getSent()[0]->last(SentToFailureTransportStamp::class));
-        self::assertSame([], $logger->records);
+        self::assertSame([], $logger->messagesAt('warning'));
     }
 
     /**
@@ -9947,7 +10746,6 @@ final class NatsTransportTest extends TestCase
         self::assertSame([true, true, true, false], $willRetry);
         self::assertCount(1, $failureTransport->getSent());
         self::assertSame([self::lastDeliveryCopyWithoutItsDelay(2000)], $logger->messagesAt('warning'));
-        self::assertCount(1, $logger->records);
     }
 
     /**
@@ -10256,6 +11054,70 @@ final class NatsTransportTest extends TestCase
     }
 
     /**
+     * The consumer unreadable for two different reasons across two retries is still logged once, with the first
+     * failure's message: the warning is keyed by name, not by the failure it carries.
+     */
+    public function testAConsumerUnreadableForTwoReasonsIsLoggedOnce(): void
+    {
+        $failures = [
+            Future::error(new JetStreamException('consumer not found', 404)),
+            Future::error(new JetStreamException('stream not found', 404)),
+        ];
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::exactly(2))->method('getConsumer')->willReturnCallback(static function () use (&$failures): Future {
+            return array_shift($failures) ?? self::fail('the consumer was asked more than twice');
+        });
+        $jetStream->expects(self::exactly(2))->method('publish')->willReturn(Future::complete());
+        $jetStream->method('ack')->willReturn(Future::complete());
+        $logger = new RecordingLogger();
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, self::NAK_RETRIES + ['max_deliver' => 2, 'ping_after_idle' => 0], $this->encodingSerializer(), $logger);
+        $transport->setJetStreamContext($jetStream);
+        foreach ([1, 2] as $retry) {
+            $failed = new Envelope(new \stdClass(), [new ReceivedStamp('async'), new TransportMessageIdStamp('$JS.ACK.test-stream.client.2.1.2.0.0')]);
+            $transport->send($failed->with(new DelayStamp(1000), new RedeliveryStamp(2)));
+        }
+
+        self::assertSame([
+            'retry_via=nak on stream "test-stream": consumer "client" could not be read for its max_deliver (consumer not'
+            . ' found), so the max_deliver option (2) tells which delivery is the last one. It is asked again at the next'
+            . ' retry.',
+        ], array_values(array_filter($logger->messagesAt('warning'), static fn (string $message): bool => str_contains($message, 'could not be read'))));
+    }
+
+    /**
+     * The consumer's limit changing between two retries, from 4 to 6, both above the max_deliver option of 5, is
+     * still logged once: the warning is keyed by name, not by the values it carries.
+     */
+    public function testAConsumersLimitThatChangesIsLoggedOnce(): void
+    {
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::exactly(2))->method('getConsumer')->willReturnOnConsecutiveCalls(
+            Future::complete(self::consumerLimitedTo(4)),
+            Future::complete(self::consumerLimitedTo(6)),
+        );
+        $jetStream->expects(self::exactly(2))->method('nakWithDelay')->willReturn(Future::complete());
+        $jetStream->expects(self::never())->method('publish');
+        $jetStream->method('ack')->willReturn(Future::complete());
+        $logger = new RecordingLogger();
+
+        $transport = new PausingNatsTransport(self::VALID_DSN, self::NAK_RETRIES + ['max_deliver' => 5], $this->encodingSerializer(), $logger);
+        $transport->setJetStreamContext($jetStream);
+        foreach ([1000.0, 1060.0] as $delivery => $now) {
+            $transport->now = $now;
+            $failed = new Envelope(new \stdClass(), [new ReceivedStamp('async'), new TransportMessageIdStamp(sprintf('$JS.ACK.test-stream.client.%d.1.%d.0.0', $delivery + 1, $delivery + 1))]);
+            $transport->send($failed->with(new DelayStamp(1000), new RedeliveryStamp($delivery + 1)));
+            $transport->ack($failed);
+        }
+
+        self::assertSame([
+            'retry_via=nak on stream "test-stream": consumer "client" has max_deliver 4 and the max_deliver option is 5.'
+            . ' The transport follows the consumer, whose limit NATS applies. Run messenger:setup-transports to give the'
+            . ' consumer the option\'s value.',
+        ], $logger->messagesAt('warning'));
+    }
+
+    /**
      * setup()'s answer is not trusted for the consumer's limit: another configuration's setup may change it right
      * after. Here setup() wrote max_deliver 5, and the consumer reports 3 by the first retry, which is asked for it and
      * publishes the copy of the third delivery. Up to 5.9.0 the option decided, and that retry was NAKed and lost.
@@ -10291,6 +11153,53 @@ final class NatsTransportTest extends TestCase
     }
 
     /**
+     * From Symfony Messenger 7.4.24 and 8.1.12 on, the Worker calls close() once when it stops, whatever stopped it;
+     * before, nothing in Symfony calls it. Through the Worker: one message, handled and acknowledged, a stop by
+     * StopWorkerOnMessageLimitListener(1). Counted by overriding close() in an anonymous subclass that calls its
+     * parent, not read from the client's log line; the client's own info line ("NATS connection Closed") is checked
+     * beside it, with a RecordingLogger.
+     */
+    public function testTheWorkerClosesTheTransportWhenItStopsOnTheMessengerReleasesThatDoSo(): void
+    {
+        $jetStream = $this->createStub(JetStreamContext::class);
+        $jetStream->method('fetchBatch')->willReturn(Future::complete([
+            new NatsMessage(subject: 'test-topic', sid: 1, replyTo: '$JS.ACK.test-stream.client.1.1.1.0.0', payload: 'p'),
+        ]));
+        $jetStream->method('ack')->willReturn(Future::complete());
+        $logger = new RecordingLogger();
+
+        $transport = new class (self::VALID_DSN, self::NATS_MODE, $this->decodingSerializer(), $logger) extends RuntimeTestableNatsTransport {
+            public int $closes = 0;
+
+            public function close(): void
+            {
+                ++$this->closes;
+                parent::close();
+            }
+        };
+        $transport->setJetStreamContext($jetStream);
+
+        $handled = [];
+        $bus = new MessageBus([new HandleMessageMiddleware(new HandlersLocator([
+            \stdClass::class => [static function () use (&$handled): void {
+                $handled[] = true;
+            }],
+        ]))]);
+        $dispatcher = new EventDispatcher();
+        $dispatcher->addSubscriber(new StopWorkerOnMessageLimitListener(1));
+
+        (new Worker(['async' => $transport], $bus, $dispatcher))->run(['sleep' => 0]);
+
+        self::assertSame([true], $handled);
+        self::assertSame(self::workerClosesTransportsWhenItStops() ? 1 : 0, $transport->closes);
+        if (self::workerClosesTransportsWhenItStops()) {
+            self::assertContains('NATS connection Closed', $logger->messagesAt('info'));
+        } else {
+            self::assertNotContains('NATS connection Closed', $logger->messagesAt('info'));
+        }
+    }
+
+    /**
      * Whether the installed Symfony Messenger acknowledges a message it sent for retry, as 7.4.22, 8.1.10 and later
      * do (symfony/symfony#67038), or rejects it, as earlier releases do.
      */
@@ -10300,5 +11209,26 @@ final class NatsTransportTest extends TestCase
 
         return version_compare($version, '8.1.10', '>=')
             || (version_compare($version, '8.0.0', '<') && version_compare($version, '7.4.22', '>='));
+    }
+
+    /**
+     * Whether the installed Symfony Messenger's Worker closes its receivers when it stops, whatever stopped it:
+     * from 7.4.24 on the 7.4 line, and from 8.1.12 on (the 8.0 line and 8.1.0 to 8.1.11 never do).
+     */
+    private static function workerClosesTransportsWhenItStops(): bool
+    {
+        $version = (string) InstalledVersions::getVersion('symfony/messenger');
+
+        return version_compare($version, '8.1.12', '>=')
+            || (version_compare($version, '8.0.0', '<') && version_compare($version, '7.4.24', '>='));
+    }
+
+    /**
+     * Whether the installed Symfony Messenger's Worker reads the whole pull before it handles the first message,
+     * for a receiver that implements KeepaliveReceiverInterface (this transport): from 8.1.12 on.
+     */
+    private static function workerReadsTheWholePullFirst(): bool
+    {
+        return version_compare((string) InstalledVersions::getVersion('symfony/messenger'), '8.1.12', '>=');
     }
 }
