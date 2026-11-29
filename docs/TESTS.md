@@ -112,6 +112,18 @@ PINGs too, and `ping_after_idle` stays at 30. Each test but the limit-two guard 
 | **At a limit of two, pulls deliver and acknowledge, and never need a third subscription** | `testAtALimitOfTwoPullsDeliverAndAcknowledge` (guard: passes on 5.4.1 too) |
 | **The closing form: the same error, then the server closes the connection** | `testALimitErrorTheServerClosesTheConnectionBehindKeepsTheCheckBeforeTheNextOperation` (before and after the pull's inbox was confirmed; the client still reports Open, and the next send checks, finds the connection gone and goes out on a new one), `testALimitErrorTheServerClosesTheConnectionBehindLeavesAClosedClientThatIsReplacedWithoutACheck` (the heartbeat read the EOF, so the next send dials without a check) |
 
+### JetStream Domain and API Prefix (`tests/unit/JetStreamDomainTest.php`)
+
+The real client over the same scripted server, made to answer the JetStream API under one prefix only, as a hub
+answers a leaf node without JetStream under `$JS.<domain>.API.`, and with `answersSetup` to answer the stream and
+consumer creation of `setup()` (#173). Each test turns red with `connect()` making its context without the options, with
+the domain passed as the prefix, with the two swapped, and with the options read from the options map alone.
+
+| Feature | Tests |
+|---------|-------|
+| **The context of a real connect** | `testTheContextOfARealConnectHasTheApiPrefixOfTheDomainOrThePrefix` (`$JS.hub.API.` for the domain `hub`, `JS.from-a.API.` for the prefix `JS.from-a.API`, each from the options and from the DSN query, and `$JS.API.` without either; the send that connected publishes on its own subject) |
+| **Every request under the domain or the prefix** | `testSetupGetAndTheMessageCountSendTheirRequestsUnderTheDomainOrThePrefix` (`setup()` creates the stream, reads and creates the consumer, `get()` pulls and the ack goes to its own subject, `getMessageCount()` asks for the consumer: all under the prefix, none under `$JS.API.`) |
+
 ### Reconnect Mode (`tests/unit/ReconnectModeTest.php`)
 
 Runs the real client with reconnect on over the scripted server behind a connection that fails the way a real one does
@@ -207,6 +219,7 @@ The functional Behat suite also exercises the bundle end-to-end: the test app en
 | **Stream placement** | `testBuildAcceptsStreamPlacementOptions`, `testBuildSplitsCommaSeparatedStreamPlacementTags`, `testBuildParsesStreamPlacementFromDsnQueryString`, `testBuildLeavesStreamPlacementUnsetByDefault`, `testBuildWithInvalidStreamPlacementClusterThrowsException`, `testBuildWithInvalidStreamPlacementTagsThrowsException` |
 | **Reconnect** | `testBuildTurnsClientReconnectAndPedanticModeOff`, `testBuildWithReconnectOptionsPropagatesToNatsOptions`, `testBuildWithReconnectFromDsnQueryString`, `testBuildKeepsTheClientReconnectAttemptDefaultWhenOnlyReconnectIsEnabled`, `testBuildWithInvalidMaxReconnectAttemptsThrowsException`, `testBuildRejectsAMaxReconnectAttemptsThatDoesNotSurviveTheCastToAnInt`, `testBuildRejectsAMaxReconnectAttemptsInTheDsnThatDoesNotSurviveTheCastToAnInt`, `testBuildPassesALargeMaxReconnectAttemptsToTheClient`, `testBuildPassesALargeMaxReconnectAttemptsFromTheDsnToTheClient`, `testBuildPassesTheLoggerToTheClientAndNoneByDefault` |
 | **Sending again on the recovered connection (`resend_on_reconnect`)** | `testResendOnReconnectIsOffByDefault`, `testBuildWithResendOnReconnectPropagatesToNatsOptions` (options, DSN, options over DSN), `testBuildWithResendOnReconnectWithoutReconnectThrowsException`, `testBuildWithResendOnReconnectAndADuplicateWindowNotLongerThanTheRequestTimeoutThrowsException` (equal, and shorter), `testBuildWithResendOnReconnectAcceptsALongerOrAnUnsetDuplicateWindow` |
+| **A JetStream domain or an API prefix (`jetstream_domain`, `jetstream_api_prefix`, #173)** | `testBuildAcceptsAJetStreamDomainOrApiPrefixFromTheOptionsAndTheDsnQuery` (options, DSN query, trimmed, a prefix with its trailing dot, null without them), `testBuildRefusesAJetStreamDomainOrApiPrefixTheClientWouldRefuse` (both together, also with one from the DSN query; empty, also from the DSN query, blank and non-string values; `a.b`, `a*`, `a>`, `h ub` as a domain and `a..b`, `.a`, `a.*` as a prefix; the whole message, which names the option, and no previous exception), `testReadmeLeafNodeOptionsAreAccepted` |
 | **Option completeness** | `testDefaultOptionsCoversAllTransportOptionCases` |
 
 ### Secrets in Exceptions (`tests/unit/Options/SecretsInExceptionsTest.php`)
@@ -224,7 +237,7 @@ test keeps the secret out of its own frames, which PHP records too.
 | **A query typed with `&`, `;` or a second `?`** | `testASeedTypedIntoTheDsnPathStaysOutOfTheError` (the stream or topic name error), `testASeedTypedIntoAnOptionsValueStaysOutOfTheError` (the errors that print an option's value), `testASeedInTheValueOfANumericOptionStaysOutOfTheFrames` (the numeric check's frame) |
 | **A credential after a second `?` or a `;` in the query is refused** | `testACredentialTypedAfterASecondQuestionMarkOrASemicolonIsRefusedWithoutRepeatingIt` (all seven credential options, encoded and not and in capitals, in a file name, a description, a list and a number, also with a space, a tab or a line end next to the name), `testAValueThatOnlyLooksLikeACredentialInAQueryIsAccepted` (in the options, after a proper `&`, a name that only starts or ends like one, an encoded `&` or a double encoding, which stay in the value) |
 | **An unknown name after a credential, or one that is not plain, is not repeated (5.10.0)** | `testTheRestOfACredentialCutByAnAmpersandIsRefusedWithoutRepeatingIt` (all seven credential options, with an `=` in the rest and with two `&`: the rest of the seed is in neither the message nor the frames), `testAnUnknownNameThatIsNotPlainIsNotRepeated` (an encoded `?` and `=`, more than 50 characters), `testTheCredentialOptionsAreTheSevenThatHoldASecret` (`TransportOption::credentials()`, from which both checks of a DSN query read the credential names, is the seven options that hold one) |
-| **A plain mistake is still repeated** | `testAPlainMistakeIsRepeatedInTheError` (names and values of at most 50 plain characters), `testAValueLongerThanTheLimitIsNotRepeated`, `testAValueEndingInANewlineIsNotRepeated`, `testAShortValueWithACharacterOfAQueryIsNotRepeated`, `testAShortNameWithACharacterOfAQueryIsNotRepeated` (a short credential typed into a value or a name), `testAListWhereABooleanBelongsIsNotShownAsAValue` |
+| **A plain mistake is still repeated** | `testAPlainMistakeIsRepeatedInTheError` (names and values of at most 50 plain characters, a JetStream domain and API prefix among them; no exception chained), `testAValueLongerThanTheLimitIsNotRepeated`, `testAValueEndingInANewlineIsNotRepeated`, `testAShortValueWithACharacterOfAQueryIsNotRepeated`, `testAShortNameWithACharacterOfAQueryIsNotRepeated` (a short credential typed into a value or a name, and a JetStream domain or API prefix with a `;`, a second `?` or an encoded `&`, which the client's own error would repeat as typed; no exception chained), `testAListWhereABooleanBelongsIsNotShownAsAValue` |
 | **After a build that worked** | `testTheConfigurationDoesNotKeepTheTextOfTheSeed` (a dump of the configuration does not print it; the client's signer still holds the raw key) |
 
 ### Login Combinations (`tests/unit/LoginCombinationsTest.php`)
@@ -570,6 +583,18 @@ Runs against `nats-token` (port 4230, `tests/nats/nats-token.conf`), which has a
 | **`token`** | Messages are sent and consumed by a client that logs in with a token |
 | **The server checks the token** | A wrong token is refused by the server (the server's `Authorization Violation`) |
 
+### Leaf Node (`tests/functional/features/nats_leaf_node.feature`)
+
+Runs against `nats-leaf` (port 4231, `tests/nats/nats-leaf.conf`), a leaf node without JetStream, connected to
+`nats-hub` (port 4232, `tests/nats/nats-hub.conf`), whose JetStream runs under the domain `hub` (#173). The Background
+waits until a client on the leaf node reaches the hub's JetStream (`jetStream(domain: 'hub')->accountInfo()`), as the
+leaf node listens before its link to the hub is up. The stream checks and the cleanup ask the hub itself.
+
+| Feature | Scenarios |
+|---------|-----------|
+| **`jetstream_domain`** | A transport on the leaf node with the hub's JetStream domain sets up, sends, counts and consumes (setup, 3 sends, `messenger:stats` 3, a worker that stops on its count of 3, `messenger:stats` 0) |
+| **Without the option** | A transport on the leaf node without a JetStream domain meets no JetStream responder (`No JetStream responder for subject $JS.API.STREAM.INFO.stream`) |
+
 ### Type Coercion (`tests/functional/features/nats_type_coercion.feature`)
 
 | Feature | Scenarios |
@@ -644,6 +669,7 @@ rejoined can still refuse one on NATS 2.10 after it answers JetStream requests.
 | `creds-login.php` | on the operator-mode server, one transport with `creds_file` on a copy of nsc's `test-user.creds`: `setup()`, then a send, a get and an ack as that user; the transport closed and the file replaced by `bearer-user.creds`, the same round as that user; closed again and the file replaced by `expired-user.creds`, the next send gets `Authorization Violation`; `creds_file` next to a `jwt` and a file that does not exist are refused when the transport is built |
 | `nkey-login.php` | on the plain server, the seed alone runs the same; a seed the server does not list gets `Authorization Violation`; the public key alone and a seed next to a password are refused when the transport is built. Prints `SKIP` when `NATS_DSN` is set, as the examples then run elsewhere and the NKey user exists only on the test server |
 | `token-login.php` | on the token server, the token runs the same; a wrong token gets `Authorization Violation` |
+| `leaf-node.php` | on the leaf node without JetStream, once a client there reaches the hub's JetStream: without `jetstream_domain` `setup()` fails with `No JetStream responder for subject $JS.API.STREAM.INFO.<stream>`; with `jetstream_domain: hub` `setup()`, 2 sends, a count of 2, the two received in order and acknowledged, a count of 0, and a client on the hub itself, without a domain, sees the stream with its 2 messages. Prints `SKIP` when the leaf node or the hub is not running |
 | `reconnect.php` | with `reconnect: true`, `auto_setup` and a memory stream, `docker restart nats_test` during a pull: that pull and every pull until the restart is over end empty without an exception (`409 Server Shutdown`, then the client's recovery), the message sent once the server is back is stored in the recreated stream and received, and the logger the transport was given received the client's `Reconnected` |
 | `cluster-failover.php` | on the three-server test cluster, an R3 stream; a worker with `reconnect: true` whose DSN names only the stream's leader receives 2 of 4 messages, `docker stop` stops that server, and the worker receives the other 2 and one it sends afterwards without an exception, through a server it learned from the cluster; another server leads the stream; the logger received `Reconnected` |
 | `handler-failing-during-failover.php` | on the three-server test cluster, once per retry mode: an R3 stream with `ack_wait: 30`, and `nak_delay: 1` in nats mode only (symfony mode leaves it unset, since #117 made a positive `nak_delay` there log a warning); Symfony's Worker and retry listener with FrameworkBundle's default strategy, the worker's DSN naming only the stream's leader with `reconnect: true`; the handler stops that server with `docker stop` and fails on its first attempt: it runs again on the same worker within 10 s of the failure (in nats mode not before 0.9 s), nothing is pending or undelivered and the logger received `Reconnected`. Fails on 5.7.1 in nats mode, where the NAK went into the connection the server had closed and the message came back only after `ack_wait` (1 attempt within the worker's 15 s), and with client 2.27.2 in symfony mode, where the retry copy went into that connection and its publish ended the worker with `TimeoutException` |
@@ -653,7 +679,8 @@ rejoined can still refuse one on NATS 2.10 after it answers JetStream requests.
 
 The cluster examples run against the cluster `composer nats:start` starts next to the single servers
 (`tests/nats/nats-cluster*.conf`, ports 4226 to 4228, see `examples/README.md`), in both CI jobs. The login examples
-run against the server that knows their credentials, and print `SKIP` when it is not running or the credentials
+run against the server that knows their credentials, and `leaf-node.php` against the leaf node and its hub (ports 4231
+and 4232), and print `SKIP` when it is not running or the credentials
 `composer nats:start` generates are missing. CI runs them with no `NATS_DSN`, and strict mode turns a `SKIP` into a failure.
 
 ### Automatic Reconnect (`tests/functional/features/nats_reconnect.feature`)
@@ -853,6 +880,7 @@ Every fenced ` ```php ` block in `README.md` is additionally syntax-checked by
 | Multi-subject example (shared stream, per-transport options) | `testReadmeMultiSubjectOptionsAreAccepted` |
 | `stream_max_age: 2592000` (audit, 30 days) | `testReadmeAuditTransportOptionsAreAccepted` |
 | Cluster example (`stream_replicas: 3`, `reconnect: true`, `max_reconnect_attempts: 20`, `tls_required: true`, `tls_ca_file`) | `testReadmeClusterOptionsAreAccepted`, the examples `cluster-failover.php` and `stream-placement.php` |
+| JetStream Domains and Leaf Nodes example (`jetstream_domain: 'hub'`, `jetstream_api_prefix: 'JS.from-a.API'`) | `testReadmeLeafNodeOptionsAreAccepted`, `testReadmeConfigurationOptionsAreAccepted` (both null), the Behat feature `nats_leaf_node.feature`, the example `leaf-node.php` |
 
 ### Consumer Strategy Examples
 
