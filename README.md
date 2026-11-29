@@ -26,6 +26,8 @@ A Symfony Messenger transport integration for [NATS JetStream](https://docs.nats
   polls through an outage instead of exiting (see [Automatic Reconnect](#automatic-reconnect))
 - 🌐 **NATS Clusters** - One server in the DSN, the others learned from the cluster; failover, replicated streams
   and TLS on a cluster (see [Using a NATS Cluster](#using-a-nats-cluster))
+- 🍃 **Leaf Nodes and Account Imports** - The JetStream of a hub through a leaf node, or of another account through
+  an import (see [JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes))
 - ↩️ **Retries by Symfony or by NATS** - Symfony's retry strategy carried out as a new message or as a NAK with
   Symfony's delay (`retry_via`), or NATS's own redelivery (see [Retry Handler Behavior](#retry-handler-behavior))
 - 🧪 **Thoroughly Tested** - 1641 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
@@ -282,8 +284,13 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   `messenger:setup-transports`** (#117): the option only applies to nats mode's NAKs, and in symfony mode the
   transport TERMs a failed message while Symfony's own retry strategy times the retry, so it had no effect there.
   Nothing else changes: remove `nak_delay`, or use `retry_handler: nats`.
+- **`jetstream_domain` and `jetstream_api_prefix` are new** (#173): a transport on a leaf node without JetStream of its
+  own uses the JetStream of its hub, and one in an account that imports another account's JetStream API uses that one
+  (see [JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes)). Without them nothing changes.
+- **Client 2.34.0 or later.** The transport requires `idct/php-nats-jetstream-client` `^2.34.0`, which
+  `composer update` installs: 2.34.0 is the first release whose JetStream context takes a domain or an API prefix.
 
-> **Tested by:** `testNatsModeSettlesAFailureOfTwoHandlersByEveryExceptionThroughTheWorker`, `theListenerOfHandlerFailuresIsRegisteredOnceAfterSymfonysCopies`, the Behat scenario `With two handlers, a mix of an unrecoverable failure and an ordinary one is NAKed in either order, and TERMed once the unrecoverable one is left` (`nats_nak.feature`), the example `nats-retry-several-handlers.php`, `testSetupSendsTheLiveConsumerMetadataBackWithTheServersEntries`, `testSetupSendsTheLiveConsumerDescriptionBack`, the Behat scenario `Setup again keeps the consumer metadata and the consumer description another client wrote` (`nats_consumer.feature`), `testGetsFetchSizeParameterSilencesSymfonysDebugClassLoaderDeprecation`, `testGetDeclaresNoRealParameterSoASubclassThatOverridesItStillLoads`; `testBuildPassesTheNonceSignerServiceAndTheConfiguredNkeyToTheClient`, `anAutoconfiguredNonceSignerServiceReachesTheClient`, `theServiceEntriesUsedBeforeTheBundleKeepWorking`, `anApplicationsOwnFactoryEntryWithoutTheNonceSignersRefusesATransportThatNamesOne`, `theReadmesFactoryEntryWithNonceSignersGivesTheClientTheService`, `testBuildRejectsAnNkeyWithoutASigner`, `testBuildRejectsAJwtWithoutASigner`, `anApplicationThatAutoconfiguresTheNonceSignerInterfaceItselfKeepsItsTagAndGetsTheBundles`, `anotherBundlesExtensionThatAutoconfiguresTheNonceSignerInterfaceIsRefusedWhenTheContainerIsBuilt`; `testGetWarnsOnceAboutANakDelayThatHasNoEffect`, `testSetupAloneWarnsOnceAboutANakDelayThatHasNoEffect`, `testSendNeverWarnsAboutANakDelayThatHasNoEffect`, `testNoNakDelayWarningFromGetSetupOrSend`, `testNakDelayWarningGoesNowhereWithoutALoggerAndGetSetupAndSendStillRun`.
+> **Tested by:** `testNatsModeSettlesAFailureOfTwoHandlersByEveryExceptionThroughTheWorker`, `theListenerOfHandlerFailuresIsRegisteredOnceAfterSymfonysCopies`, the Behat scenario `With two handlers, a mix of an unrecoverable failure and an ordinary one is NAKed in either order, and TERMed once the unrecoverable one is left` (`nats_nak.feature`), the example `nats-retry-several-handlers.php`, `testSetupSendsTheLiveConsumerMetadataBackWithTheServersEntries`, `testSetupSendsTheLiveConsumerDescriptionBack`, the Behat scenario `Setup again keeps the consumer metadata and the consumer description another client wrote` (`nats_consumer.feature`), `testGetsFetchSizeParameterSilencesSymfonysDebugClassLoaderDeprecation`, `testGetDeclaresNoRealParameterSoASubclassThatOverridesItStillLoads`; `testBuildPassesTheNonceSignerServiceAndTheConfiguredNkeyToTheClient`, `anAutoconfiguredNonceSignerServiceReachesTheClient`, `theServiceEntriesUsedBeforeTheBundleKeepWorking`, `anApplicationsOwnFactoryEntryWithoutTheNonceSignersRefusesATransportThatNamesOne`, `theReadmesFactoryEntryWithNonceSignersGivesTheClientTheService`, `testBuildRejectsAnNkeyWithoutASigner`, `testBuildRejectsAJwtWithoutASigner`, `anApplicationThatAutoconfiguresTheNonceSignerInterfaceItselfKeepsItsTagAndGetsTheBundles`, `anotherBundlesExtensionThatAutoconfiguresTheNonceSignerInterfaceIsRefusedWhenTheContainerIsBuilt`; `testGetWarnsOnceAboutANakDelayThatHasNoEffect`, `testSetupAloneWarnsOnceAboutANakDelayThatHasNoEffect`, `testSendNeverWarnsAboutANakDelayThatHasNoEffect`, `testNoNakDelayWarningFromGetSetupOrSend`, `testNakDelayWarningGoesNowhereWithoutALoggerAndGetSetupAndSendStillRun`; `testBuildAcceptsAJetStreamDomainOrApiPrefixFromTheOptionsAndTheDsnQuery`, `testBuildRefusesAJetStreamDomainOrApiPrefixTheClientWouldRefuse`, `testTheContextOfARealConnectHasTheApiPrefixOfTheDomainOrThePrefix`, `testSetupGetAndTheMessageCountSendTheirRequestsUnderTheDomainOrThePrefix`, the Behat feature `nats_leaf_node.feature`, the example `leaf-node.php`.
 
 ### Logging
 
@@ -547,6 +554,7 @@ the test server and print `OK` when what they show held:
 | `nkey-login.php` | `nkey_seed`: a user the server knows by its public key logs in; a seed it does not know is refused by the server, and the public key alone or a seed next to a password when the transport is built |
 | `external-signer.php` | `nonce_signer` with `nkey`: a signer that asks another process, which holds the seed, logs in; a signing process with another user's seed is refused by the server, and a signer with neither `nkey` nor `jwt` or next to a seed when the transport is built |
 | `token-login.php` | `token`: a client logs in with the server's token, and a wrong one is refused |
+| `leaf-node.php` | `jetstream_domain`: a transport on a leaf node without JetStream sets up, sends, counts, receives and acknowledges through the hub's JetStream, and without the option `setup()` meets no JetStream responder |
 | `reconnect.php` | `reconnect: true`: a worker polls through a restart of its server, and `auto_setup` recreates the memory stream the restart lost |
 | `cluster-failover.php` | `reconnect: true` on a cluster: a worker carries on through another server when the one it is connected to stops |
 | `handler-failing-during-failover.php` | both retry modes on a cluster: a handler fails while the worker's server stops, and the worker carries on through another server; the message comes back at once as Symfony's retry copy, or `nak_delay` later in nats mode |
@@ -631,6 +639,11 @@ framework:
                                             # a DeduplicationIdStamp) whose server went away before it
                                             # answered goes out again on the recovered connection
                                             # (default: false; see Automatic Reconnect)
+          jetstream_domain: null            # The hub's JetStream domain, for a transport on a leaf node
+                                            # without JetStream of its own (null = this account's JetStream)
+          jetstream_api_prefix: null        # The prefix of another account's imported JetStream API, such as
+                                            # 'JS.from-a.API'; not with jetstream_domain (see "JetStream
+                                            # Domains and Leaf Nodes")
 
           # Consumer Flow Control & Lifecycle
           max_ack_pending: 1000             # Max delivered-but-unacked messages outstanding
@@ -2114,6 +2127,86 @@ those names, or set `tls_peer_name` to a name every server's certificate carries
 > alone, every dial of the second server failed once the first one stopped, with `reconnect` off and on; with
 > `tls_required: true` the next dial reached it. A server advertising a name its certificate does not carry was
 > refused (`Peer certificate CN=... did not match expected CN=...`) until `tls_peer_name` named one it carries.
+
+## JetStream Domains and Leaf Nodes
+
+A NATS leaf node takes a hub's subjects to a site, a store or an edge service. When the hub runs JetStream under a
+domain and the leaf node has no JetStream of its own, the hub's JetStream answers a client on the leaf node only under
+`$JS.<domain>.API.>`. By default the transport sends its JetStream API requests to `$JS.API.`, where nothing answers on
+such a leaf node. With `jetstream_domain` set to the hub's domain every JetStream API request of the transport (the
+stream and consumer requests of `messenger:setup-transports` and `messenger:stats`, and a worker's pulls) goes to
+`$JS.<domain>.API.`, which the leaf node forwards to the hub. The stream and its consumer live on the hub.
+Publishes and acknowledgements keep their own subjects either way.
+
+The hub names its domain, and the leaf node connects to the hub's leaf node port and has no `jetstream` block:
+
+```text
+# The hub
+jetstream {
+    domain: hub
+}
+leafnodes {
+    port: 7422
+}
+
+# The leaf node
+leafnodes {
+    remotes: [
+        { url: "nats-leaf://hub.internal:7422" }
+    ]
+}
+```
+
+```yaml
+framework:
+  messenger:
+    transports:
+      orders:
+        # The leaf node of this site, with the hub's JetStream.
+        dsn: 'nats-jetstream://leaf.store.internal:4222/orders/orders.created'
+        options:
+          jetstream_domain: 'hub'
+      invoices:
+        # An account that imports another account's JetStream API under JS.from-a.API.
+        dsn: 'nats-jetstream://nats.internal:4222/invoices/invoices.created'
+        options:
+          jetstream_api_prefix: 'JS.from-a.API'
+```
+
+- **`jetstream_domain`** is the `domain` of the hub's `jetstream` block, one subject token. A domain with a `.`, `*`,
+  `>` or whitespace is refused when the transport is built, as the NATS client would refuse it at the first request.
+- **`jetstream_api_prefix`** is the prefix an account imports another account's JetStream API under (an import of
+  `$JS.API.>` with `to: "JS.from-a.API.>"`), with or without its trailing dot. A prefix with an empty token, a
+  wildcard or whitespace is refused. The prefix alone is not enough for that account: it needs what the client's
+  README lists under [Account imports](https://github.com/ideaconnect/php-nats-jetstream-client#account-imports),
+  among it the export of `$JS.API.>` with `response: stream`, an import of `$JS.ACK.>`, without which
+  acknowledgements, NAKs and TERMs reach nobody, and the subjects of the stream the transport publishes to, under
+  their own names.
+- **One or the other:** a domain stands for the prefix `$JS.<domain>.API.`, so the two options together are refused.
+- **Without the option**, on a leaf node without JetStream, `messenger:setup-transports` fails with
+  `No JetStream responder for subject $JS.API.STREAM.INFO.<stream>`, a worker's first pull fails with
+  `JetStream pull request ended with status 503`, and `messenger:stats` shows 0 while the hub's stream holds the
+  messages, as it does for a server it cannot ask. Only `send()` works, and only to a stream that exists already,
+  because a publish goes out on its own subject, which the leaf node forwards like any other.
+
+Two things are different on a leaf node, measured on nats-server 2.10.29, 2.11.17, 2.12.15, 2.14.10 and 2.15.3:
+
+- **A missing consumer does not fail a pull.** On the hub a pull for a consumer that does not exist ends at once with
+  status 503: `get()` throws, or with `auto_setup` the transport creates the consumer and pulls again. Through a leaf
+  node the hub drops such a pull, which ends at the client's own deadline, `max_batch_timeout` plus a second, as an
+  empty batch: a worker whose consumer is missing gets empty pulls and no error. Create the stream and the consumer
+  before the workers start, with `messenger:setup-transports` or with `auto_setup` (which creates them at the first
+  use), and run `messenger:setup-transports` again after a consumer was deleted: with `auto_setup` a consumer deleted
+  while a worker runs is not created again. Through an account import the 503 comes as on the hub, and `auto_setup`
+  creates the consumer again.
+- **The version checks read the leaf node's release.** The transport reads the NATS release of the server it is
+  connected to, the leaf node, not of the hub whose JetStream answers. On a leaf node before 2.12 `setup()` refuses
+  `scheduled_messages` although a hub of 2.12 or later has message schedules. On a leaf node of 2.12 or later with an
+  older hub the stream setting is still refused, as the hub ignores it, but the error names the leaf node's release
+  (`requires NATS Server >= 2.12, but the connected server reports 2.14.10`). Nats mode's warning about a stream that
+  loses what `max_deliver` stops goes by the leaf node's release too. Run the leaf node on the hub's release.
+
+> **Tested by:** `testBuildAcceptsAJetStreamDomainOrApiPrefixFromTheOptionsAndTheDsnQuery`, `testBuildRefusesAJetStreamDomainOrApiPrefixTheClientWouldRefuse`, `testTheContextOfARealConnectHasTheApiPrefixOfTheDomainOrThePrefix`, `testSetupGetAndTheMessageCountSendTheirRequestsUnderTheDomainOrThePrefix`, `testReadmeLeafNodeOptionsAreAccepted`, the Behat scenarios `A transport on the leaf node with the hub's JetStream domain sets up, sends, counts and consumes` and `A transport on the leaf node without a JetStream domain meets no JetStream responder` (`nats_leaf_node.feature`), the example `leaf-node.php` (on the test hub and leaf node, `tests/nats/nats-hub.conf` and `nats-leaf.conf`). The two differences on a leaf node and the account import are measured, not tested.
 
 ## Testing
 

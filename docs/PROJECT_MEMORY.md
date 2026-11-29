@@ -355,7 +355,8 @@ Coverage: `composer test:unit`, then `composer coverage:check` (>= 90%). Live tr
 `tests/nats/auth/generate.sh` makes the credentials with `nsc` from `natsio/nats-box`, and the unit tests use `TestNkeys`.
 Fixtures expose plain/TLS/mTLS/stale-idle NATS on 4222/4223/4224/4225, a three-server JetStream cluster
 `east` for the examples on 4226-4228 (containers and server names `nats_cluster_1..3`; two servers tagged
-`disk:ssd`, one `disk:hdd`), a server in operator mode on 4229 and one with a token on 4230, these two on the loopback
+`disk:ssd`, one `disk:hdd`), a server in operator mode on 4229 and one with a token on 4230, a leaf node without
+JetStream on 4231 and its hub, whose JetStream runs under the domain `hub`, on 4232 (#173), these four on the loopback
 address only. Examples that stop or restart a server with docker start it again. Measured on it
 (2026-10-19, client 2.27.0): after a graceful `docker stop` of a stream's leader (nats 2.15.1 and 2.10.29) a
 `reconnect: true` worker failed over with no empty pull; after `docker kill` (2.15.1) the first send timed out after

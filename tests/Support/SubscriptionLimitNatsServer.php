@@ -23,10 +23,10 @@ use function Amp\async;
  *    connection stays open; an UNSUB frees its slot;
  *  - a publish to the stream's subject with a reply subject is stored and acknowledged on the subscription that
  *    covers the reply subject, the client's request inbox ("<prefix>.*"), and on nothing when none does;
- *  - a pull ("$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>") on an inbox the session holds gets the stored messages
- *    not delivered yet, up to its batch, each with an ack subject, and status 408 when fewer were there, as a pull
- *    that found no more messages ends; a pull on an inbox the session does not hold gets nothing, since nothing is
- *    subscribed to deliver to;
+ *  - a pull ("$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>", or under the API prefix the constructor was given) on an
+ *    inbox the session holds gets the stored messages not delivered yet, up to its batch, each with an ack subject,
+ *    and status 408 when fewer were there, as a pull that found no more messages ends; a pull on an inbox the session
+ *    does not hold gets nothing, since nothing is subscribed to deliver to;
  *  - a CONSUMER.INFO request of the consumer gets {@see $consumerInfoReply}, and nothing while that is null; with
  *    {@see $lameDuckOnConsumerInfo} the server says it is going away instead (an INFO that carries `ldm`); with
  *    {@see $refuseConsumerInfo} it is refused with a permissions violation, and {@see $afterTheRefusal} says what the
@@ -101,9 +101,20 @@ final class SubscriptionLimitNatsServer implements TransportInterface
      */
     public ?string $afterTheRefusal = null;
 
+    /**
+     * Whether a STREAM.CREATE request of the stream and a CONSUMER.CREATE request of the consumer, under the server's
+     * API prefix, get the reply nats-server sends once it has made them, which echoes the configuration the request
+     * asked for, so that setup() runs to its end (#173). Off, they get nothing.
+     */
+    public bool $answersSetup = false;
+
     private readonly string $pullSubject;
 
     private readonly string $consumerInfoSubject;
+
+    private readonly string $streamCreateSubject;
+
+    private readonly string $consumerCreateSubject;
 
     /** The index of the latest session: 0 for the first connect(), 1 for the next, ... */
     private int $session = -1;
@@ -152,13 +163,21 @@ final class SubscriptionLimitNatsServer implements TransportInterface
     /** Whether the client has read the refusal {@see $afterTheRefusal} acts after, on the live session. */
     private bool $refusalRead = false;
 
+    /**
+     * $apiPrefix is the prefix of the JetStream API subjects the server answers on, as a hub's JetStream answers a leaf
+     * node under `$JS.<domain>.API.` (#173). A request under any other prefix gets nothing, as on a leaf node without
+     * JetStream of its own.
+     */
     public function __construct(
         private readonly string $streamName,
         private readonly string $topic,
         string $consumer,
+        string $apiPrefix = '$JS.API.',
     ) {
-        $this->pullSubject = '$JS.API.CONSUMER.MSG.NEXT.' . $streamName . '.' . $consumer;
-        $this->consumerInfoSubject = '$JS.API.CONSUMER.INFO.' . $streamName . '.' . $consumer;
+        $this->pullSubject = $apiPrefix . 'CONSUMER.MSG.NEXT.' . $streamName . '.' . $consumer;
+        $this->consumerInfoSubject = $apiPrefix . 'CONSUMER.INFO.' . $streamName . '.' . $consumer;
+        $this->streamCreateSubject = $apiPrefix . 'STREAM.CREATE.' . $streamName;
+        $this->consumerCreateSubject = $apiPrefix . 'CONSUMER.CREATE.' . $streamName . '.' . $consumer;
         $this->wake = new DeferredFuture();
     }
 
@@ -444,6 +463,16 @@ final class SubscriptionLimitNatsServer implements TransportInterface
         }
 
         $this->record('PUBLISH', $subject);
+        if ($this->answersSetup && $replyTo !== null && ($subject === $this->streamCreateSubject || $subject === $this->consumerCreateSubject)) {
+            $request = json_decode($body, true, 512, JSON_THROW_ON_ERROR);
+            assert(is_array($request));
+            $this->reply($replyTo, (string) json_encode($subject === $this->streamCreateSubject
+                ? ['config' => $request, 'state' => ['messages' => count($this->stream)]]
+                : ['stream_name' => $this->streamName, 'name' => $request['config']['durable_name'] ?? null, 'config' => $request['config'] ?? []]));
+
+            return;
+        }
+
         if ($subject === $this->consumerInfoSubject && $replyTo !== null) {
             if ($this->refuseConsumerInfo) {
                 $this->send(self::refusalOf($subject));

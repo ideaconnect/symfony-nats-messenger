@@ -47,6 +47,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`jetstream_domain` and `jetstream_api_prefix`: a transport on a leaf node uses the JetStream of its hub, and one in
+  an account that imports another account's JetStream API uses that one** (#173). On a leaf node without JetStream of
+  its own, whose hub runs JetStream under a domain, every JetStream API request on `$JS.API.` gets no responder: up to
+  now `messenger:setup-transports` failed with `No JetStream responder for subject $JS.API.STREAM.INFO.<stream>`, a
+  worker's first pull with `JetStream pull request ended with status 503`, and `messenger:stats` showed 0 while the
+  hub's stream held the messages; only `send()` worked, to a stream someone else had created. With `jetstream_domain`
+  the transport's JetStream context sends every API request to `$JS.<domain>.API.`, and with `jetstream_api_prefix`
+  under the prefix the account imports the API with (`JS.from-a.API`); `connect()` hands them to the client's
+  `NatsClient::jetStream(domain: ..., apiPrefix: ...)`, the one place the context is made. Publishes and
+  acknowledgements keep their own subjects. Both are null by default and come from the options or the DSN query. The
+  builder refuses a blank value, the two together, and what the client's own rule (`JetStreamApi::resolvePrefix()`)
+  refuses, when the transport is built: a domain with `.`, `*`, `>`, whitespace or a control character, and a prefix
+  with an empty token, `*`, `>` or whitespace. Its message names the option, repeats the value only when it is plain,
+  and chains nothing, as the client's message repeats the value as it was typed. Measured on nats-server 2.10.29 to
+  2.15.3, through a leaf node and through an account import. The README's new section "JetStream Domains and Leaf
+  Nodes" says what else differs on a leaf node: a missing consumer gives empty pulls instead of a 503, and the
+  version checks read the leaf node's release.
 - **A positive `nak_delay` with `retry_handler: symfony` now warns once per transport object (#117)**: only
   `sendNak()` reads the option, and only nats mode's NAKs reach it, so in symfony mode, the default, it never
   applied. Symfony mode TERMs a failed message and Symfony's own retry strategy times the retry; the warning is
@@ -115,8 +132,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   copy. An application without the bundle registers it in its services.yaml with the `kernel.event_subscriber` tag,
   and a worker built by hand adds it to its event dispatcher with `addSubscriber()` (README, "Retry Handler Behavior").
 
+### Changed
+
+- **`idct/php-nats-jetstream-client` `^2.34.0`** (#173), in `composer.json` and in the functional test app: 2.34.0 is
+  the first release whose `NatsClient::jetStream()` takes a JetStream domain or an API prefix, which the two new options
+  need. `composer update` installs it.
+
 ### Testing & CI
 
+- **A transport whose JetStream API requests go under a domain or a prefix (#173)**:
+  `testBuildAcceptsAJetStreamDomainOrApiPrefixFromTheOptionsAndTheDsnQuery`,
+  `testBuildRefusesAJetStreamDomainOrApiPrefixTheClientWouldRefuse` (data provider: both together, also with one from
+  the DSN query; an empty, a blank and a non-string value; `a.b`, `a*`, `a>`, `h ub` as a domain and `a..b`, `.a`,
+  `a.*` as a prefix, each with the whole message and no previous exception), `testReadmeLeafNodeOptionsAreAccepted`,
+  and new rows of `SecretsInExceptionsTest`'s `plainMistakes` (a plain domain or prefix is repeated) and
+  `shortNamesWithACharacterOfAQuery` (one with a `;`, a second `?` or an encoded `&` is not), whose two tests now also
+  assert that the exception chains nothing. `JetStreamDomainTest` runs the real client over the scripted server:
+  `testTheContextOfARealConnectHasTheApiPrefixOfTheDomainOrThePrefix` (`$JS.hub.API.`, `JS.from-a.API.` and `$JS.API.`,
+  the options from the options map and from the DSN query) and
+  `testSetupGetAndTheMessageCountSendTheirRequestsUnderTheDomainOrThePrefix` (`setup()`, `get()` and
+  `getMessageCount()` send every request under the prefix and none under `$JS.API.`). `SubscriptionLimitNatsServer`
+  takes the API prefix it answers under (`$JS.API.` by default) and, with `answersSetup`, answers the stream and
+  consumer creation of `setup()`. Each of these turns red with `connect()` without the arguments, with the domain
+  passed as the prefix, with the two swapped, and with the options read from the options map alone.
+- **The Behat feature `nats_leaf_node.feature`** on two new test servers, `nats-hub` (JetStream under the domain
+  `hub`, `tests/nats/nats-hub.conf`, port 4232) and `nats-leaf` (no JetStream, `tests/nats/nats-leaf.conf`, port 4231):
+  through the leaf node with `jetstream_domain: hub` setup, three sends, `messenger:stats` 3, a worker that handles the
+  three and stops on its count, and `messenger:stats` 0; without the option the setup fails with
+  `No JetStream responder for subject $JS.API.STREAM.INFO.stream`. Both CI jobs wait for the two ports, the failure
+  logs and `netstat` cover them, and the oldest-server check lists both containers. **The example `leaf-node.php`**
+  shows the same with the transport alone, and checks that the stream lives on the hub.
 - **A positive `nak_delay` with `retry_handler: symfony` (#117)**: `testGetWarnsOnceAboutANakDelayThatHasNoEffect`
   (data provider: `nak_delay` from the options, from the DSN, with `retry_via: copy` spelled out, and with
   `auto_setup`; two pulls give one warning with the value in seconds, and a `setup()` afterwards still leaves
@@ -220,6 +265,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **README, "JetStream Domains and Leaf Nodes"** (#173): the hub's `domain` and the leaf node's `remotes`, which option
+  to set, what an account import needs beyond the prefix, why `send()` works without the option, and the two things
+  that differ on a leaf node: a pull for a missing consumer gets no 503 there, so a worker gets empty pulls and
+  `auto_setup` does not create again a consumer deleted while a worker runs, and the version checks read the leaf
+  node's release. Two lines in the options block, a Features line, an example row, and two bullets in "Upgrading from
+  5.10.1". `AGENTS.md`, `docs/PROJECT_MEMORY.md`, `docs/TESTS.md` and `examples/README.md` name the new servers,
+  feature and tests.
 - **`docs/PROJECT_MEMORY.md`**: `LoginCombinationsTest` has 128 combinations since `creds_file` (#104), not 64 (#171).
 - **README, "Long-Running Handlers" and "Batching Explained"**: from Messenger 8.1.12 on (8.2 included), a
   keepalive covers the message being handled and the messages of the same pull that still wait for their

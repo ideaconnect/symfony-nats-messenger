@@ -27,6 +27,7 @@ behaviour still works. In an application the same DSN and options go under `fram
 | `nkey-login.php` | `nkey_seed` alone logs in as a user the server knows by its public key, for `setup()`, sending and receiving; a seed the server does not know is refused by the server, and the public key alone or a seed next to a password when the transport is built |
 | `external-signer.php` | `nonce_signer` with `nkey`: a signer that asks another process, which holds the seed, logs in as a user the server knows by its public key, for `setup()`, sending and receiving; a signing process with another user's seed is refused by the server, and a signer with neither `nkey` nor `jwt` or next to a seed when the transport is built |
 | `token-login.php` | `token` logs in to a server whose clients share one token, for `setup()`, sending and receiving; a wrong token is refused |
+| `leaf-node.php` | `jetstream_domain: hub` on a leaf node without JetStream: `setup()`, sending, the queue depth, receiving and acknowledging through the hub's JetStream, with the stream on the hub; without the option `setup()` meets no JetStream responder |
 | `reconnect.php` | `reconnect: true`: a worker polls through a restart of its server, the pull in flight ends empty (`409 Server Shutdown`), `auto_setup` recreates the memory stream the restart lost, and the client logs through the transport's logger (needs docker) |
 | `cluster-failover.php` | `reconnect: true` on a cluster: the server a worker is connected to stops, the client fails over to a server it learned from the cluster, and the worker receives everything (needs the cluster and docker) |
 | `handler-failing-during-failover.php` | both retry modes with `reconnect: true` on a cluster, under Symfony's Worker and retry listener: the handler stops the worker's server and fails, and the worker carries on through another server. In symfony mode Symfony's retry copy is stored there and handled at once; in nats mode the NAK reaches the cluster and the message comes back `nak_delay` later (needs the cluster and docker) |
@@ -48,7 +49,8 @@ none is an example.
 
 ## The login examples
 
-A login example needs a server that knows the credentials it shows, so `NATS_DSN` does not move it:
+A login example needs a server that knows the credentials it shows, and `leaf-node.php` a leaf node and its hub, so
+`NATS_DSN` does not move them:
 
 | Example | Test server (and container) | Port |
 |---|---|---|
@@ -57,6 +59,7 @@ A login example needs a server that knows the credentials it shows, so `NATS_DSN
 | `jwt-login.php` | `nats_test_jwt` (`tests/nats/nats-jwt.conf`, in operator mode) | 4229 |
 | `creds-login.php` | `nats_test_jwt` (`tests/nats/nats-jwt.conf`, in operator mode) | 4229 |
 | `token-login.php` | `nats_test_token` (`tests/nats/nats-token.conf`) | 4230 |
+| `leaf-node.php` | `nats_test_leaf` (`tests/nats/nats-leaf.conf`, without JetStream), and its hub `nats_test_hub` (`tests/nats/nats-hub.conf`, JetStream under the domain `hub`) | 4231, 4232 |
 
 Each prints `SKIP` when its server is not running. `nkey-login.php` and `external-signer.php` also print `SKIP` when
 `NATS_DSN` is set, since they share port 4222 with the server `NATS_DSN` replaces. `jwt-login.php`, `creds-login.php`,

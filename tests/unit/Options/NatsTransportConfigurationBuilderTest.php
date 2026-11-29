@@ -2237,6 +2237,8 @@ final class NatsTransportConfigurationBuilderTest extends TestCase
                 'reconnect' => false,
                 'max_reconnect_attempts' => 10,
                 'resend_on_reconnect' => false,
+                'jetstream_domain' => null,
+                'jetstream_api_prefix' => null,
                 'deduplicate' => false,
                 'stream_max_age' => 86400,
                 'stream_max_bytes' => 1073741824,
@@ -2283,6 +2285,8 @@ final class NatsTransportConfigurationBuilderTest extends TestCase
         self::assertFalse($configuration->isReconnectEnabled());
         self::assertSame(10, $configuration->maxReconnectAttempts());
         self::assertFalse($this->extractNatsOptions($configuration->client)->resendJetStreamPublishOnReconnect);
+        self::assertNull($configuration->jetStreamDomain());
+        self::assertNull($configuration->jetStreamApiPrefix());
         self::assertSame('limits', $configuration->streamRetention()?->value);
         self::assertSame('old', $configuration->streamDiscard()?->value);
         self::assertSame(120, $configuration->streamDuplicateWindowSeconds());
@@ -2488,6 +2492,19 @@ final class NatsTransportConfigurationBuilderTest extends TestCase
         self::assertSame(20, $options->maxReconnectAttempts);
         self::assertTrue($options->tlsRequired);
         self::assertSame('/etc/nats/ca.pem', $options->tlsCaFile);
+    }
+
+    /**
+     * The two transports of the README's "JetStream Domains and Leaf Nodes" example.
+     */
+    public function testReadmeLeafNodeOptionsAreAccepted(): void
+    {
+        $builder = new NatsTransportConfigurationBuilder();
+        $onTheLeafNode = $builder->build('nats-jetstream://leaf.store.internal:4222/orders/orders.created', ['jetstream_domain' => 'hub']);
+        $throughAnImport = $builder->build('nats-jetstream://nats.internal:4222/invoices/invoices.created', ['jetstream_api_prefix' => 'JS.from-a.API']);
+
+        self::assertSame(['orders', 'orders.created', 'hub', null], [$onTheLeafNode->streamName, $onTheLeafNode->topic, $onTheLeafNode->jetStreamDomain(), $onTheLeafNode->jetStreamApiPrefix()]);
+        self::assertSame(['invoices', 'invoices.created', null, 'JS.from-a.API'], [$throughAnImport->streamName, $throughAnImport->topic, $throughAnImport->jetStreamDomain(), $throughAnImport->jetStreamApiPrefix()]);
     }
 
     public function testBuildAcceptsAndNormalizesNewStreamAndConsumerOptions(): void
@@ -3163,5 +3180,72 @@ final class NatsTransportConfigurationBuilderTest extends TestCase
 
         self::assertSame(RetryVia::COPY, $builder->build(self::VALID_DSN, $options)->retryVia());
         self::assertSame([1000, 2000], $builder->build(self::VALID_DSN, $options + ['retry_via' => 'copy'])->backoffMs());
+    }
+
+    /**
+     * jetstream_domain and jetstream_api_prefix (#173), from the options and from the DSN query, trimmed, and null
+     * without them. A prefix may end with the dot the client otherwise adds.
+     */
+    public function testBuildAcceptsAJetStreamDomainOrApiPrefixFromTheOptionsAndTheDsnQuery(): void
+    {
+        $builder = new NatsTransportConfigurationBuilder();
+        $domainFromTheOptions = $builder->build(self::VALID_DSN, ['jetstream_domain' => ' hub ']);
+        $domainFromTheQuery = $builder->build('nats://localhost:4222/test-stream/test-topic?jetstream_domain=hub');
+        $prefixFromTheOptions = $builder->build(self::VALID_DSN, ['jetstream_api_prefix' => 'JS.from-a.API']);
+        $prefixFromTheQuery = $builder->build('nats://localhost:4222/test-stream/test-topic?jetstream_api_prefix=JS.from-a.API.');
+        $neither = $builder->build(self::VALID_DSN);
+
+        self::assertSame(['hub', null], [$domainFromTheOptions->jetStreamDomain(), $domainFromTheOptions->jetStreamApiPrefix()]);
+        self::assertSame(['hub', null], [$domainFromTheQuery->jetStreamDomain(), $domainFromTheQuery->jetStreamApiPrefix()]);
+        self::assertSame([null, 'JS.from-a.API'], [$prefixFromTheOptions->jetStreamDomain(), $prefixFromTheOptions->jetStreamApiPrefix()]);
+        self::assertSame([null, 'JS.from-a.API.'], [$prefixFromTheQuery->jetStreamDomain(), $prefixFromTheQuery->jetStreamApiPrefix()]);
+        self::assertSame([null, null], [$neither->jetStreamDomain(), $neither->jetStreamApiPrefix()]);
+    }
+
+    /**
+     * @return iterable<string, array{string, array<string, mixed>, string}>
+     */
+    public static function jetStreamDomainsAndApiPrefixesTheBuilderRefuses(): iterable
+    {
+        $dsn = 'nats://localhost:4222/test-stream/test-topic';
+        $notAString = 'The %s option must be a non-empty string.';
+        $domain = "Invalid jetstream_domain option '%s'. A JetStream domain is a single subject token, without whitespace, control characters, \".\", \"*\" or \">\".";
+        $prefix = "Invalid jetstream_api_prefix option '%s'. A JetStream API prefix is a subject of non-empty tokens, without whitespace, control characters, \"*\" or \">\".";
+
+        yield 'both' => [$dsn, ['jetstream_domain' => 'hub', 'jetstream_api_prefix' => 'JS.from-a.API'], 'The jetstream_domain and jetstream_api_prefix options cannot be combined: a JetStream domain stands for the API prefix $JS.<domain>.API. Set the one the server needs.'];
+        yield 'both, one of them from the DSN query' => [$dsn . '?jetstream_domain=hub', ['jetstream_api_prefix' => 'JS.from-a.API'], 'The jetstream_domain and jetstream_api_prefix options cannot be combined: a JetStream domain stands for the API prefix $JS.<domain>.API. Set the one the server needs.'];
+        yield 'an empty domain' => [$dsn, ['jetstream_domain' => ''], sprintf($notAString, 'jetstream_domain')];
+        yield 'an empty domain in the DSN query' => [$dsn . '?jetstream_domain=', [], sprintf($notAString, 'jetstream_domain')];
+        yield 'a blank domain' => [$dsn, ['jetstream_domain' => '  '], sprintf($notAString, 'jetstream_domain')];
+        yield 'a domain that is not a string' => [$dsn, ['jetstream_domain' => true], sprintf($notAString, 'jetstream_domain')];
+        yield 'a domain with a dot' => [$dsn, ['jetstream_domain' => 'a.b'], sprintf($domain, 'a.b')];
+        yield 'a domain with a *' => [$dsn, ['jetstream_domain' => 'a*'], sprintf($domain, 'a*')];
+        yield 'a domain with a >' => [$dsn, ['jetstream_domain' => 'a>'], sprintf($domain, 'a>')];
+        yield 'a domain with a space' => [$dsn, ['jetstream_domain' => 'h ub'], sprintf($domain, 'h ub')];
+        yield 'a domain with a dot in the DSN query' => [$dsn . '?jetstream_domain=a.b', [], sprintf($domain, 'a.b')];
+        yield 'an empty API prefix' => [$dsn, ['jetstream_api_prefix' => ''], sprintf($notAString, 'jetstream_api_prefix')];
+        yield 'a blank API prefix' => [$dsn, ['jetstream_api_prefix' => ' '], sprintf($notAString, 'jetstream_api_prefix')];
+        yield 'an API prefix with an empty token' => [$dsn, ['jetstream_api_prefix' => 'a..b'], sprintf($prefix, 'a..b')];
+        yield 'an API prefix with a leading dot' => [$dsn, ['jetstream_api_prefix' => '.a'], sprintf($prefix, '.a')];
+        yield 'an API prefix with a wildcard' => [$dsn, ['jetstream_api_prefix' => 'a.*'], sprintf($prefix, 'a.*')];
+        yield 'an API prefix with an empty token in the DSN query' => [$dsn . '?jetstream_api_prefix=a..b', [], sprintf($prefix, 'a..b')];
+    }
+
+    /**
+     * The builder refuses what the client would refuse when the transport connects (`JetStreamApi::resolvePrefix()`),
+     * in its own words, which name the option, and with no exception of the client's chained.
+     *
+     * @param array<string, mixed> $options
+     */
+    #[DataProvider('jetStreamDomainsAndApiPrefixesTheBuilderRefuses')]
+    public function testBuildRefusesAJetStreamDomainOrApiPrefixTheClientWouldRefuse(string $dsn, array $options, string $message): void
+    {
+        try {
+            (new NatsTransportConfigurationBuilder())->build($dsn, $options);
+            self::fail('The builder accepted it.');
+        } catch (InvalidArgumentException $refused) {
+            self::assertSame($message, $refused->getMessage());
+            self::assertNull($refused->getPrevious());
+        }
     }
 }
