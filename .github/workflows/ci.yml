@@ -6,6 +6,14 @@ on:
   pull_request:
     branches: [ main, new-client ]
 
+# A pull request's run is cancelled, running or pending, when a newer commit of the same pull request starts one
+# (#170). A run started by a push to main or new-client has a group of its own, its run id: GitHub cancels a pending
+# run of a group whenever a newer run joins it, even without cancel-in-progress, and the run on main after a merge is
+# the one a release is checked against.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   test:
     # Named after the PHP version and client only, so a matrix value such as phpunit-args does not change the
