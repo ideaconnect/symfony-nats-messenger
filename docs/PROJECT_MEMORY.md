@@ -400,6 +400,12 @@ version when it matters: `NATS_IMAGE=nats:2.15.2-alpine composer nats:start`. `g
 feature, probably on its 131 KB lines, which hides every later feature and Behat's summary, so read a CI job's whole log with
 `gh api --allow-escape-sequences repos/ideaconnect/symfony-nats-messenger/actions/jobs/<id>/logs` into a file.
 
+A pull request's CI run is cancelled when a newer commit of the same pull request starts one (`concurrency` in
+`ci.yml`, #170): a leg of a replaced head that had not finished is gone, so read and cite the run of the head.
+GitHub's re-runs keep the event that started the run, so re-running a replaced head's run cancels the head's run while
+it is still going. Runs started by a push to `main` or `new-client` each have a group of their own and are never
+cancelled.
+
 Mutation testing has a specific harness trap: Infection's file interceptor can displace
 BypassFinals and make final-class mock failures look like killed mutants. `tests/bootstrap.php`
 handles this. Run `composer test:mutation:canary` before `composer test:mutation`, and
