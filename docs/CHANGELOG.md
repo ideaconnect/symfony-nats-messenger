@@ -132,6 +132,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `whileTheClusterSettles()` that never returns fails at once instead of timing out, and `LoginCombinationsTest`
   checks that the client it builds does not reconnect, so a mutant that turns the reconnect on fails at once
   instead of waiting out every attempt.
+- **The example `per-message-subjects.php`**, as the rule that a change to a retry path comes with a Behat scenario
+  on a real server and an example asks: a message sent to the topic and a stamped one go through the one consumer
+  in the order sent, and under Symfony's Worker with its retry listener a stamped message that fails once is retried
+  through a copy stored on its subject, whose `Nats-Msg-Id` names that subject, and handled on the second run. On a
+  server before NATS 2.10 it shows the refusal of `additional_subjects` instead. It fails when the retry goes to the
+  topic.
 
 ### Documentation
 

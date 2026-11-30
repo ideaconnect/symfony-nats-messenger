@@ -105,7 +105,7 @@ examples/                                       # Runnable scripts, one per beha
                                                 # retry-via-nak-past-max-deliver, retry-via-nak-server-behaviour,
                                                 # retry-via-nak-across-a-restart, retry-via-copy-or-nak,
                                                 # nats-retry-several-handlers, retry-via-copy, nats-retry-backoff, external-signer,
-                                                # serializer-exception, refused-pull
+                                                # serializer-exception, refused-pull, per-message-subjects
 
 scripts/
 ├── run-examples.sh                             # runs examples/*.php, strict mode for CI
