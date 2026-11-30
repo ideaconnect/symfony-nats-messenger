@@ -18,6 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact release `composer show` reports for the root, which changes nothing when no release came out in between.
   The check now also refuses an empty release read from either side, so a `composer show` output it cannot parse
   fails the job instead of comparing two empty strings as equal.
+- **The Behat step that starts the signing service matches a split "listening on" line** (#188). The service
+  writes the line with one output call per `echo()` argument, so the port can arrive in a chunk of its own, or
+  split across chunks on a loaded runner. The step matched each chunk alone (`aSigningServiceHoldsTheSeedOf()`,
+  `tests/functional/tests/Behat/NatsSetupContext.php`), so a split line left it waiting for the service's 300 s
+  lifetime, then failing with `The signing service did not start:` and nothing after the colon (both push runs on
+  `main` of #169's and v5.11.1's merges went red this way). It now matches `$process->getOutput()`, everything the
+  process has printed so far, against the whole line (`/^listening on (\d+)\n/m`), and its exception names the
+  exit code and both outputs, so the next failure of this kind says why.
 
 ## [5.11.1] - 2026-11-30
 
