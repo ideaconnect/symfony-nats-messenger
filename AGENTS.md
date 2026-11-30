@@ -74,12 +74,14 @@ tests/
 │   │   ├── nats_mtls.feature                   # mTLS with client certificates
 │   │   ├── nats_nkey.feature                   # Logins with an NKey seed, and credentials refused when built
 │   │   ├── nats_jwt.feature                    # Logins with a JWT and its seed on a server in operator mode
-│   │   └── nats_token.feature                  # Logins with a token
+│   │   ├── nats_token.feature                  # Logins with a token
+│   │   └── nats_leaf_node.feature              # A transport on a leaf node with the hub's JetStream domain
 │   └── tests/Behat/NatsSetupContext.php        # All step definitions
 └── nats/                                       # Docker Compose + NATS configs for testing
     ├── docker-compose.yaml
     ├── nats.conf / nats-tls.conf / nats-mtls.conf
     ├── nats-jwt.conf / nats-token.conf         # operator mode and token logins
+    ├── nats-hub.conf / nats-leaf.conf          # a hub with JetStream under the domain "hub", and its leaf node
     ├── auth/                                   # generate.sh for the test NKey and JWT credentials (generated, not committed)
     └── certs/                                  # generate.sh for the test TLS certificates (generated, not committed)
 ```
@@ -102,10 +104,13 @@ tests/
   before NATS 2.12, at `setup()` and at the send of a delayed message
 - **Option names**: an option that is not a `TransportOption` case (or `transport_name`) is refused, with the closest one
 - **TLS/mTLS**: full TLS config options including client certificates
-- **Authentication**: username/password, token, NKey (`nkey_seed`), JWT (`jwt` with `nkey_seed`)
+- **Authentication**: username/password, token, NKey (`nkey_seed`), JWT (`jwt` with `nkey_seed`, or `creds_file`: a
+  `.creds` file read on every connect, so a rotated JWT is picked up without a restart), and either login with a
+  signer service of the application instead of the seed (`nonce_signer` with `nkey` or `jwt`), which keeps the seed out of PHP
 - **Serialization**: igbinary (default with fallback) or custom via `AbstractEnveloperSerializer`
 - **Publish validation**: JetStream publish responses are parsed and validated
 - **Connection checks**: a lost connection is dialled again; `ping_after_idle` PINGs a connection that sat idle, or that an operation failed on, before reuse, and before the NAK or TERM of a failed delivery
+- **JetStream domains**: `jetstream_domain` (the JetStream of a leaf node's hub, `$JS.<domain>.API.`) or `jetstream_api_prefix` (another account's imported JetStream API), handed to the client's `jetStream()` in `connect()`; checked when built with the client's own `JetStreamApi::resolvePrefix()`
 - **Timeouts**: `connection_timeout` (the dial), `request_timeout` (replies from the server), `max_batch_timeout` (pulls)
 - **Duplicate protection**: the `deduplicate` option and `DeduplicationIdStamp`, sent as `Nats-Msg-Id`; with `reconnect: true`, `resend_on_reconnect` sends such a publish again on the recovered connection
 - **Keepalive**: `messenger:consume --keepalive`, an in-progress acknowledgement queued from the signal handler
@@ -151,8 +156,10 @@ composer nats:stop               # Stop NATS
   recovery until the test releases it rather than for a time, and keep a bound on a duration far from what it normally
   takes. `composer test:unit:paused`, in CI, fails a test that breaks this.
 - A pull's 503 has two causes: a missing consumer, and a server that is going away, which answers 503 for a consumer it has
-  already stopped: in the last moments of a graceful stop (NATS 2.15 takes about 10 ms for each durable consumer on a file
-  stream) and for the whole grace period of lame duck mode. After a 503 the transport asks the client why
+  already stopped, when it was released before nats-server 2.14.10 and 2.15.3: in the last moments of a graceful stop
+  (NATS 2.15 takes about 10 ms for each durable consumer on a file stream) and for the whole grace period of lame duck
+  mode. 2.14.10 and 2.15.3 close the client connections before they stop JetStream and give no such 503. After a 503
+  the transport asks the client why
   (`pullMetAServerGoingAway()`, the client's `diagnoseNoResponders()`, `^2.29`, #106): any answer keeps the 503's reading
   as a missing consumer, and `ServerGoingAway` (no answer, with the connection closed, being recovered or replaced, or in
   lame duck mode) is an empty batch. The server refuses the question of a user who may not ask for consumer info at once,

@@ -43,7 +43,8 @@ use IDCT\NatsMessenger\Serializer\IgbinarySerializer;
  *
  * Infrastructure:
  * - Docker Compose manages the NATS containers: plain (4222), TLS (4223), mTLS (4224), a server that drops
- *   idle clients (4225), one in operator mode (4229) and one with a token (4230).
+ *   idle clients (4225), one in operator mode (4229), one with a token (4230), and a leaf node without JetStream
+ *   (4231) with its hub, whose JetStream runs under the domain "hub" (4232).
  * - Connection helpers (`createNatsClient`, `createNatsTlsClient`, `createNatsMtlsClient`, and so on)
  *   route to the correct server based on the `$useTls`/`$useMtls`/... flags.
  *
@@ -59,6 +60,9 @@ class NatsSetupContext implements Context
 
     /** The token of the server in tests/nats/nats-token.conf, for the tests only. */
     private const TEST_TOKEN = 'test-only-token';
+
+    /** The functional app's signer that asks the scenario's signing service, by the id nonce_signer names it with. */
+    private const SIGNING_SERVICE_SIGNER = 'App\Auth\SigningServiceNonceSigner';
 
     private ?Process $natsProcess = null;
     private ?Process $setupProcess = null;
@@ -78,10 +82,16 @@ class NatsSetupContext implements Context
     private bool $useStaleServer = false;
     private bool $useJwtServer = false;
     private bool $useTokenServer = false;
+    /** Whether the scenario's transport is on the leaf node, whose streams live on the hub, where the checks look. */
+    private bool $useLeafNode = false;
     private ?Process $idleSendProcess = null;
     /** @var list<string> The variables of the commands' environment this scenario set. */
     private array $commandEnvironment = [];
     private ?string $seedFile = null;
+    /** The .creds file the scenario's transport reads (creds_file): a copy of one generate.sh wrote, which the scenario replaces. */
+    private ?string $credsFile = null;
+    /** The process that holds a seed and signs nonces for SigningServiceNonceSigner, while a scenario runs one. */
+    private ?Process $signingService = null;
     /** The connection that listens for the MSG_TERMINATED advisories of the transport's consumer, while it does. */
     private ?NatsClient $advisoryClient = null;
     private ?SubscriptionQueue $terminations = null;
@@ -1029,6 +1039,245 @@ class NatsSetupContext implements Context
         $state = ['ack pending' => $info['num_ack_pending'] ?? null, 'pending' => $info['num_pending'] ?? null];
         if ($state !== ['ack pending' => 0, 'pending' => 0]) {
             throw new \RuntimeException('Expected nothing left, got ' . json_encode($state));
+        }
+    }
+
+    /**
+     * A serializer whose decode() throws a plain \RuntimeException instead of a MessageDecodingFailedException
+     * (#126): App\Serializer\ErrorSerializer, which encodes through Symfony's PhpSerializer and always throws
+     * from decode(). Routes App\Async\TestMessage so "I send :count messages to the transport" can send through it.
+     */
+    #[Given('I have a messenger transport configured with retry handler :handler, an ack wait of 1 second and a serializer whose decode always fails')]
+    public function iHaveAMessengerTransportConfiguredWithRetryHandlerAnAckWaitOfOneSecondAndASerializerWhoseDecodeAlwaysFails(string $handler): void
+    {
+        $configContent = sprintf(
+            "framework:\n    messenger:\n        transports:\n            test_transport:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900&retry_handler=%s&ack_wait=1'\n                serializer: 'App\\Serializer\\ErrorSerializer'\n        routing:\n            'App\\Async\\TestMessage': test_transport\n",
+            $this->testStreamName,
+            $this->testSubject,
+            $handler
+        );
+
+        file_put_contents(__DIR__ . '/../../config/packages/test_messenger.yaml', $configContent);
+
+        $this->resetSymfonyCache();
+    }
+
+    /**
+     * As {@see iHaveAMessengerTransportConfiguredWithRetryHandlerAnAckWaitOfOneSecondAndASerializerWhoseDecodeAlwaysFails()},
+     * with max_deliver added, so NATS stops redelivering the message the serializer cannot decode (#126).
+     */
+    #[Given('I have a messenger transport configured with retry handler :handler, an ack wait of 1 second, max deliver of :maxDeliver and a serializer whose decode always fails')]
+    public function iHaveAMessengerTransportConfiguredWithRetryHandlerAnAckWaitOfOneSecondMaxDeliverAndASerializerWhoseDecodeAlwaysFails(string $handler, int $maxDeliver): void
+    {
+        $configContent = sprintf(
+            "framework:\n    messenger:\n        transports:\n            test_transport:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900&retry_handler=%s&ack_wait=1&max_deliver=%d'\n                serializer: 'App\\Serializer\\ErrorSerializer'\n        routing:\n            'App\\Async\\TestMessage': test_transport\n",
+            $this->testStreamName,
+            $this->testSubject,
+            $handler,
+            $maxDeliver
+        );
+
+        file_put_contents(__DIR__ . '/../../config/packages/test_messenger.yaml', $configContent);
+
+        $this->resetSymfonyCache();
+    }
+
+    /**
+     * Whether a custom serializer's decode() exception becomes a MessageDecodingFailedException before the
+     * transport sees it: the same discriminator
+     * {@see onlyAConsumerBeforeSymfonyMessenger81ShouldHaveStoppedOnTheDecodeError()} uses, since
+     * MessageDecodingFailedException::wrap() was added in Symfony Messenger 8.1.0, the release boundary of
+     * FrameworkBundle's SigningSerializer wrapper too: it puts that serializer around every transport serializer
+     * whenever a message type requires a signature, which turns any exception of decode() into a
+     * MessageDecodingFailedException before the transport sees it (#126).
+     */
+    private function messengerWrapsTheSerializersExceptionAsADecodingFailure(): bool
+    {
+        return (new \ReflectionClass(\Symfony\Component\Messenger\Exception\MessageDecodingFailedException::class))->hasMethod('wrap');
+    }
+
+    /**
+     * Both consumers {@see twoMessengerConsumersRunOneAfterTheOtherForSecondsEach()} met the serializer's exception
+     * as this Symfony Messenger release does (#126): from 8.1 on, through FrameworkBundle's SigningSerializer
+     * wrapper {@see messengerWrapsTheSerializersExceptionAsADecodingFailure()}, the first consumer settles it as a
+     * decoding failure and runs to its time limit, and the second, which never meets it (the message is already
+     * settled), does too. Before 8.1, nothing settles it, and both consumers stop on it.
+     */
+    #[Then('both consumers\' exit codes should match what this Symfony Messenger release does with the serializer\'s exception')]
+    public function bothConsumersExitCodesShouldMatchWhatThisSymfonyMessengerReleaseDoesWithTheSerializersException(): void
+    {
+        if (count($this->consumerRuns) !== 2) {
+            throw new \RuntimeException(sprintf('Expected two consumer runs, got %d', count($this->consumerRuns)));
+        }
+
+        if ($this->messengerWrapsTheSerializersExceptionAsADecodingFailure()) {
+            foreach ($this->consumerRuns as $i => $run) {
+                if ($run['exit code'] !== 0) {
+                    throw new \RuntimeException(sprintf(
+                        'Expected consumer %d to run to its time limit (Symfony Messenger 8.1 or later); it exited with %s: %s',
+                        $i + 1,
+                        var_export($run['exit code'], true),
+                        trim($run['error output']),
+                    ));
+                }
+            }
+            if (!str_contains($this->consumerRuns[0]['error output'], 'schema registry: connection refused')) {
+                throw new \RuntimeException('Expected the first consumer\'s error output to name the serializer\'s exception, got ' . trim($this->consumerRuns[0]['error output']));
+            }
+
+            return;
+        }
+
+        foreach ($this->consumerRuns as $i => $run) {
+            if ($run['exit code'] === 0 || !str_contains($run['error output'], 'schema registry: connection refused')) {
+                throw new \RuntimeException(sprintf(
+                    'Expected consumer %d to stop on the serializer\'s exception; it exited with %s: %s',
+                    $i + 1,
+                    var_export($run['exit code'], true),
+                    trim($run['error output']),
+                ));
+            }
+        }
+    }
+
+    /**
+     * The two consumers {@see twoMessengerConsumersRunOneAfterTheOtherForSecondsEach()} met the serializer's
+     * exception as this Symfony Messenger release does, with max_deliver: 1 (#126): from 8.1 on, through
+     * FrameworkBundle's SigningSerializer wrapper
+     * {@see messengerWrapsTheSerializersExceptionAsADecodingFailure()}, the first consumer settles it as a decoding
+     * failure with one delivery, and the second, which never meets it, runs to its time limit too. Before 8.1, the
+     * first stops on the exception and the second, finding nothing left to deliver once NATS stopped redelivering
+     * at max_deliver, runs to its time limit.
+     */
+    #[Then('the two consumers\' exit codes should match what this Symfony Messenger release does with the serializer\'s exception at max_deliver')]
+    public function theTwoConsumersExitCodesShouldMatchWhatThisSymfonyMessengerReleaseDoesWithTheSerializersExceptionAtMaxDeliver(): void
+    {
+        if (count($this->consumerRuns) !== 2) {
+            throw new \RuntimeException(sprintf('Expected two consumer runs, got %d', count($this->consumerRuns)));
+        }
+
+        [$first, $second] = $this->consumerRuns;
+
+        if ($this->messengerWrapsTheSerializersExceptionAsADecodingFailure()) {
+            foreach ([$first, $second] as $i => $run) {
+                if ($run['exit code'] !== 0) {
+                    throw new \RuntimeException(sprintf(
+                        'Expected consumer %d to run to its time limit (Symfony Messenger 8.1 or later); it exited with %s: %s',
+                        $i + 1,
+                        var_export($run['exit code'], true),
+                        trim($run['error output']),
+                    ));
+                }
+            }
+            if (!str_contains($first['error output'], 'schema registry: connection refused')) {
+                throw new \RuntimeException('Expected the first consumer\'s error output to name the serializer\'s exception, got ' . trim($first['error output']));
+            }
+
+            return;
+        }
+
+        if ($first['exit code'] === 0 || !str_contains($first['error output'], 'schema registry: connection refused')) {
+            throw new \RuntimeException(sprintf(
+                'Expected the first consumer to stop on the serializer\'s exception; it exited with %s: %s',
+                var_export($first['exit code'], true),
+                trim($first['error output']),
+            ));
+        }
+        if ($second['exit code'] !== 0) {
+            throw new \RuntimeException(sprintf('Expected the second consumer to run to its time limit; it exited with %s: %s', var_export($second['exit code'], true), trim($second['error output'])));
+        }
+    }
+
+    /**
+     * The transport's consumer settled the serializer's exception as this Symfony Messenger release settles it
+     * (#126): from 8.1 on, through FrameworkBundle's SigningSerializer wrapper
+     * {@see messengerWrapsTheSerializersExceptionAsADecodingFailure()}, it is a decoding failure, settled with one
+     * delivery, as {@see theMessageThatCouldNotBeDecodedShouldHaveBeenDeliveredOnceAndSettled()} asserts. Before
+     * 8.1, nothing settles it: the message is delivered twice, an ack_wait apart, with one redelivery and one
+     * pending acknowledgement.
+     */
+    #[Then('the message the serializer could not decode should have been delivered as this Symfony Messenger release delivers it')]
+    public function theMessageTheSerializerCouldNotDecodeShouldHaveBeenDeliveredAsThisSymfonyMessengerReleaseDeliversIt(): void
+    {
+        if ($this->messengerWrapsTheSerializersExceptionAsADecodingFailure()) {
+            $this->theMessageThatCouldNotBeDecodedShouldHaveBeenDeliveredOnceAndSettled();
+
+            return;
+        }
+
+        $client = $this->createAppropriateNatsClient();
+        try {
+            $info = $client->jetStream()->getConsumer($this->testStreamName, 'client')->await()->raw;
+        } finally {
+            $client->disconnect()->await();
+        }
+
+        $delivered = is_array($info['delivered'] ?? null) ? ($info['delivered']['consumer_seq'] ?? null) : null;
+        $state = [
+            'deliveries' => $delivered,
+            'redelivered' => $info['num_redelivered'] ?? null,
+            'ack pending' => $info['num_ack_pending'] ?? null,
+        ];
+        if ($state !== ['deliveries' => 2, 'redelivered' => 1, 'ack pending' => 1]) {
+            throw new \RuntimeException('Expected 2 deliveries, 1 redelivered and 1 pending acknowledgement, got ' . json_encode($state));
+        }
+    }
+
+    /**
+     * The transport's consumer published the advisories this Symfony Messenger release publishes for the
+     * serializer's exception (#126): from 8.1 on, through FrameworkBundle's SigningSerializer wrapper
+     * {@see messengerWrapsTheSerializersExceptionAsADecodingFailure()}, it is settled with one delivery, so the
+     * server published one MSG_TERMINATED and no MAX_DELIVERIES, whether max_deliver is set or not. Before 8.1,
+     * nothing settles it: without max_deliver the server published no advisory; with max_deliver it published one
+     * MAX_DELIVERIES once the delivery's ack_wait expired.
+     */
+    #[Then('the transport\'s consumer should have published the advisories this Symfony Messenger release publishes for the serializer\'s exception :withMaxDeliver max_deliver')]
+    public function theTransportsConsumerShouldHavePublishedTheAdvisoriesThisSymfonyMessengerReleasePublishesForTheSerializersException(string $withMaxDeliver): void
+    {
+        if ($this->messengerWrapsTheSerializersExceptionAsADecodingFailure()) {
+            $this->theTransportsConsumerShouldHavePublishedForStreamSequence('MSG_TERMINATED', 1);
+
+            return;
+        }
+
+        if ($withMaxDeliver === 'with') {
+            $this->theTransportsConsumerShouldHavePublishedForStreamSequence('MAX_DELIVERIES', 1);
+
+            return;
+        }
+
+        $this->theTransportsConsumerShouldHavePublishedNoAdvisory();
+    }
+
+    /**
+     * No NAK, TERM or MAX_DELIVERIES advisory of the transport's consumer, for
+     * {@see theTransportsConsumerShouldHavePublishedTheAdvisoriesThisSymfonyMessengerReleasePublishesForTheSerializersException()}:
+     * before Symfony Messenger 8.1, nothing settles the serializer's exception, so the server published none
+     * (#126).
+     */
+    private function theTransportsConsumerShouldHavePublishedNoAdvisory(): void
+    {
+        if ($this->advisoryClient === null || $this->consumerAdvisories === null) {
+            throw new \RuntimeException('Nothing listened for the advisories of the consumer');
+        }
+
+        $published = [];
+        try {
+            $this->consumerAdvisories->setTimeout(0.5);
+            while (($advisory = $this->consumerAdvisories->next()) !== null) {
+                $kind = explode('.', $advisory->subject)[4] ?? '';
+                if (in_array($kind, ['MSG_NAKED', 'MSG_TERMINATED', 'MAX_DELIVERIES'], true)) {
+                    $published[] = $kind;
+                }
+            }
+        } finally {
+            $this->advisoryClient->disconnect()->await();
+            $this->advisoryClient = null;
+            $this->consumerAdvisories = null;
+        }
+
+        if ($published !== []) {
+            throw new \RuntimeException('Expected no NAK, TERM or MAX_DELIVERIES advisory, got ' . json_encode($published));
         }
     }
 
@@ -2064,6 +2313,71 @@ class NatsSetupContext implements Context
     }
 
     /**
+     * A second process that holds the seed of a user of the test credentials and signs the nonces it is sent
+     * (examples/_signing-service.php). The commands of the scenario find it through NATS_TEST_SIGNING_SERVICE, and the
+     * functional app's SigningServiceNonceSigner asks it, so that they never have the seed.
+     */
+    #[Given('a signing service holds the seed of :user')]
+    public function aSigningServiceHoldsTheSeedOf(string $user): void
+    {
+        $process = new Process([PHP_BINARY, __DIR__ . '/../../../../examples/_signing-service.php']);
+        $process->setInput($this->credentials()[$user]['seed']);
+        $process->setTimeout(null);
+        $process->start();
+
+        $port = null;
+        $process->waitUntil(static function (string $type, string $output) use (&$port): bool {
+            if (preg_match('/listening on (\d+)/', $output, $match) === 1) {
+                $port = $match[1];
+
+                return true;
+            }
+
+            return false;
+        });
+        if ($port === null) {
+            throw new \RuntimeException('The signing service did not start: ' . $process->getErrorOutput());
+        }
+
+        $this->signingService = $process;
+        $this->setCommandEnvironment('NATS_TEST_SIGNING_SERVICE', 'tcp://127.0.0.1:' . $port);
+    }
+
+    /**
+     * No seed anywhere in the configuration: nonce_signer names the functional app's signer, which asks the signing
+     * service, and nkey names the user the server checks its signature against.
+     */
+    #[Given('I have a messenger transport configured with the signing service and the public key of :user')]
+    public function iHaveAMessengerTransportConfiguredWithTheSigningServiceAndThePublicKeyOf(string $user): void
+    {
+        $this->writeTransportThatLogsInWith(4222, ['nonce_signer' => self::SIGNING_SERVICE_SIGNER, 'nkey' => $this->credentials()[$user]['public']]);
+    }
+
+    #[Given('I have a messenger transport configured with the signing service and no NKey or JWT')]
+    public function iHaveAMessengerTransportConfiguredWithTheSigningServiceAndNoNkeyOrJwt(): void
+    {
+        $this->writeTransportThatLogsInWith(4222, ['nonce_signer' => self::SIGNING_SERVICE_SIGNER]);
+    }
+
+    #[Given('I have a messenger transport configured with the signing service next to a password')]
+    public function iHaveAMessengerTransportConfiguredWithTheSigningServiceNextToAPassword(): void
+    {
+        $this->writeTransportThatLogsInWith(4222, [
+            'nonce_signer' => self::SIGNING_SERVICE_SIGNER,
+            'nkey' => $this->credentials()['nkey_user']['public'],
+            'username' => 'admin',
+            'password' => 'password',
+        ]);
+    }
+
+    #[Given('I have a messenger transport configured with the signing service next to an NKey seed')]
+    public function iHaveAMessengerTransportConfiguredWithTheSigningServiceNextToAnNkeySeed(): void
+    {
+        $user = $this->credentials()['nkey_user'];
+        $this->writeTransportThatLogsInWith(4222, ['nonce_signer' => self::SIGNING_SERVICE_SIGNER, 'nkey' => $user['public'], 'nkey_seed' => $user['seed']]);
+    }
+
+    /**
      * Whatever the command printed, no seed of the test credentials may be in it. A mistyped seed shares its start with
      * the real one, and the console wraps a long line at any character, so this looks for that start without whitespace.
      */
@@ -2518,6 +2832,15 @@ class NatsSetupContext implements Context
     }
 
     /**
+     * The JWT and a signer, with no seed and no nkey: the signing service signs the nonce with the JWT's user's seed.
+     */
+    #[Given('I have a messenger transport on that server with the user\'s JWT and the signing service')]
+    public function iHaveAMessengerTransportOnThatServerWithTheUsersJwtAndTheSigningService(): void
+    {
+        $this->writeTransportThatLogsInWith(4229, ['jwt' => $this->credentials()['jwt_user']['jwt'], 'nonce_signer' => self::SIGNING_SERVICE_SIGNER]);
+    }
+
+    /**
      * The form the README's configuration shows.
      */
     #[Given('I have a messenger transport on that server with the user\'s JWT and seed read from the environment')]
@@ -2603,6 +2926,129 @@ class NatsSetupContext implements Context
     }
 
     /**
+     * The README's creds_file form, with a copy of the user's file that generate.sh wrote (nsc's own output), which the
+     * scenario may replace as a rotation does.
+     */
+    #[Given('I have a messenger transport on that server with the user\'s .creds file')]
+    public function iHaveAMessengerTransportOnThatServerWithTheUsersCredsFile(): void
+    {
+        $this->writeTransportThatLogsInWith(4229, ['creds_file' => $this->credsFileOf('test-user')]);
+    }
+
+    #[Given('I have a messenger transport on that server with the user\'s .creds file and reconnect enabled')]
+    public function iHaveAMessengerTransportOnThatServerWithTheUsersCredsFileAndReconnectEnabled(): void
+    {
+        $this->writeTransportThatLogsInWith(
+            4229,
+            ['creds_file' => $this->credsFileOf('test-user'), 'reconnect' => 'true', 'max_reconnect_attempts' => '30']
+        );
+    }
+
+    /**
+     * The file holds the whole login, so a jwt next to it is refused when the transport is built.
+     */
+    #[Given('I have a messenger transport on that server with the user\'s .creds file and its JWT in the jwt option')]
+    public function iHaveAMessengerTransportOnThatServerWithTheUsersCredsFileAndItsJwtInTheJwtOption(): void
+    {
+        $this->writeTransportThatLogsInWith(4229, ['creds_file' => $this->credsFileOf('test-user'), 'jwt' => $this->credentials()['jwt_user']['jwt']]);
+    }
+
+    #[Given('I have a messenger transport on that server with a .creds file that does not exist')]
+    public function iHaveAMessengerTransportOnThatServerWithACredsFileThatDoesNotExist(): void
+    {
+        $this->credsFile = sys_get_temp_dir() . '/nats-messenger-missing-' . bin2hex(random_bytes(4)) . '.creds';
+        $this->writeTransportThatLogsInWith(4229, ['creds_file' => $this->credsFile]);
+    }
+
+    /**
+     * Stops the server in operator mode, replaces the transport's .creds file while the server is down, as a rotation
+     * would, and starts the server again. A worker that runs through this keeps one process across two connections, so
+     * its second login shows that the transport reads the file on every connect and not once when it was built.
+     */
+    #[When('I restart the NATS server, replacing the .creds file with the bearer user\'s while it is down')]
+    public function iRestartTheNatsServerReplacingTheCredsFileWithTheBearerUsersWhileItIsDown(): void
+    {
+        $this->restartTheServerInOperatorModeReplacingTheCredsFileWith('bearer-user');
+    }
+
+    #[When('I restart the NATS server, replacing the .creds file with the expired user\'s while it is down')]
+    public function iRestartTheNatsServerReplacingTheCredsFileWithTheExpiredUsersWhileItIsDown(): void
+    {
+        $this->restartTheServerInOperatorModeReplacingTheCredsFileWith('expired-user');
+    }
+
+    private function restartTheServerInOperatorModeReplacingTheCredsFileWith(string $user): void
+    {
+        if ($this->credsFile === null) {
+            throw new \RuntimeException('The transport has no .creds file');
+        }
+
+        $this->runDocker(['docker', 'stop', 'nats_test_jwt']);
+        $next = $this->credsFile . '.next';
+        if (!copy($this->generatedCredsFile($user), $next) || !rename($next, $this->credsFile)) {
+            throw new \RuntimeException('Cannot replace ' . $this->credsFile);
+        }
+        $this->runDocker(['docker', 'start', 'nats_test_jwt']);
+
+        $this->waitUntilTheNatsServerAnswersAgain();
+    }
+
+    /**
+     * The worker started earlier stops on its own, and says what the server refused: the file it read for its new
+     * connection holds a JWT that has expired.
+     */
+    #[Then('the consumer should stop with the server\'s authorization error')]
+    public function theConsumerShouldStopWithTheServersAuthorizationError(): void
+    {
+        if (!$this->consumerProcess) {
+            throw new \RuntimeException('Consumer process not started');
+        }
+
+        $deadline = microtime(true) + 90;
+        while ($this->consumerProcess->isRunning()) {
+            if (microtime(true) > $deadline) {
+                $this->consumerProcess->stop(5);
+                throw new \RuntimeException("The consumer did not stop.\nError output: " . $this->consumerProcess->getErrorOutput());
+            }
+            usleep(200000);
+        }
+
+        $this->assertCommandFailedSaying($this->consumerProcess, 'Authorization Violation');
+    }
+
+    /** A copy of the .creds file of $user that generate.sh wrote, for this scenario's transport to read. */
+    private function credsFileOf(string $user): string
+    {
+        $this->credsFile = (string) tempnam(sys_get_temp_dir(), 'nats-messenger-creds-');
+        if (!copy($this->generatedCredsFile($user), $this->credsFile)) {
+            throw new \RuntimeException('Cannot copy the .creds file of ' . $user);
+        }
+
+        return $this->credsFile;
+    }
+
+    private function generatedCredsFile(string $user): string
+    {
+        $file = __DIR__ . '/../../../nats/auth/' . $user . '.creds';
+        if (!is_file($file)) {
+            throw new \RuntimeException('No .creds file of ' . $user . ': run composer nats:start, which generates it (tests/nats/auth/README.md)');
+        }
+
+        return $file;
+    }
+
+    /** @param list<string> $command */
+    private function runDocker(array $command): void
+    {
+        $process = new Process($command);
+        $process->setTimeout(90);
+        $process->run();
+        if (!$process->isSuccessful()) {
+            throw new \RuntimeException(sprintf('%s failed: %s', implode(' ', $command), $process->getErrorOutput()));
+        }
+    }
+
+    /**
      * The test server whose clients log in with a token (tests/nats/nats-token.conf), on port 4230.
      */
     #[Given('the NATS server that logs clients in with a token is running')]
@@ -2635,6 +3081,34 @@ class NatsSetupContext implements Context
     public function theSetupShouldFailWithTheServersAuthorizationError(): void
     {
         $this->assertCommandFailedSaying($this->setupProcess, 'Authorization Violation');
+    }
+
+    /**
+     * The hub whose JetStream runs under the domain "hub" (tests/nats/nats-hub.conf, port 4232) and its leaf node
+     * without JetStream (tests/nats/nats-leaf.conf, port 4231). An open port of the leaf node is not enough: it listens
+     * before its link to the hub is up, so this waits until a client on the leaf node reaches the hub's JetStream.
+     */
+    #[Given('the NATS hub with a JetStream domain and its leaf node are running')]
+    public function theNatsHubWithAJetStreamDomainAndItsLeafNodeAreRunning(): void
+    {
+        $this->shouldNatsBeRunning = true;
+        $this->useLeafNode = true;
+
+        $this->startNatsServer();
+        $this->waitForTestServer('nats-hub', 4232, $this->createNatsHubClient(...));
+        $this->waitForTestServer('nats-leaf', 4231, $this->createNatsLeafClient(...), 'hub');
+    }
+
+    #[Given('I have a messenger transport on the leaf node with the hub\'s JetStream domain')]
+    public function iHaveAMessengerTransportOnTheLeafNodeWithTheHubsJetStreamDomain(): void
+    {
+        $this->writeTransportThatLogsInWith(4231, ['jetstream_domain' => 'hub']);
+    }
+
+    #[Given('I have a messenger transport on the leaf node without a JetStream domain')]
+    public function iHaveAMessengerTransportOnTheLeafNodeWithoutAJetStreamDomain(): void
+    {
+        $this->writeTransportThatLogsInWith(4231, []);
     }
 
     #[Given('I have a messenger transport on that server with ping_after_idle of :seconds second')]
@@ -2701,7 +3175,9 @@ class NatsSetupContext implements Context
      * As above, with request_timeout at the given number of seconds. The lame duck scenario sets it below the 10 s for
      * which the main test server keeps its connections in lame duck mode (lame_duck_grace_period in nats.conf): a
      * question about a pull's 503 that the transport waited out would then end before the server closes the connection,
-     * and the worker with it, so the scenario fails on a transport that does not know lame duck mode (#106).
+     * and the worker with it, so the scenario fails on a transport that does not know lame duck mode (#106). Only a
+     * server released before nats-server 2.14.10 and 2.15.3 gives that 503: those two keep JetStream running in lame
+     * duck mode until they close the connections.
      */
     #[Given('I have a messenger transport configured with reconnect enabled and a request timeout of :seconds seconds')]
     public function iHaveAMessengerTransportConfiguredWithReconnectEnabledAndARequestTimeout(int $seconds): void
@@ -2744,12 +3220,13 @@ class NatsSetupContext implements Context
      * the console command takes longer to boot than the restart takes to begin, which is what CI's logs showed.
      *
      * It no longer pauses after the connection (#106). With the one consumer these scenarios have, a graceful stop of
-     * NATS 2.15 leaves about 10 ms, some 50 ms after the signal, in which the server has stopped the consumer and the
-     * connection is still open, and a pull written then gets 503. A worker whose pull ended less than --sleep before the
-     * signal waits out the rest and can pull right then, which CI's docker is fast enough for. That 503 used to read as
-     * a missing consumer and end the worker, and a pause of 300 ms kept these scenarios out of it; the transport now asks
-     * for the consumer after a 503 and reads the pull as empty when the server going away leaves the question unanswered,
-     * so the scenarios run into it as a worker would.
+     * NATS 2.15 before 2.15.3 leaves about 10 ms, some 50 ms after the signal, in which the server has stopped the
+     * consumer and the connection is still open, and a pull written then gets 503. A worker whose pull ended less than
+     * --sleep before the signal waits out the rest and can pull right then, which CI's docker is fast enough for. That
+     * 503 used to read as a missing consumer and end the worker, and a pause of 300 ms kept these scenarios out of it;
+     * the transport now asks for the consumer after a 503 and reads the pull as empty when the server going away leaves
+     * the question unanswered, so the scenarios run into it as a worker would. nats-server 2.14.10 and 2.15.3 close the
+     * client connections before they stop JetStream and leave no such moment.
      */
     #[When('I start a messenger consumer expecting :count messages')]
     public function iStartAMessengerConsumerExpectingMessages(int $count): void
@@ -2804,11 +3281,12 @@ class NatsSetupContext implements Context
 
     /**
      * Puts the main test server into lame duck mode (SIGUSR2) and returns once it is back. In lame duck mode nats-server
-     * stops JetStream at once, keeps the client connections for its grace period (10 s in nats.conf), closes them over
-     * the rest of its lame_duck_duration (30 s, the least it accepts) and exits; docker starts it again (restart:
-     * always), which raises the container's restart count. A pull written meanwhile gets 503 on a connection that stays
-     * open (#106). The signal goes to the server from inside the container: `docker kill`, whatever the signal, marks
-     * the container as stopped by hand, and docker then leaves it stopped once it exits.
+     * keeps the client connections for its grace period (10 s in nats.conf), closes them over the rest of its
+     * lame_duck_duration (30 s, the least it accepts) and exits; docker starts it again (restart: always), which raises
+     * the container's restart count. A server released before 2.14.10 and 2.15.3 stops JetStream at once, so a pull
+     * written meanwhile gets 503 on a connection that stays open (#106); 2.14.10 and 2.15.3 keep JetStream running
+     * until they close the connections. The signal goes to the server from inside the container: `docker kill`,
+     * whatever the signal, marks the container as stopped by hand, and docker then leaves it stopped once it exits.
      */
     #[When('the NATS server leaves in lame duck mode and starts again')]
     public function theNatsServerLeavesInLameDuckModeAndStartsAgain(): void
@@ -2996,6 +3474,16 @@ class NatsSetupContext implements Context
             $this->seedFile = null;
         }
 
+        if ($this->credsFile !== null) {
+            @unlink($this->credsFile);
+            $this->credsFile = null;
+        }
+
+        if ($this->signingService !== null) {
+            $this->signingService->stop(0);
+            $this->signingService = null;
+        }
+
         // Remove temporary config file and clear cache
         $configFile = __DIR__ . '/../../config/packages/test_messenger.yaml';
         if (file_exists($configFile)) {
@@ -3012,6 +3500,7 @@ class NatsSetupContext implements Context
         $this->useStaleServer = false;
         $this->useJwtServer = false;
         $this->useTokenServer = false;
+        $this->useLeafNode = false;
         $this->idleSendProcess = null;
         $this->testStreamName = 'stream';
         $this->testSubject = 'test.messages';
@@ -3299,13 +3788,32 @@ class NatsSetupContext implements Context
         return $client;
     }
 
+    /** A client on the hub of the leaf node, whose JetStream it reaches without a domain, as its own. */
+    private function createNatsHubClient(): NatsClient
+    {
+        $client = new NatsClient(new NatsOptions(servers: ['nats://127.0.0.1:4232'], connectTimeoutMs: 5000));
+        $client->connect()->await();
+
+        return $client;
+    }
+
+    /** A client on the leaf node, which reaches the hub's JetStream only with the domain, jetStream(domain: 'hub'). */
+    private function createNatsLeafClient(): NatsClient
+    {
+        $client = new NatsClient(new NatsOptions(servers: ['nats://127.0.0.1:4231'], connectTimeoutMs: 5000));
+        $client->connect()->await();
+
+        return $client;
+    }
+
     /**
-     * Waits until a test server of its own answers JetStream requests. On a stack started before that server was
-     * added, port 4222 is up, so startNatsServer() returned at once, and this port is closed: starts that one service.
+     * Waits until a test server of its own answers JetStream requests, under $domain when one is given. On a stack started
+     * before that server was added, port 4222 is up, so startNatsServer() returned at once, and this port is closed:
+     * starts that one service.
      *
      * @param \Closure(): NatsClient $createClient
      */
-    private function waitForTestServer(string $service, int $port, \Closure $createClient): void
+    private function waitForTestServer(string $service, int $port, \Closure $createClient, ?string $domain = null): void
     {
         $socket = @fsockopen('127.0.0.1', $port, $errno, $errstr, 2);
         if ($socket === false) {
@@ -3317,7 +3825,7 @@ class NatsSetupContext implements Context
         $deadline = microtime(true) + 60;
         while (true) {
             try {
-                $createClient()->jetStream()->accountInfo()->await();
+                $createClient()->jetStream(domain: $domain)->accountInfo()->await();
 
                 return;
             } catch (\Throwable $e) {
@@ -3403,6 +3911,9 @@ class NatsSetupContext implements Context
         }
         if ($this->useTokenServer) {
             return $this->createNatsTokenClient();
+        }
+        if ($this->useLeafNode) {
+            return $this->createNatsHubClient();
         }
         if ($this->useMtls) {
             return $this->createNatsMtlsClient();
@@ -3638,7 +4149,7 @@ class NatsSetupContext implements Context
 
     /**
      * The consumer ran until its message limit and exited with code 0: no read of the consumer info, unanswered or
-     * refused, left the send of a retry and stopped it, as a read that got no answer did up to 5.10.1.
+     * refused, left the send of a retry and stopped it, as a read that got no answer did up to 5.11.0.
      */
     #[Then('the consumer should have run to its limit, not stopped by a consumer info read')]
     public function theConsumerShouldHaveRunToItsLimitNotStoppedByAConsumerInfoRead(): void

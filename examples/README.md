@@ -10,10 +10,11 @@ behaviour still works. In an application the same DSN and options go under `fram
 | `duplicate-protection.php` | `DeduplicationIdStamp` and `deduplicate: true`: a message sent again is stored once, Symfony's retry is not |
 | `nats-retry.php` | `retry_handler: nats` under Symfony's Worker with FrameworkBundle's default retry strategy: a handler that fails once runs again when NATS redelivers the message, `nak_delay` later, and Symfony's retry is not published; the transport warns once that Symfony's retry strategy is on, and names `retry_via: nak`; a message that cannot be decoded is TERMed, as Symfony's own transports settle it: on Symfony Messenger 8.1 and later the worker fails it once as the decoding failure, before 8.1 the transport TERMs it and the decode error stops the first worker; an unrecoverable failure runs once |
 | `nats-retry-several-handlers.php` | `retry_handler: nats` under Symfony's Worker with its error-details and retry listeners and `AddUnrecoverableFailureStampListener`, over a message with two handlers, one failing for good and the other once: with `max_retries` 0 and 3, in either order of the handlers, JetStream publishes MSG_NAKED for the first delivery and MSG_TERMINATED for the second, where the unrecoverable failure is left alone, and each handler runs twice, while Symfony asks for a retry of the mix with `max_retries` 3 only (`willRetry()`); two handlers failing for good are TERMed at the first delivery |
+| `serializer-exception.php` | a serializer whose `decode()` throws something other than a `MessageDecodingFailedException`, as a schema registry being away would: without `max_deliver`, two `get()` calls an `ack_wait` apart both throw it, with the delivery still pending acknowledgement and the stream holding its 1 message; with `max_deliver: 2`, `get()` in a loop throws it twice and then returns nothing, with one `MAX_DELIVERIES` advisory for the delivery, nothing pending, and the stream keeping the message |
 | `retry-via-nak.php` | `retry_via: nak` under Symfony's Worker with its retry and failure-transport listeners: a message that keeps failing is retried through NAKs with the strategy's delays (0.2, 0.4 and 0.5 s) at retry counts 0 to 3, then TERMed with one copy in the failure transport; one that fails once is handled on its retry; a `RecoverableMessageHandlingException`'s own delay replaces the strategy's; an unrecoverable failure runs once; a retry without a delay is a plain NAK |
 | `retry-via-nak-edge-cases.php` | `retry_via: nak` at its edges: a delivery nobody settled counts as a retry; a message that cannot be decoded goes to the worker as the decoding failure on Symfony Messenger 8.1 and later, through the retry strategy or once as unrecoverable, and before 8.1 is TERMed at once, with `get()` throwing the decode error; the `reject()` of Messenger 7.4.21, 8.1.9 and earlier is NAKed as the `ack()` of later releases is; a message published with a retry count keeps it; the builder refuses `retry_via` in nats mode, and `nak_delay` and `backoff` with `nak`; a consumer whose `max_deliver` the option does not say decides the last delivery |
 | `retry-via-nak-past-max-deliver.php` | `retry_via: nak` with `max_deliver: 2`: the retry of the last delivery `max_deliver` allows goes out as a copy, so a message that keeps failing still runs `max_retries` + 1 times and reaches the failure transport, and one whose handler throws a `RecoverableMessageHandlingException` until its fifth run is handled |
-| `retry-via-nak-consumer-info.php` | `retry_via: nak` with `max_deliver: 2`, `request_timeout: 1` and `max_retries` 3, under Symfony's Worker, with a consumer that cannot be read: behind a proxy that drops every consumer info request (`tests/nats/consumer-info-proxy.php`), a message that keeps failing runs 4 times and reaches the failure transport with one warning that the option decided, and with `batching: 3` the two messages behind it in the batch are handled; as a user who may not ask for consumer info the same, with the warning that names the permission. Up to 5.10.1 the first two stopped the worker on a `TimeoutException` |
+| `retry-via-nak-consumer-info.php` | `retry_via: nak` with `max_deliver: 2`, `request_timeout: 1` and `max_retries` 3, under Symfony's Worker, with a consumer that cannot be read: behind a proxy that drops every consumer info request (`tests/nats/consumer-info-proxy.php`), a message that keeps failing runs 4 times and reaches the failure transport with one warning that the option decided, and with `batching: 3` the two messages behind it in the batch are handled; as a user who may not ask for consumer info the same, with the warning that names the permission. Up to 5.11.0 the first two stopped the worker on a `TimeoutException` |
 | `retry-via-nak-server-behaviour.php` | what the server does with a NAK retry it holds: a delay too long for it is cut and the message held, a retry that waits longer than `stream_max_age` loses its message, and a consumer's `backoff` adds `backoff[n] - backoff[0]` to each retry |
 | `retry-via-nak-across-a-restart.php` | a NAK retry that waits while the server restarts is still redelivered, once, up to a second early (needs docker) |
 | `retry-via-copy-or-nak.php` | the same failure under `retry_via: copy` and `nak`: what a second consumer on the subject receives and the stream stores, what a waiting retry holds back with `max_ack_pending: 1`, and how long a 0.3 s retry waits, with `scheduled_messages` as well on NATS 2.12 and later |
@@ -24,8 +25,11 @@ behaviour still works. In an application the same DSN and options go under `fram
 | `keepalive.php` | `keepalive()` from a SIGALRM handler, as `messenger:consume --keepalive` calls it (needs pcntl) |
 | `connection-checks.php` | `ping_after_idle`, and a new dial once the connection is gone |
 | `jwt-login.php` | `jwt` with `nkey_seed` logs in as a user of a server in operator mode, for `setup()`, sending and receiving; the JWT with another user's seed and an expired JWT are refused by the server, and the JWT alone or a seed in the `jwt` option when the transport is built |
+| `creds-login.php` | `creds_file` logs in from a user's `.creds` file on the same server, for `setup()`, sending and receiving; one transport then logs in as another user once that user's file replaced the first and the transport closed, and is refused by the server once an expired user's file is in its place, as the file is read on every connect; `creds_file` next to a `jwt` and a missing file are refused when the transport is built |
 | `nkey-login.php` | `nkey_seed` alone logs in as a user the server knows by its public key, for `setup()`, sending and receiving; a seed the server does not know is refused by the server, and the public key alone or a seed next to a password when the transport is built |
+| `external-signer.php` | `nonce_signer` with `nkey`: a signer that asks another process, which holds the seed, logs in as a user the server knows by its public key, for `setup()`, sending and receiving; a signing process with another user's seed is refused by the server, and a signer with neither `nkey` nor `jwt` or next to a seed when the transport is built |
 | `token-login.php` | `token` logs in to a server whose clients share one token, for `setup()`, sending and receiving; a wrong token is refused |
+| `leaf-node.php` | `jetstream_domain: hub` on a leaf node without JetStream: `setup()`, sending, the queue depth, receiving and acknowledging through the hub's JetStream, with the stream on the hub; without the option `setup()` meets no JetStream responder |
 | `reconnect.php` | `reconnect: true`: a worker polls through a restart of its server, the pull in flight ends empty (`409 Server Shutdown`), `auto_setup` recreates the memory stream the restart lost, and the client logs through the transport's logger (needs docker) |
 | `cluster-failover.php` | `reconnect: true` on a cluster: the server a worker is connected to stops, the client fails over to a server it learned from the cluster, and the worker receives everything (needs the cluster and docker) |
 | `handler-failing-during-failover.php` | both retry modes with `reconnect: true` on a cluster, under Symfony's Worker and retry listener: the handler stops the worker's server and fails, and the worker carries on through another server. In symfony mode Symfony's retry copy is stored there and handled at once; in nats mode the NAK reaches the cluster and the message comes back `nak_delay` later (needs the cluster and docker) |
@@ -41,21 +45,27 @@ php examples/keepalive.php          # or one at a time
 
 `NATS_DSN` points the single-server examples at another server, as `nats-jetstream://[user:password@]host:port`.
 Each example works on a stream of its own and deletes it when done. `_bootstrap.php` holds what they share, and
-`_retry_via.php` what the `retry-via-*` examples and `nats-retry-backoff.php` share (Symfony's Worker with its retry and
-failure-transport listeners); neither is an example.
+`_retry_via.php` what the examples that wire Symfony's retry listener share (Symfony's Worker with its retry and
+failure-transport listeners), and `_signing-service.php` is the process that holds the seed for `external-signer.php`;
+none is an example.
 
 ## The login examples
 
-A login example needs a server that knows the credentials it shows, so `NATS_DSN` does not move it:
+A login example needs a server that knows the credentials it shows, and `leaf-node.php` a leaf node and its hub, so
+`NATS_DSN` does not move them:
 
 | Example | Test server (and container) | Port |
 |---|---|---|
 | `nkey-login.php` | `nats_test` (`tests/nats/nats.conf`) | 4222 |
+| `external-signer.php` | `nats_test` (`tests/nats/nats.conf`) | 4222 |
 | `jwt-login.php` | `nats_test_jwt` (`tests/nats/nats-jwt.conf`, in operator mode) | 4229 |
+| `creds-login.php` | `nats_test_jwt` (`tests/nats/nats-jwt.conf`, in operator mode) | 4229 |
 | `token-login.php` | `nats_test_token` (`tests/nats/nats-token.conf`) | 4230 |
+| `leaf-node.php` | `nats_test_leaf` (`tests/nats/nats-leaf.conf`, without JetStream), and its hub `nats_test_hub` (`tests/nats/nats-hub.conf`, JetStream under the domain `hub`) | 4231, 4232 |
 
-Each prints `SKIP` when its server is not running. `nkey-login.php` also prints `SKIP` when `NATS_DSN` is set, since it
-shares port 4222 with the server `NATS_DSN` replaces. `jwt-login.php` and `nkey-login.php` print `SKIP` as well when the
+Each prints `SKIP` when its server is not running. `nkey-login.php` and `external-signer.php` also print `SKIP` when
+`NATS_DSN` is set, since they share port 4222 with the server `NATS_DSN` replaces. `jwt-login.php`, `creds-login.php`,
+`nkey-login.php` and `external-signer.php` print `SKIP` as well when the
 credentials are missing, which `composer nats:start` generates (`tests/nats/auth/README.md`). `EXAMPLES_STRICT=1` fails
 the run on any of these skips, as it does for the others.
 

@@ -6,7 +6,7 @@
  * warning, and the worker carries on (#127).
  *
  * The transport asks the consumer for its own `max_deliver` at the first retry that needs it, since the retry of the
- * last delivery `max_deliver` allows has to go out as a copy: NATS redelivers nothing after that delivery. Up to 5.10.1
+ * last delivery `max_deliver` allows has to go out as a copy: NATS redelivers nothing after that delivery. Up to 5.11.0
  * a read that got no answer within `request_timeout`, or that failed on the connection, made the send of the retry
  * fail, which stopped the worker, and that last delivery was lost with no failure-transport copy.
  *
@@ -15,9 +15,9 @@
  *
  * 1. Behind a proxy that drops every consumer info request (tests/nats/consumer-info-proxy.php): a message that keeps
  *    failing runs 4 times, at retry counts 0 to 3, and reaches the failure transport, with one warning that the
- *    consumer could not be read. Up to 5.10.1 the worker stopped on a TimeoutException at the first retry.
+ *    consumer could not be read. Up to 5.11.0 the worker stopped on a TimeoutException at the first retry.
  * 2. The same with `batching: 3`, the failing message first and two that succeed behind it in the batch: both are
- *    handled. Up to 5.10.1 each stop cost them a delivery without a handler run, and `max_deliver` ended them.
+ *    handled. Up to 5.11.0 each stop cost them a delivery without a handler run, and `max_deliver` ended them.
  * 3. As a user of the test server who may not ask for consumer info: the server refuses the read at once, the
  *    message runs 4 times and reaches the failure transport, and the warning names the permission to give.
  *

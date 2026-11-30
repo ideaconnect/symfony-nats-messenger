@@ -2,7 +2,7 @@ Feature: Symfony's retries through NAKs when the consumer info cannot be read (r
   With retry_via=nak the transport reads the consumer's own max_deliver at the first retry that needs it, since the
   retry of the last delivery max_deliver allows has to go out as a copy: NATS redelivers nothing after that delivery.
   When the read gets no answer within request_timeout, or the server refuses it because the user may not ask for
-  consumer info, the max_deliver option decides that retry, with one warning, and the worker carries on. Up to 5.10.1
+  consumer info, the max_deliver option decides that retry, with one warning, and the worker carries on. Up to 5.11.0
   a read that got no answer made the send of the retry fail and stopped the worker, and the message was lost with
   no failure-transport copy (#127).
 
