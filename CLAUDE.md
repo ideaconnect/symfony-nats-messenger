@@ -8,7 +8,7 @@ for Claude Code. For architecture see [STRUCTURE.md](STRUCTURE.md); for human on
 
 A Symfony Messenger **transport** for NATS JetStream. It implements `TransportInterface`,
 `MessageCountAwareInterface`, and `SetupableTransportInterface`, bridging Symfony's message bus to
-NATS via the async `idct/php-nats-jetstream-client` (`^2.34.0`, amphp-based). It ships
+NATS via the async `idct/php-nats-jetstream-client` (`^2.36.1`, amphp-based). It ships
 `IDCTNatsMessengerBundle` (auto-enabled by Flex), which registers the transport factory
 and the igbinary serializer so projects need no manual wiring.
 
@@ -169,6 +169,18 @@ composer nats:stop               # stop NATS
   `SubscriptionLimitException` (client `^2.27`) becomes Symfony's `TransportException` naming the stream, consumer
   and limit, in `fetchBatchMessages()`. The next operation still PINGs first: the server sends the same error when
   an account's limit is lowered and then closes the connection, so the error does not prove the connection is alive.
+- **A pull refused for lack of permission throws `TransportException` (#130).** A user who may not publish to
+  `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` gets each pull refused with a permissions violation, the connection
+  kept open. The `fetchBatch()` of client 2.36.1 and later throws `PermissionViolationException` for it as soon as it
+  reads the refusal; before, it ended the pull as the 408 of an empty one, and `get()` returned nothing for ever.
+  2.36.1 does not fail a pull that has received a message (it goes on to its usual end, and the next pull fails), nor
+  see a refusal whose subject it cannot match to the pull's (a mapped subject, a name written with `\u` escapes:
+  ideaconnect/php-nats-jetstream-client#259). `fetchBatchMessages()` turns it into a `TransportException` naming the
+  stream, the consumer and `getSubject()`. It adds no check of its own: `awaitOnConnection()` rethrows the exception
+  before it sets `checkBeforeNextUse`, so the next operation is subject only to the usual `ping_after_idle` check.
+  The test server's user `nopull` (`tests/nats/nats.conf`) may do everything but pull from a consumer named `worker`;
+  its user `failure` may only publish to `fail.messages` and subscribe to `_INBOX.>` (a failure transport's own
+  credentials, `nats_term.feature`).
 - **`setup()` create-then-update.** On a stream conflict it reads the live config, **merges** subjects,
   preserves server fields, and updates - it never blindly overwrites an existing stream.
 - **Retry strategy:** `retry_handler=symfony` (default) → TERM (Symfony's failure transport retries);
@@ -186,6 +198,13 @@ composer nats:stop               # stop NATS
   adds `numDelivered - 1` to the retry count a message carries. With `nak` the builder refuses a positive
   `nak_delay` and `backoff`, and in nats mode it refuses any `retry_via`. See
   [docs/symfony_retry_via.md](docs/symfony_retry_via.md).
+- **`retry_via: nak` follows the consumer's own `max_deliver` (5.9.1).** The last delivery, whose retry goes out as a
+  copy, is the last one the limit the server enforces allows, not the option's: another configuration's `setup()`, or
+  an option raised without one, leaves the two apart. `consumersMaxDeliver()` asks for the consumer at the first retry
+  that needs it and again once the answer is a minute old (`CONSUMER_MAX_DELIVER_TTL`), follows a limit that is not
+  the option's and logs that once. For a user who may not ask for consumer info the last value read, or the option,
+  decides, logged once, and the consumer is not asked again on that connection. What any other failure of the read
+  does is in the method's docblock.
 - **A message that cannot be decoded is handled as Symfony's own transports handle it** (Doctrine, Redis, AMQP):
   only a `MessageDecodingFailedException` counts. From Symfony Messenger 8.1 on it becomes a
   `MessageDecodingFailedException` message (`decodingFailure()`, made through reflection so that PHPStan passes
@@ -204,6 +223,12 @@ composer nats:stop               # stop NATS
   failure-transport copy. JetStream deduplicates per stream, whatever the subject.
 - **Serializers strip non-sendable stamps** (`NonSendableStampInterface`, such as the worker's `AckStamp`,
   which holds a closure) before encoding, as Symfony's own serializers do.
+- **`scheduled_messages` on a stream with interest retention (5.9.1).** NATS stores nothing published to a subject no
+  consumer's filter matches on such a stream, so every delayed message, Symfony's delayed retries included, would be
+  lost with its publish acknowledged. `setup()`, before it writes the stream, and a worker, before its first pull,
+  refuse the option there unless a consumer's filter covers `{topic}.delayed.<uuid>`
+  (`assertTheStreamKeepsDelayedMessages()`); a process that only publishes is not checked, and a stream or consumer
+  list the user may not read is logged once and let through.
 - **Scheduled messages:** only when `scheduled_messages=true` does a `DelayStamp` route to
   `{topic}.delayed.{uuid}` with `Nats-Schedule` headers; otherwise the delay is ignored. A server before 2.12
   ignores the stream setting without rejecting it, so `setup()` and the send of a delayed message read the
@@ -221,7 +246,8 @@ composer nats:stop               # stop NATS
 
 - `docs/TESTS.md` - update whenever tests are added, removed, or renamed (feature → test map).
 - `docs/CHANGELOG.md` - Keep a Changelog format; add items under `## [Unreleased]` as you go.
-- `docs/PRs/` - when a PR is merged or adapted, add `PR-NNN-short-description.md`.
+- `docs/PRs/` - when a contributor's PR is merged or adapted, add `PR-NNN-short-description.md` (not for the
+  maintainers' own PRs or dependency updates).
 - `docs/symfony_retry_via.md` - the reference for `retry_via`: update it when a retry path changes, or when a
   measurement of the server's behaviour does.
 - Keep README "Tested by:" references pointing at real test method names.

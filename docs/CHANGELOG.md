@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A worker whose user may not pull stops with an error naming the permission it needs** (#130). A user who may not
+  publish to `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` gets each pull refused with a permissions violation, and
+  the server keeps the connection open. The client ended such a pull after `max_batch_timeout` plus a second as the 408
+  of an empty pull, which `get()` reads as an empty batch: `messenger:consume` ran on without an error and exited 0,
+  and the messages waited for ever, with one error line per pull in the client's log at most (measured on nats-server
+  2.14.2 with client 2.30.1: zero envelopes after 2.005 s with `max_batch_timeout: 1`). Client 2.36.1 fails a pull that
+  has received no message as soon as it reads the refusal, with its `PermissionViolationException`, and
+  `fetchBatchMessages()` turns it into Symfony's `TransportException`, next to the one for the subscription limit:
+  `Cannot pull from NATS stream "<stream>", consumer "<consumer>". Grant the worker permission to publish to
+  "$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>".`, the client's exception as its previous one. The pull retried after
+  `auto_setup` re-provisioned the consumer gets the same treatment. It is no failure of the connection: the server
+  answered and keeps it open, so a refused pull leaves the next operation subject to the usual `ping_after_idle`
+  check. What 2.36.1 does not fail, as its release notes say: a pull that has received a message goes on to its usual
+  end, and `get()` returns what it got, so the worker's next pull is the one that fails; and a refusal whose subject
+  the client cannot match to the pull's (a subject the account maps to another one, or a stream or consumer name the
+  server writes with `\u` escapes, ideaconnect/php-nats-jetstream-client#259) is not seen, and such a pull still ends
+  as an empty one. Needs client 2.36.1 or later (see Changed).
 - **With `retry_via: nak`, a read of the consumer that fails on the connection or gets no answer no longer stops the
   worker** (#127). The transport reads the consumer's own `max_deliver` to tell the last delivery, whose retry has to
   go out as a copy. A JetStream error already left the value read before, or the `max_deliver` option when nothing was
@@ -26,8 +43,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as before. Any other exception of the read still propagates, and only a refusal for lack of permission stops the
   asking on that connection. `consumersMaxDeliver()`.
 
+### Changed
+
+- **`idct/php-nats-jetstream-client` `^2.36.1`** (#130), in `composer.json` and in the functional test app: 2.36.1 is
+  the first release that fails a pull refused for lack of permission instead of ending it as an empty one.
+  `composer update` installs it.
+
 ### Testing & CI
 
+- **A worker whose user may not pull (#130):** the plain test server gets a user `nopull` that may do everything but
+  pull from a consumer named `worker` (`tests/nats/nats.conf`). The Behat scenario `A worker whose user may not pull
+  stops with the permission it needs` (`nats_pull_permission.feature`) runs `messenger:consume` as that user with
+  `auto_setup` off and `max_batch_timeout` 60 s, and expects a nonzero exit and the subject in the error, then consumes
+  the waiting message as the admin. The 60 s pull outlasts the step's 30 s process timeout, so a refusal reported only
+  when the pull expires fails the scenario: with client 2.30.1 the worker's process ran into that timeout. The example
+  `refused-pull.php` shows the same through `get()`. Unit tests: `testPullRefusedForLackOfPermissionFailsWithATransportExceptionAndLeavesTheUsualIdleCheck`
+  (data provider, each case a fresh transport and the refusal, then the first reuse: at once it PINGs nothing, 31 s
+  later with `ping_after_idle: 30` it PINGs once, so a refused pull that did not count as a use of the connection
+  fails the second case) and `testAutoSetupPullRefusedForLackOfPermissionFailsWithATransportException`.
+- **A failure transport with credentials of its own (#130):** the plain test server gets a user `failure` that may
+  only publish to `fail.messages` and subscribe to `_INBOX.>`. The Behat scenario `A failure transport whose own user
+  may publish to its topic and receive its replies takes one copy and the original is settled` (`nats_term.feature`)
+  sends a message that always fails through a worker whose failure transport logs in as that user with `auto_setup`
+  off, and expects one message in the failure stream and nothing pending on the source consumer, both read as the
+  admin. With the subscribe grant taken away it fails: in that run JetStream stored the copy, but the send failed with
+  `ConnectionException` and the original stayed awaiting acknowledgement. Unit tests of what reaches the worker then:
+  `testWithoutAutoSetupAFailureCopyWhoseReplyInboxIsRefusedThrowsTheClientsConnectionException` (the client's exception
+  as it is) and `testWithAutoSetupTheFirstFailureCopyWhoseReplyInboxIsRefusedThrowsTheSetupsRuntimeException` (a plain
+  `\RuntimeException` from the setup, the client's exception as previous, nothing published). Unit tests for a refused
+  read of the stream with `scheduled_messages` and `auto_setup`:
+  `testWithAutoSetupAStreamThatCannotBeReadFailsTheSetupBeforeThePull` (`get()` fails in the setup, before any pull),
+  `testWithAutoSetupTheFirstSendFailsTheSetupOnAStreamThatCannotBeRead` (the same for a process that only publishes:
+  its first `send()` fails in the setup, nothing published; in both no transport warning) and
+  `testWithAutoSetupAConsumerListThatCannotBeReadIsLetThroughWithOneWarning`; `testWithoutAutoSetupASendChecksNoStream`
+  pins that without `auto_setup` a delayed send to an interest stream reads neither the stream nor its consumers.
 - **A pull request's CI run is cancelled when a newer commit of the pull request starts one** (#170), running or
   pending, so the runners go to the current heads. Runs started by a push to `main` or `new-client` are never
   cancelled: each has a concurrency group of its own.
@@ -69,6 +118,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **The lists of feature files and examples, and the `fetchBatchMessages()` docblock** (#179): the lists of feature
+  files and of examples in `STRUCTURE.md` and the table of feature files in `tests/functional/README.md` name every
+  file, and the table of examples in `docs/TESTS.md` gets the row of `external-signer.php`. The docblock of
+  `fetchBatchMessages()` says what client 2.36.1 and later fail, and the two cases 2.36.1 does not fail, instead of
+  citing ideaconnect/php-nats-jetstream-client#260.
+- **The README lists the permissions a worker's NATS user needs** (#130, "Permissions a Worker Needs"): publish to the
+  pull subject `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`; to the reply subjects of the deliveries, in the v1
+  form `$JS.ACK.<stream>.<consumer>.>` and, on a server with the feature flag `js_ack_fc_v2` (NATS 2.14 and later), the
+  v2 form `$JS.ACK.<domain>.<account-hash>.<stream>.<consumer>.>` (`_` for an unset domain); to `<topic>` and, with
+  `scheduled_messages`, `<topic>.delayed.>` for Symfony's retry copies; to `$JS.API.CONSUMER.INFO.<stream>.<consumer>`;
+  with `scheduled_messages` to `$JS.API.STREAM.INFO.<stream>` (and `$JS.API.CONSUMER.LIST.<stream>` on an interest
+  stream) for the check that the stream keeps the delayed messages; the management API with `auto_setup`; and, for a
+  NATS failure transport's own credentials, publish to its topic and subscribe to the reply inboxes `_INBOX.>`.
+  Without `auto_setup`, the check before the first pull lets a refused stream or consumer-list read through with a
+  warning. With `scheduled_messages` and `auto_setup`, the setup makes that check: it needs
+  `$JS.API.STREAM.INFO.<stream>`, and a refusal fails it, and with it the `get()` or `send()` that ran it, before the
+  first pull or publish, while a refused consumer list is let through with the warning there too. So a process that
+  only publishes checks the stream only with `auto_setup`, in its first `send()`. Without the subscribe grant, a
+  failure transport's send fails and the original stays pending. What reaches the worker depends on that transport's
+  `auto_setup`: without it, the client's `IDCT\NATS\Exception\ConnectionException`, as the publish threw it; with it,
+  a plain `\RuntimeException` from the setup its first `send()` runs (`Failed to setup NATS stream '<stream>': ...`),
+  before anything is published, with that `ConnectionException` as `getPrevious()`. A `catch (ConnectionException)`
+  takes only the first. Without `auto_setup`, JetStream may already have stored the copy when the send fails, and
+  redelivery can then produce another copy (measured on nats-server 2.15.2, after two worker runs: two copies by
+  default; one with `deduplicate: true` on the transport in the process that published the original, whose send gives
+  the message the id the copy keeps; two with it only in the worker's configuration of that transport; none with
+  `auto_setup` on the failure transport, whose setup failed first). Checked on
+  nats-server 2.15.2 with the flag on and off: a user with exactly these grants pulls, acknowledges and publishes both
+  retry copies; with the flag on, one with the v1 form alone leaves the delivery pending. The same section names what
+  client 2.36.1 does not fail: a pull that has received a message, and a refusal whose subject the client cannot match
+  to the pull's.
+- **README, "Upgrading from 5.11.0"**: a section for the changes since 5.11.0 an operator can notice, a worker whose
+  user may not pull stops with the subject to grant, and client 2.36.1, with its "Tested by" line (#130).
 - **README, "Creating Custom Serializers"**: a new paragraph, "What `decode()` must throw", on what decides
   whether a message is one that cannot be decoded or an exception that leaves it for redelivery, per Symfony
   Messenger release (through FrameworkBundle, 8.1 and later wrap every transport serializer that needs a signature
@@ -80,6 +162,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#126).
 - **`examples/serializer-exception.php`**: one sentence that it builds the transport directly, without
   FrameworkBundle, so the `SigningSerializer` wrapper above never applies to it (#126).
+- **Docs brought in line with 5.9.1 and 5.10.0** (#124): the README's retry table and the record of #113 say that
+  before Messenger 8.1 a message that cannot be decoded stops the worker; `docs/TESTS.md` keeps the mutation score
+  with the run it comes from, and the README and `infection.json5` point to it; the README names the examples that
+  need the test cluster without counting them, and STRUCTURE.md lists `nats-retry-on-a-cluster`; `docs/TESTS.md`
+  names the 19 unit tests it lacked; CLAUDE.md, AGENTS.md and STRUCTURE.md describe the refusal of
+  `scheduled_messages` on an interest stream nothing has interest in, and the consumer's own `max_deliver` that
+  `retry_via: nak` follows; AGENTS.md names the `### Testing & CI` and `### Documentation` categories this
+  changelog uses, and the guides ask for a `docs/PRs/` file for a contributor's pull request only.
 
 ## [5.11.0] - 2026-11-29
 
