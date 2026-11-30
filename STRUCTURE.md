@@ -16,7 +16,7 @@ Symfony Messenger  ──dispatch──▶  NatsTransportFactory ──▶ NatsT
 - **Symfony side:** the library implements `TransportInterface`, `MessageCountAwareInterface`,
   and `SetupableTransportInterface`, so it plugs into `messenger:consume`, `messenger:setup-transports`,
   and the failure/retry machinery like any first-party transport.
-- **NATS side:** every operation goes through the async `idct/php-nats-jetstream-client` (`^2.34.0`,
+- **NATS side:** every operation goes through the async `idct/php-nats-jetstream-client` (`^2.36.1`,
   amphp-based). Calls return `Amp\Future`; the transport resolves them synchronously with `->await()`
   because Symfony Messenger's transport contract is blocking.
 
@@ -82,7 +82,7 @@ tests/
 │       ├── AbstractEnveloperSerializerTest.php
 │       └── IgbinarySerializerTest.php
 ├── functional/                                 # Behat - requires a running NATS server (Docker)
-│   ├── features/*.feature                      # setup, batching, consumer, nak, term, retry_via, retry_copy, delayed, tls, mtls, stream_limits, nkey, jwt, token
+│   ├── features/*.feature                      # setup, batching, consumer, nak, term, retry_via, retry_copy, delayed, tls, mtls, stream_limits, nkey, jwt, token, pull_permission
 │   ├── tests/Behat/NatsSetupContext.php        # all step definitions
 │   └── src/, config/, bin/, public/            # a minimal Symfony app exercising the transport end-to-end
 └── nats/                                       # Docker Compose + NATS configs + test TLS certificate generator
@@ -103,7 +103,7 @@ examples/                                       # Runnable scripts, one per beha
                                                 # retry-via-nak-past-max-deliver, retry-via-nak-server-behaviour,
                                                 # retry-via-nak-across-a-restart, retry-via-copy-or-nak,
                                                 # nats-retry-several-handlers, retry-via-copy, nats-retry-backoff, external-signer,
-                                                # serializer-exception
+                                                # serializer-exception, refused-pull
 
 scripts/
 ├── run-examples.sh                             # runs examples/*.php, strict mode for CI

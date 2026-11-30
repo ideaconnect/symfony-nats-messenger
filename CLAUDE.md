@@ -8,7 +8,7 @@ for Claude Code. For architecture see [STRUCTURE.md](STRUCTURE.md); for human on
 
 A Symfony Messenger **transport** for NATS JetStream. It implements `TransportInterface`,
 `MessageCountAwareInterface`, and `SetupableTransportInterface`, bridging Symfony's message bus to
-NATS via the async `idct/php-nats-jetstream-client` (`^2.34.0`, amphp-based). It ships
+NATS via the async `idct/php-nats-jetstream-client` (`^2.36.1`, amphp-based). It ships
 `IDCTNatsMessengerBundle` (auto-enabled by Flex), which registers the transport factory
 and the igbinary serializer so projects need no manual wiring.
 
@@ -169,6 +169,18 @@ composer nats:stop               # stop NATS
   `SubscriptionLimitException` (client `^2.27`) becomes Symfony's `TransportException` naming the stream, consumer
   and limit, in `fetchBatchMessages()`. The next operation still PINGs first: the server sends the same error when
   an account's limit is lowered and then closes the connection, so the error does not prove the connection is alive.
+- **A pull refused for lack of permission throws `TransportException` (#130).** A user who may not publish to
+  `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` gets each pull refused with a permissions violation, the connection
+  kept open. The `fetchBatch()` of client 2.36.1 and later throws `PermissionViolationException` for it as soon as it
+  reads the refusal; before, it ended the pull as the 408 of an empty one, and `get()` returned nothing for ever.
+  2.36.1 does not fail a pull that has received a message (it goes on to its usual end, and the next pull fails), nor
+  see a refusal whose subject it cannot match to the pull's (a mapped subject, a name written with `\u` escapes:
+  ideaconnect/php-nats-jetstream-client#259). `fetchBatchMessages()` turns it into a `TransportException` naming the
+  stream, the consumer and `getSubject()`. It adds no check of its own: `awaitOnConnection()` rethrows the exception
+  before it sets `checkBeforeNextUse`, so the next operation is subject only to the usual `ping_after_idle` check.
+  The test server's user `nopull` (`tests/nats/nats.conf`) may do everything but pull from a consumer named `worker`;
+  its user `failure` may only publish to `fail.messages` and subscribe to `_INBOX.>` (a failure transport's own
+  credentials, `nats_term.feature`).
 - **`setup()` create-then-update.** On a stream conflict it reads the live config, **merges** subjects,
   preserves server fields, and updates - it never blindly overwrites an existing stream.
 - **Retry strategy:** `retry_handler=symfony` (default) → TERM (Symfony's failure transport retries);
