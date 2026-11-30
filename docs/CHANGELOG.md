@@ -42,6 +42,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   leader a member of its group answers its info with every peer as a replica, sorted by name, and the first of them was
   taken for the leader. What the examples assert is unchanged. The cause of the silent timeouts is not known yet; the
   next red run names it.
+- **`GracefulStopPullTest`'s lame-duck case follows client 2.37.1's lame-duck behaviour** (#191). Since
+  php-nats-jetstream-client 2.37.1 a lame-duck notice moves nothing on its own: the client stays on the server
+  until it closes the connection (php-nats-jetstream-client#265), where earlier releases moved to the named server
+  at the notice itself. The scripted server (`SubscriptionLimitNatsServer::LAME_DUCK_TO_ANOTHER_SERVER`) sent the
+  notice and never closed, so `testWithTheRealClientAndReconnectARefusedQuestionOnAServerGoingAwayIsAnEmptyBatchWhileTheNextDialIsHeld`'s
+  lame-duck data set never reached the held dial on 2.37.1 and later, failing the PHP 8.5 leg of every run since the
+  release. It now closes the connection at the client's next read of the session that sent the notice, as
+  nats-server closes it at the end of its grace period, and the case also asserts that the notice reached the
+  client as one `LameDuck` connection event (none in the close data set). Run in copies of `main` with the client at
+  2.36.1, 2.36.7, 2.37.0, 2.37.1 and 2.38.0: the method green 20 of 20 on each, `composer test` green, and
+  `php scripts/run-tests-with-pauses.php --filter GracefulStopPullTest` green 10 of 10.
 
 ## [5.11.1] - 2026-11-30
 
