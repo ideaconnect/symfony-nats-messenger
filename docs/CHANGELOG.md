@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing & CI
 
+- **A client release published mid-run no longer turns the 8.5 leg red (#185):** the root installs
+  `idct/php-nats-jetstream-client` when the job starts, the functional test app after the mutation tests, about 15
+  minutes later; a release published in between made the functional test app lock a newer client than the unit
+  tests ran, which the step "Check the functional test app runs the client release under test" then failed. A new
+  step, "Use the unit tests' client release in the functional test app" (`.github/workflows/ci.yml`), runs right
+  after `Install functional test dependencies` in both legs and partially updates the functional test app to the
+  exact release `composer show` reports for the root, which changes nothing when no release came out in between.
+  The check now also refuses an empty release read from either side, so a `composer show` output it cannot parse
+  fails the job instead of comparing two empty strings as equal.
+
 - **A cluster example that fails says why** (#180). The examples on the test cluster failed in CI now and then, on
   heads whose change had nothing to do with them, in three of five such runs with `exit 124` and no output: the first
   wait took up to 60 s per server, and the runner stopped an example at 60 s. Every wait of an example (`waitUntil()`) now
