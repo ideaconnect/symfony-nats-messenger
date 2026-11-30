@@ -35,13 +35,13 @@
 - **`setup()` keeps what the consumer has** (#111). It writes the union of the configured filters and the live
   consumer's, leaving out a filter another one covers, as it keeps the stream's subjects. A process whose
   configuration lacks a pattern, as a rollout or a rollback runs it, does not narrow the consumer. This holds for
-  every transport: without the option too, a topic renamed in the DSN is added beside the old one, where 5.10.1
+  every transport: without the option too, a topic renamed in the DSN is added beside the old one, where 5.11.0
   replaced it. Removing a pattern, or an old topic, stays a manual step (README, "Removing a pattern").
 - **A server before NATS 2.10** (#112 and this round). `setup()` refuses `additional_subjects` there before any
   stream or consumer request, after connecting, since `messenger:setup-transports` calls it on a transport that has
-  not connected. Without the option such a server gets `filter_subject` with the topic, as from 5.10.1: the union
+  not connected. Without the option such a server gets `filter_subject` with the topic, as from 5.11.0: the union
   would need `filter_subjects`, which it ignores. A server that reports no release is let through.
-- **The rollout** is two steps, as a process of 5.10.1 or older narrows the consumer to the topic whenever it runs
+- **The rollout** is two steps, as a process of 5.11.0 or older narrows the consumer to the topic whenever it runs
   `setup()` (README, "Rolling it out and back").
 
 ## The Commits of the Maintainer Round

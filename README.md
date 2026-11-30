@@ -309,11 +309,11 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
 - **Client 2.36.1 or later.** The transport requires `idct/php-nats-jetstream-client` `^2.36.1`, which
   `composer update` installs: 2.36.1 is the first release that fails a pull refused for lack of permission instead of
   ending it as an empty one.
-- **`additional_subjects` is rolled out in two steps,** as a process of 5.10.1 or older that runs `setup()` narrows
+- **`additional_subjects` is rolled out in two steps,** as a process of 5.11.0 or older that runs `setup()` narrows
   the consumer to the topic: see "Rolling it out and back" under [Per-Message Subjects](#per-message-subjects).
 - **`setup()` keeps the filters of a durable consumer that exists, with `additional_subjects` or without:** a topic
   renamed in the DSN, with the stream and the consumer name kept, is added beside the old one on NATS 2.10 and
-  later, where 5.10.1 replaced it. The old one stays on the consumer until you remove it with `nats consumer edit`
+  later, where 5.11.0 replaced it. The old one stays on the consumer until you remove it with `nats consumer edit`
   (see "Removing a pattern" under [Per-Message Subjects](#per-message-subjects)). A server before 2.10 gets the
   topic, as before.
 
@@ -2606,10 +2606,10 @@ $bus->dispatch(new Envelope(new OrderUpdated($orderId), [
   position in the stream, so a pattern added later covers what is published from then on; messages the stream
   already held on that pattern are not replayed once the consumer has moved past them.
   This holds for every transport, with `additional_subjects` or without: a topic renamed in the DSN, with the
-  stream and the consumer name kept, is added beside the old one, where 5.10.1 replaced it, and the old one stays
+  stream and the consumer name kept, is added beside the old one, where 5.11.0 replaced it, and the old one stays
   until you remove it (see "Removing a pattern"). A server that reports a release before NATS 2.10 is the
-  exception: its consumer has one filter at most, so `setup()` writes the topic there, as 5.10.1 did.
-- **Rolling it out and back.** A release without `additional_subjects` (5.10.1 or older) writes the topic as the
+  exception: its consumer has one filter at most, so `setup()` writes the topic there, as 5.11.0 did.
+- **Rolling it out and back.** A release without `additional_subjects` (5.11.0 or older) writes the topic as the
   consumer's only filter whenever it runs `setup()`: from `messenger:setup-transports`, or with `auto_setup` on each
   process's first send or pull, which under PHP-FPM is every request that dispatches a message. While the consumer
   is narrowed, its position moves past the stamped messages, and they are never delivered, without any error. So
