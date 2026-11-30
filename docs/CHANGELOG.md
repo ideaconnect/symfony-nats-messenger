@@ -83,6 +83,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `testASendThatIsNoRetryLeavesTheDelayWarningForTheFirstRetry` (data provider: an application's own delayed
   message, a received message with no retry count, and a delayed message not received here, each followed by a
   genuine retry, which still gets the delay warning).
+- **A cluster example that fails says why** (#180). The examples on the test cluster failed in CI now and then, on
+  heads whose change had nothing to do with them, in three of five such runs with `exit 124` and no output: the first
+  wait took up to 60 s per server, and the runner stopped an example at 60 s. Every wait of an example (`waitUntil()`) now
+  gives up by the deadline the runner exports, 10 s before its limit (`EXAMPLE_DEADLINE`), prints its message at once,
+  and cuts the request timeout of its checks to what is left of it. The first wait of a cluster example
+  (`requireTestCluster()`) takes up to 20 s for the three servers together and names each server that did not create a
+  stream with three replicas, with the error of its last try, and the first cluster example of a run that gives up on a
+  wait prints how each server sees the cluster (meta leader, peers, routes) and the last 30 lines of each server's log.
+  The runner shows a failed example's whole output, and its first PHP fatal error on the `FAIL` line: the last 20 lines
+  it kept lost the message of an exception 17 frames deep, or of one followed by a second from a `finally`. The three
+  failover examples take the stream's leader from the `leader` field alone and wait for one, other than the stopped
+  server after the failover: while a stream has no leader, NATS 2.10 answers its info from a member of its group with
+  every peer as a replica, sorted by name, and the first of them was taken for the leader. What the examples assert is
+  unchanged. The cause of the silent timeouts is not known yet; the next red run names it.
 
 ### Documentation
 

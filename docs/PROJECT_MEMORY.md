@@ -394,7 +394,11 @@ Two findings from the examples, measured on NATS 2.10.29. A plain ACK is not app
 after it still included the message in 102 of 400 tries in a tight loop, for at most 3 ms, and in none of 400 with `ack_sync`.
 After a server rejoins a cluster and answers JetStream requests, creating a stream with three replicas can still fail for a
 moment with `no suitable peers for placement, peer offline`, while the meta leader's `/jsz` shows every peer online and
-current, so `waitForClusterServer()` tries a real placement. That was not seen on 2.15.
+current, so `waitForClusterServer()` tries a real placement. That was not seen on 2.15. While a stream has no leader, NATS
+2.10 answers its info from a member of its group, with no `leader` field and every peer, a stopped one too, as a replica
+sorted by name: take a leader from that field only (`streamLeader()`, `waitForStreamLeader()`, #180). A wait in an example
+goes through `waitUntil()`, which gives up by the runner's `EXAMPLE_DEADLINE` with its message; a loop of its own that
+waits up to the runner's 60 s limit is stopped by the runner with nothing said.
 
 Two traps when reading results. `nats:alpine` is whatever this machine last pulled (2.14.2 here on 2026-11-06), so name the
 version when it matters: `NATS_IMAGE=nats:2.15.2-alpine composer nats:start`. `gh run view --log` stops at the Large Messages
