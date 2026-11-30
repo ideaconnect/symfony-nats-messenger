@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.11.1] - 2026-11-30
+
+A **patch** release with two fixes, and the client release the first needs. A worker whose NATS user may not pull from
+its consumer stops with a `TransportException` that names the subject to grant, where each refused pull ended as an
+empty one, so the worker ran on without an error and consumed nothing (#130). With `retry_via: nak`, a read of the
+consumer's `max_deliver` that fails on the connection or gets no answer within `request_timeout` no longer stops the
+worker: the value read before, or the `max_deliver` option, decides that retry with one warning, where up to 5.11.0 the
+exception stopped `messenger:consume` and the last delivery `max_deliver` allows was lost (#127). The transport now
+requires `idct/php-nats-jetstream-client` `^2.36.1`. Tests and docs: what an exception of the serializer costs (#126),
+each warning once per transport object (#129), CI runs of a pull request cancelled by its newer commit (#170), the docs
+brought in line with 5.9.1 and 5.10.0 (#124), and the lists of feature files and examples (#179).
+
 ### Fixed
 
 - **A worker whose user may not pull stops with an error naming the permission it needs** (#130). A user who may not
@@ -150,7 +162,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client 2.36.1 does not fail: a pull that has received a message, and a refusal whose subject the client cannot match
   to the pull's.
 - **README, "Upgrading from 5.11.0"**: a section for the changes since 5.11.0 an operator can notice, a worker whose
-  user may not pull stops with the subject to grant, and client 2.36.1, with its "Tested by" line (#130).
+  user may not pull stops with the subject to grant (#130), a `retry_via: nak` worker no longer stops on a consumer
+  read that fails on the connection or times out (#127), and client 2.36.1, with its "Tested by" line.
 - **README, "Creating Custom Serializers"**: a new paragraph, "What `decode()` must throw", on what decides
   whether a message is one that cannot be decoded or an exception that leaves it for redelivery, per Symfony
   Messenger release (through FrameworkBundle, 8.1 and later wrap every transport serializer that needs a signature
