@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Testing & CI
+
+- **The `leaf-node.php` example no longer fails now and then (#182).** It read the queue depth right after the plain ACKs,
+  which nothing waits for. It now waits for the count to reach 0, and a lost ACK still fails it.
+
 ## [5.11.1] - 2026-11-30
 
 A **patch** release with two fixes, and the client release the first needs. A worker whose NATS user may not pull from
@@ -63,8 +68,6 @@ brought in line with 5.9.1 and 5.10.0 (#124), and the lists of feature files and
 
 ### Testing & CI
 
-- **The `leaf-node.php` example no longer fails now and then (#182).** It read the queue depth right after the plain ACKs,
-  which nothing waits for. It now waits for the count to reach 0, and a lost ACK still fails it.
 - **A worker whose user may not pull (#130):** the plain test server gets a user `nopull` that may do everything but
   pull from a consumer named `worker` (`tests/nats/nats.conf`). The Behat scenario `A worker whose user may not pull
   stops with the permission it needs` (`nats_pull_permission.feature`) runs `messenger:consume` as that user with
