@@ -137,6 +137,20 @@ scenario-to-test mapping, see [`docs/TESTS.md`](../../docs/TESTS.md) in the repo
 | `nats_nkey.feature` | Login with an NKey seed, over TLS and mTLS too and across a server restart, a seed the server refuses, and credentials refused when the transport is built |
 | `nats_jwt.feature` | Login with a JWT and its seed on a server in operator mode, a bearer JWT, a server restart, what the server refuses, and an account without JetStream |
 | `nats_token.feature` | Login with a token, and a wrong token refused |
+| `nats_ack_sync.feature` | Consuming with synchronous acknowledgement (`ack_sync`) |
+| `nats_auto_setup.feature` | `auto_setup`: the stream and consumer provisioned on the first send, a removed consumer provisioned again by a worker started after it, and no stream provisioned without it |
+| `nats_deduplicate.feature` | `deduplicate`: a message dispatched again with the same deduplication id stored once, distinct messages all stored, and a message routed to two deduplicating transports on one stream stored for each |
+| `nats_idle_connection.feature` | `ping_after_idle`: a message sent after the server dropped the idle connection goes out, and fails without the check |
+| `nats_keepalive.feature` | `messenger:consume --keepalive`: a message handled for longer than `ack_wait` is not redelivered |
+| `nats_large_messages.feature` | Large messages through one consumer, with the native PHP and the igbinary serializer, and load-balanced across consumers, each processed exactly once |
+| `nats_leaf_node.feature` | A transport on a leaf node: with the hub's JetStream domain it sets up, sends, counts and consumes; without one it meets no JetStream responder |
+| `nats_max_deliver.feature` | `retry_handler: nats` with `max_deliver`: redelivery stops after `max_deliver` attempts, Symfony's retry strategy is ignored, setup warns about an interest stream where the server deletes such a message, and a message stopped at `max_deliver` across a server restart |
+| `nats_pull_permission.feature` | A worker whose user may not pull stops with the permission it needs |
+| `nats_reconnect.feature` | `reconnect: true`: a worker consumes across a server restart and across a server that leaves in lame duck mode, and a send after a restart goes out with the memory stream recreated |
+| `nats_retry_copy.feature` | `retry_via: copy`: Symfony's retries published as copies, a message given up on without a failure transport, an unrecoverable failure, retries past `max_retries`, and a copy that waits for its delay with `scheduled_messages` |
+| `nats_retry_via.feature` | `retry_via: nak`: Symfony's retries carried out by NATS as NAKs with Symfony's delay: giving up with one failure copy, an unrecoverable failure, the consumer's last delivery with and without `max_deliver` in the options, a delivery nobody settled, a delay cut for the server, `stream_max_age`, a consumer's backoff, a server restart, and a message that cannot be decoded |
+| `nats_stream_placement.feature` | `stream_placement_cluster` and `stream_placement_tags`: the placement set up from tags in the DSN, applied at an update of an existing stream, and the parts of an existing placement the options do not set kept |
+| `nats_type_coercion.feature` | Numeric options given in the DSN query string are coerced and applied |
 
 ## Test Architecture
 
