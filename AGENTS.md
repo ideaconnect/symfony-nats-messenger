@@ -74,12 +74,15 @@ tests/
 │   │   ├── nats_mtls.feature                   # mTLS with client certificates
 │   │   ├── nats_nkey.feature                   # Logins with an NKey seed, and credentials refused when built
 │   │   ├── nats_jwt.feature                    # Logins with a JWT and its seed on a server in operator mode
-│   │   └── nats_token.feature                  # Logins with a token
+│   │   ├── nats_token.feature                  # Logins with a token
+│   │   ├── nats_pull_permission.feature        # A worker whose user may not pull stops with the permission it needs
+│   │   └── nats_leaf_node.feature              # A transport on a leaf node with the hub's JetStream domain
 │   └── tests/Behat/NatsSetupContext.php        # All step definitions
 └── nats/                                       # Docker Compose + NATS configs for testing
     ├── docker-compose.yaml
     ├── nats.conf / nats-tls.conf / nats-mtls.conf
     ├── nats-jwt.conf / nats-token.conf         # operator mode and token logins
+    ├── nats-hub.conf / nats-leaf.conf          # a hub with JetStream under the domain "hub", and its leaf node
     ├── auth/                                   # generate.sh for the test NKey and JWT credentials (generated, not committed)
     └── certs/                                  # generate.sh for the test TLS certificates (generated, not committed)
 ```
@@ -98,14 +101,23 @@ tests/
   or a message that cannot be decoded is TERMed); a message that cannot be decoded is handled as Symfony's own transports handle it; in symfony mode,
   `retry_via: nak` NAKs with Symfony's retry delay instead of publishing the retry copy
   (see [docs/symfony_retry_via.md](docs/symfony_retry_via.md))
+- **`retry_via: nak` and `max_deliver`**: the last delivery is the last one the consumer's own `max_deliver` allows,
+  as the server reports it, not the option's; it is read at the first retry that needs it and kept for a minute
+  (`consumersMaxDeliver()`)
+- **Delayed messages on an interest stream**: `setup()` and a worker's first pull refuse `scheduled_messages` on a
+  stream with interest retention where no consumer's filter covers the delayed subjects, since NATS would store none
+  of the delayed messages (`assertTheStreamKeepsDelayedMessages()`)
 - **Scheduled messages**: `scheduled_messages` flag, `DelayStamp` → NATS schedule headers; refused on a server
   before NATS 2.12, at `setup()` and at the send of a delayed message
 - **Option names**: an option that is not a `TransportOption` case (or `transport_name`) is refused, with the closest one
 - **TLS/mTLS**: full TLS config options including client certificates
-- **Authentication**: username/password, token, NKey (`nkey_seed`), JWT (`jwt` with `nkey_seed`)
+- **Authentication**: username/password, token, NKey (`nkey_seed`), JWT (`jwt` with `nkey_seed`, or `creds_file`: a
+  `.creds` file read on every connect, so a rotated JWT is picked up without a restart), and either login with a
+  signer service of the application instead of the seed (`nonce_signer` with `nkey` or `jwt`), which keeps the seed out of PHP
 - **Serialization**: igbinary (default with fallback) or custom via `AbstractEnveloperSerializer`
 - **Publish validation**: JetStream publish responses are parsed and validated
 - **Connection checks**: a lost connection is dialled again; `ping_after_idle` PINGs a connection that sat idle, or that an operation failed on, before reuse, and before the NAK or TERM of a failed delivery
+- **JetStream domains**: `jetstream_domain` (the JetStream of a leaf node's hub, `$JS.<domain>.API.`) or `jetstream_api_prefix` (another account's imported JetStream API), handed to the client's `jetStream()` in `connect()`; checked when built with the client's own `JetStreamApi::resolvePrefix()`
 - **Timeouts**: `connection_timeout` (the dial), `request_timeout` (replies from the server), `max_batch_timeout` (pulls)
 - **Duplicate protection**: the `deduplicate` option and `DeduplicationIdStamp`, sent as `Nats-Msg-Id`; with `reconnect: true`, `resend_on_reconnect` sends such a publish again on the recovered connection
 - **Keepalive**: `messenger:consume --keepalive`, an in-progress acknowledgement queued from the signal handler
@@ -116,6 +128,8 @@ tests/
 ```bash
 composer test                    # PHPStan (level max) + fast unit tests
 ```
+
+A change to a retry path comes with a Behat scenario on a real server and an example.
 
 ### Unit tests with coverage
 ```bash
@@ -149,14 +163,23 @@ composer nats:stop               # Stop NATS
   recovery until the test releases it rather than for a time, and keep a bound on a duration far from what it normally
   takes. `composer test:unit:paused`, in CI, fails a test that breaks this.
 - A pull's 503 has two causes: a missing consumer, and a server that is going away, which answers 503 for a consumer it has
-  already stopped: in the last moments of a graceful stop (NATS 2.15 takes about 10 ms for each durable consumer on a file
-  stream) and for the whole grace period of lame duck mode. After a 503 the transport asks the client why
+  already stopped, when it was released before nats-server 2.14.10 and 2.15.3: in the last moments of a graceful stop
+  (NATS 2.15 takes about 10 ms for each durable consumer on a file stream) and for the whole grace period of lame duck
+  mode. 2.14.10 and 2.15.3 close the client connections before they stop JetStream and give no such 503. After a 503
+  the transport asks the client why
   (`pullMetAServerGoingAway()`, the client's `diagnoseNoResponders()`, `^2.29`, #106): any answer keeps the 503's reading
   as a missing consumer, and `ServerGoingAway` (no answer, with the connection closed, being recovered or replaced, or in
   lame duck mode) is an empty batch. The server refuses the question of a user who may not ask for consumer info at once,
   and the client watches the connection until `request_timeout` all the same; client 2.30.1 (#131) keeps to that with
   `reconnect: true` too, which `GracefulStopPullTest` checks with the real client and a held dial. A restart or lame duck scenario on CI that fails with
   `JetStream pull request ended with status 503` is a real failure now.
+- A pull the server refuses for lack of permission is a `TransportException` naming the subject to grant (#130), from
+  the `PermissionViolationException` of client 2.36.1 and later, and is no failure of the connection. 2.36.1 does not
+  fail a pull that has received a message, nor see a refusal whose subject it cannot match to the pull's
+  (ideaconnect/php-nats-jetstream-client#259). The plain test server's user `nopull` (`tests/nats/nats.conf`) may do
+  everything but pull from a consumer named `worker`: `nats_pull_permission.feature` and `examples/refused-pull.php`
+  use it. Its user `failure` may only publish to `fail.messages` and subscribe to `_INBOX.>`, the grants of a failure
+  transport's own credentials: `nats_term.feature` uses it.
 - No frame that waits on a Future takes it as a parameter (#115). With `zend.exception_ignore_args` off, the default
   without a php.ini, the trace of an exception raised in the event loop records the arguments of every frame waiting on
   it, so a Future taken as a parameter, holding that exception, makes a cycle only the cycle collector frees: one per
@@ -181,7 +204,8 @@ composer nats:stop               # Stop NATS
 - Every release must have an entry in `docs/CHANGELOG.md`.
 - Follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 - Add new items under `## [Unreleased]` as work progresses; move them to a versioned heading at release time.
-- Categorize changes as Added, Changed, Fixed, Deprecated, Removed, or Security.
+- Categorize changes as Added, Changed, Fixed, Deprecated, Removed, or Security. Changes to the tests or CI alone go
+  under `### Testing & CI`, and changes to the documentation alone under `### Documentation`, after the others.
 
 ### Feature Reference (`docs/symfony_retry_via.md`)
 - The reference for `retry_via`: the terms, the three retry setups delivery by delivery, what the server does with a
@@ -189,7 +213,9 @@ composer nats:stop               # Stop NATS
 - Update it when a retry path changes, or when a measurement of the server's behaviour does.
 
 ### PR Merge Documentation (`docs/PRs/`)
-- When a PR is merged or its features are adapted, add a file to `docs/PRs/` named `PR-NNN-short-description.md`.
+- When a contributor's PR is merged or its features are adapted, add a file to `docs/PRs/` named
+  `PR-NNN-short-description.md`. The maintainers' own PRs and dependency updates need none: their issue, their
+  description and the changelog entry hold what such a file would.
 - Include: what the PR proposed, how the features were implemented, and which tests cover them.
 - Land a PR with a merge commit, never a squash or a rebase: one commit per item stays readable and revertable, and a
   contributor's commits keep their ids, which is what marks their PR as merged when the work lands through another branch
