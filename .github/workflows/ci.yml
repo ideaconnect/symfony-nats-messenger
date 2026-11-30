@@ -163,6 +163,15 @@ jobs:
     - name: Install functional test dependencies
       run: composer test:functional:setup
 
+    # The root installs the client when the job starts, the functional test app after the mutation tests, about
+    # 15 minutes later: a client release published in between turned the 8.5 leg red at the check below (#185).
+    # A partial update to the root's release gives both one release; it changes nothing when none came out.
+    - name: Use the unit tests' client release in the functional test app
+      working-directory: tests/functional
+      run: |
+        ROOT=$(composer --working-dir=../.. show idct/php-nats-jetstream-client | awk '/^versions/ {print $NF}')
+        composer update "idct/php-nats-jetstream-client:$ROOT" --prefer-dist --no-progress
+
     - name: Use the lowest client and Messenger releases in the functional test app
       if: matrix.client == 'lowest'
       working-directory: tests/functional
@@ -170,14 +179,16 @@ jobs:
         composer update idct/php-nats-jetstream-client symfony/messenger --prefer-lowest --prefer-dist --no-progress
         php ../../scripts/check-messenger-rejects-a-retry.php
 
-    # The functional test app installs the client on its own, so make sure it runs the release the unit tests
-    # above ran: otherwise the job would report the lowest release as tested while running another.
+    # The functional test app installs the client on its own, through the step above or the lowest leg's own step,
+    # so make sure it ends up running the release the unit tests above ran: otherwise the job would report the
+    # lowest release as tested while running another.
     - name: Check the functional test app runs the client release under test
       working-directory: tests/functional
       run: |
         APP=$(composer show idct/php-nats-jetstream-client | awk '/^versions/ {print $NF}')
         ROOT=$(composer --working-dir=../.. show idct/php-nats-jetstream-client | awk '/^versions/ {print $NF}')
         echo "functional test app: client $APP; unit tests: client $ROOT"
+        [ -n "$ROOT" ] || { echo "::error::Could not read the client release the unit tests ran"; exit 1; }
         [ "$APP" = "$ROOT" ] || { echo "::error::The functional test app runs client $APP, the unit tests ran $ROOT"; exit 1; }
 
     - name: Run functional tests
