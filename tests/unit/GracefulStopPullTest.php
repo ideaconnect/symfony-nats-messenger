@@ -6,6 +6,7 @@ namespace IDCT\NatsMessenger\Tests\Unit;
 
 use Amp\Future;
 use IDCT\NATS\Connection\ConnectionStats;
+use IDCT\NATS\Connection\Enum\ConnectionEvent;
 use IDCT\NATS\Connection\Enum\ConnectionState;
 use IDCT\NATS\Connection\NatsOptions;
 use IDCT\NATS\Core\NatsClient;
@@ -446,32 +447,42 @@ final class GracefulStopPullTest extends TestCase
     }
 
     /**
-     * @return iterable<string, array{string}>
+     * @return iterable<string, array{string, int}>
      */
     public static function serversGoingAwayAfterTheRefusal(): iterable
     {
-        yield 'the server closes the connection' => [SubscriptionLimitNatsServer::CLOSE];
-        yield 'lame duck mode, with another server to move to' => [SubscriptionLimitNatsServer::LAME_DUCK_TO_ANOTHER_SERVER];
+        yield 'the server closes the connection' => [SubscriptionLimitNatsServer::CLOSE, 0];
+        yield 'lame duck mode, with another server to move to' => [SubscriptionLimitNatsServer::LAME_DUCK_TO_ANOTHER_SERVER, 1];
     }
 
     /**
      * The real client with `reconnect`, and a user who may pull but not ask for consumer info (#131): after the pull's
      * 503 the server refuses the question at once, and the client watches the connection for the rest of the
      * question's time. On the watch's next read the server closes the connection, or announces lame duck mode naming
-     * another server, so the client reconnects, or fails over, and the dial of the next server is held. The pull is an
-     * empty batch while that dial is held, the client Connecting, long before request_timeout (LONG_BUDGET_MS). Once
-     * the test lets the dial go on, the next pull delivers a message, and the transport acknowledges it.
+     * another server and then closes the connection at the client's next read of that session, as nats-server closes
+     * it at the end of its grace period; either way the client reconnects, and the dial of the next server is held.
+     * The pull is an empty batch while that dial is held, the client Connecting, long before request_timeout
+     * (LONG_BUDGET_MS). Once the test lets the dial go on, the next pull delivers a message, and the transport
+     * acknowledges it. The lame duck case also asserts one `LameDuck` connection event; the close case asserts none.
      *
      * Fails with client 2.30.0, whose diagnosis returned only once the reconnect was over: get() waited for the dial,
      * here until the scripted connection let it go after 10 s, and a worker inside it did not react to
      * messenger:stop-workers or a SIGTERM. A diagnosis that waited for the question's deadline would fail it too.
      */
     #[DataProvider('serversGoingAwayAfterTheRefusal')]
-    public function testWithTheRealClientAndReconnectARefusedQuestionOnAServerGoingAwayIsAnEmptyBatchWhileTheNextDialIsHeld(string $goingAway): void
+    public function testWithTheRealClientAndReconnectARefusedQuestionOnAServerGoingAwayIsAnEmptyBatchWhileTheNextDialIsHeld(string $goingAway, int $lameDucks): void
     {
         $server = self::server();
         $faults = new FaultInjectingNatsServer($server);
-        [$transport, $client] = self::transportOver($faults, reconnect: true, requestTimeoutMs: self::LONG_BUDGET_MS);
+        $events = [];
+        [$transport, $client] = self::transportOver(
+            $faults,
+            reconnect: true,
+            requestTimeoutMs: self::LONG_BUDGET_MS,
+            connectionListener: function (ConnectionEvent $event) use (&$events): void {
+                $events[] = $event;
+            },
+        );
 
         try {
             self::assertSame([], iterator_to_array($transport->get()));
@@ -503,6 +514,8 @@ final class GracefulStopPullTest extends TestCase
         self::assertSame(1, $client->statistics()->reconnects);
         $questions = array_filter($server->received(), static fn (string $line): bool => $line === 'PUBLISH ' . self::QUESTION);
         self::assertCount(1, $questions, 'the question was asked once, on the connection the pull came on');
+        $lameDuckEvents = array_filter($events, static fn (ConnectionEvent $event): bool => $event === ConnectionEvent::LameDuck);
+        self::assertCount($lameDucks, $lameDuckEvents, 'the notice reached the client only when the server sent one');
     }
 
     /**
@@ -603,7 +616,7 @@ final class GracefulStopPullTest extends TestCase
     /**
      * @return array{ClientInjectedNatsTransport, RttCountingNatsClient}
      */
-    private static function transportOver(FaultInjectingNatsServer $connection, bool $reconnect, int $requestTimeoutMs = self::BUDGET_MS): array
+    private static function transportOver(FaultInjectingNatsServer $connection, bool $reconnect, int $requestTimeoutMs = self::BUDGET_MS, ?\Closure $connectionListener = null): array
     {
         $client = new RttCountingNatsClient(new NatsOptions(
             connectTimeoutMs: self::BUDGET_MS,
@@ -614,6 +627,7 @@ final class GracefulStopPullTest extends TestCase
             reconnectMaxDelayMs: 2,
             reconnectJitterMs: 0,
             pingIntervalSeconds: 0,
+            connectionListener: $connectionListener,
         ), $connection);
         $transport = new ClientInjectedNatsTransport(self::DSN, [
             'consumer' => 'worker',

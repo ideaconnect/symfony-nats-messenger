@@ -54,7 +54,12 @@ final class SubscriptionLimitNatsServer implements TransportInterface
     /** {@see $afterTheRefusal}: the server closes the connection. */
     public const CLOSE = 'close';
 
-    /** {@see $afterTheRefusal}: the server announces lame duck mode, naming another server to move to. */
+    /**
+     * {@see $afterTheRefusal}: the server announces lame duck mode, naming another server to move to, then closes
+     * the connection at the client's next read of the session that sent the notice, as nats-server closes it at
+     * the end of its grace period. Client 2.37.1 and later stay on the server until that close
+     * (php-nats-jetstream-client#265); earlier releases move to the named server at the notice itself.
+     */
     public const LAME_DUCK_TO_ANOTHER_SERVER = 'lame duck to another server';
 
     private const INFO = 'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","proto":1,"jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n";
@@ -96,8 +101,9 @@ final class SubscriptionLimitNatsServer implements TransportInterface
      * What the server does, once, on the client's first read after the read that took that refusal: nothing while null;
      * with {@see CLOSE} it closes the connection, so that the read meets EOF, as a server that stops gracefully does;
      * with {@see LAME_DUCK_TO_ANOTHER_SERVER} it sends an INFO that carries `ldm` and `connect_urls`, as a server in
-     * lame duck mode does in a cluster. The client reads right after a refused question only to watch the connection
-     * (client 2.30.0 and later), so that read is the diagnosis's watch (#131).
+     * lame duck mode does in a cluster, then closes the connection at the client's next read of that session, as
+     * nats-server does at the end of its grace period (see the constant). The client reads right after a refused
+     * question only to watch the connection (client 2.30.0 and later), so that read is the diagnosis's watch (#131).
      */
     public ?string $afterTheRefusal = null;
 
@@ -162,6 +168,12 @@ final class SubscriptionLimitNatsServer implements TransportInterface
 
     /** Whether the client has read the refusal {@see $afterTheRefusal} acts after, on the live session. */
     private bool $refusalRead = false;
+
+    /**
+     * The session a lame-duck notice ({@see LAME_DUCK_TO_ANOTHER_SERVER}) was sent on, closed at the client's next
+     * read of that same session; null while nothing is waiting to close.
+     */
+    private ?int $closesAtNextRead = null;
 
     /**
      * $apiPrefix is the prefix of the JetStream API subjects the server answers on, as a hub's JetStream answers a leaf
@@ -277,6 +289,11 @@ final class SubscriptionLimitNatsServer implements TransportInterface
         $session = $this->session;
 
         return async(function () use ($cancellation, $session): string {
+            if ($this->closesAtNextRead === $session && $this->live && $this->session === $session) {
+                $this->closesAtNextRead = null;
+                $this->endSession();
+            }
+
             if ($this->refusalRead && $this->live && $this->session === $session) {
                 $this->refusalRead = false;
                 $after = $this->afterTheRefusal;
@@ -285,6 +302,7 @@ final class SubscriptionLimitNatsServer implements TransportInterface
                     $this->endSession();
                 } elseif ($after === self::LAME_DUCK_TO_ANOTHER_SERVER) {
                     $this->send(str_replace('"headers":true', '"headers":true,"ldm":true,"connect_urls":["127.0.0.1:4333"]', self::INFO));
+                    $this->closesAtNextRead = $session;
                 }
             }
 

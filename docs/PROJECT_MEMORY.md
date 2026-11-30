@@ -719,7 +719,8 @@ These are posted recommendations; the tests and proposed issue-summary edits are
   server refuses the question (`$refuseConsumerInfo`) and goes away on the watch's next read (`$afterTheRefusal`), and
   the dial is held until the test has seen `get()` return while the client is `Connecting`. Hold a recovery for such a
   test, never time it, and give request_timeout far more than the scripted connection's 10 s dial limit, so that a
-  diagnosis that waits for its deadline fails too.
+  diagnosis that waits for its deadline fails too. From client 2.37.1 a lame-duck notice moves nothing, so the
+  scripted lame duck closes the connection at the read after it, tied to the session that sent it (#191).
 - **5.10.1, a patch release,** ships #122 and #131 the same day, on client 2.30.1. Its checks, on PR #133's CI: PHPStan
   clean; 1334 tests on PHP 8.5 with client 2.30.1 and Symfony Messenger 8.1.11, also stopped at random moments, and 1333
   on PHP 8.2 with the lowest releases (client 2.30.1, Messenger 7.4.0); coverage 99.79 % (1402/1405); Infection killed
