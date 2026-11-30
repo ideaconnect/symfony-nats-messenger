@@ -399,6 +399,13 @@ After a server rejoins a cluster and answers JetStream requests, creating a stre
 moment with `no suitable peers for placement, peer offline`, while the meta leader's `/jsz` shows every peer online and
 current, so `waitForClusterServer()` tries a real placement. That was not seen on 2.15.
 
+Read in the server's source (v2.10.29), not reproduced: while a stream has no leader, a member of its group answers its
+info, with no `leader` field and every peer, a stopped one too, as a replica sorted by name. A probe of 5 creates and 5
+stops on 2.10.29 never got such an answer (#183). Take a leader from that field only (`streamLeader()`,
+`waitForStreamLeader()`, #180). A wait in an example goes through `waitUntil()`, which gives up by the runner's
+`EXAMPLE_DEADLINE` with its message; a loop of its own that waits up to the runner's 60 s limit is stopped there: the
+runner prints `stopped at the 60 s limit` and the last line, but not the example's own message.
+
 Two traps when reading results. `nats:alpine` is whatever this machine last pulled (2.14.2 here on 2026-11-06), so name the
 version when it matters: `NATS_IMAGE=nats:2.15.2-alpine composer nats:start`. `gh run view --log` stops at the Large Messages
 feature, probably on its 131 KB lines, which hides every later feature and Behat's summary, so read a CI job's whole log with

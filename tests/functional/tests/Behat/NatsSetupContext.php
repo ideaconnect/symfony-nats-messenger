@@ -2443,8 +2443,11 @@ class NatsSetupContext implements Context
         $process->start();
 
         $port = null;
-        $process->waitUntil(static function (string $type, string $output) use (&$port): bool {
-            if (preg_match('/listening on (\d+)/', $output, $match) === 1) {
+        // The service writes "listening on <port>\n" with one output call per echo() argument, so the port can
+        // arrive in a chunk of its own, or split across chunks: match the whole output gathered so far, not the
+        // chunk alone, and require the line end so that a port split between two chunks is not matched short.
+        $process->waitUntil(static function (string $type, string $output) use ($process, &$port): bool {
+            if (preg_match('/^listening on (\d+)\n/m', $process->getOutput(), $match) === 1) {
                 $port = $match[1];
 
                 return true;
@@ -2453,7 +2456,12 @@ class NatsSetupContext implements Context
             return false;
         });
         if ($port === null) {
-            throw new \RuntimeException('The signing service did not start: ' . $process->getErrorOutput());
+            throw new \RuntimeException(sprintf(
+                'The signing service did not start: exit code %s. Output: %s. Error: %s',
+                $process->getExitCode() ?? 'null',
+                $process->getOutput(),
+                $process->getErrorOutput()
+            ));
         }
 
         $this->signingService = $process;

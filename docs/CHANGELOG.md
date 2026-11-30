@@ -18,6 +18,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact release `composer show` reports for the root, which changes nothing when no release came out in between.
   The check now also refuses an empty release read from either side, so a `composer show` output it cannot parse
   fails the job instead of comparing two empty strings as equal.
+- **The Behat step that starts the signing service matches a split "listening on" line** (#188). The service
+  writes the line with one output call per `echo()` argument, so the port can arrive in a chunk of its own, or
+  split across chunks on a loaded runner. The step matched each chunk alone (`aSigningServiceHoldsTheSeedOf()`,
+  `tests/functional/tests/Behat/NatsSetupContext.php`), so a split line left it waiting for the service's 300 s
+  lifetime, then failing with `The signing service did not start:` and nothing after the colon (both push runs on
+  `main` of #169's and v5.11.1's merges went red this way). It now matches `$process->getOutput()`, everything the
+  process has printed so far, against the whole line (`/^listening on (\d+)\n/m`), and its exception names the
+  exit code and both outputs, so the next failure of this kind says why.
+
+- **A cluster example that fails says why** (#180). The examples on the test cluster failed in CI now and then, on
+  heads whose change had nothing to do with them, in three of five such runs with `exit 124` and no output: the first
+  wait took up to 60 s per server, and the runner stopped an example at 60 s. Every wait of an example (`waitUntil()`) now
+  gives up by the deadline the runner exports, 10 s before its limit (`EXAMPLE_DEADLINE`), prints its message at once,
+  and cuts the request timeout of its checks to what is left of it. The first wait of a cluster example
+  (`requireTestCluster()`) takes up to 20 s for the three servers together and names each server that did not create a
+  stream with three replicas, with the error of its last try, and the first cluster example of a run that gives up on a
+  wait prints how each server sees the cluster (meta leader, peers, routes) and the last 30 lines of each server's log.
+  The runner shows a failed example's whole output, and its first PHP fatal error on the `FAIL` line: the last 20 lines
+  it kept lost the message of an exception 17 frames deep, or of one followed by a second from a `finally`. The three
+  failover examples take the stream's leader from the `leader` field alone and wait for one, other than the stopped
+  server after the failover: by a reading of the server's source (v2.10.29), not reproduced, while a stream has no
+  leader a member of its group answers its info with every peer as a replica, sorted by name, and the first of them was
+  taken for the leader. What the examples assert is unchanged. The cause of the silent timeouts is not known yet; the
+  next red run names it.
 - **The `leaf-node.php` example no longer fails now and then (#182).** It read the queue depth right after the plain ACKs,
   which nothing waits for. It now waits for the count to reach 0, and a lost ACK still fails it.
 
