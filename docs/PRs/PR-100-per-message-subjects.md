@@ -51,6 +51,10 @@
 | `971491a` | Merge of `main` (`752772e`). Two conflicts: `setup()` read the live consumer on both sides, the branch's read kept, ahead of the filters, `main`'s dropped; and the README's "Upgrading from 5.10.1", `main`'s two items and "Tested by" line kept, the branch's item after them. The consumer configuration sets the filter right after the durable name again, so the request keeps 5.10.1's field order, which `main`'s tests of #145 compare byte for byte |
 | `69e012a` | The topic alone for a server before 2.10; the eight escaped mutants of the PR's code (below); the bound on `pause()` in `JetStreamInjectedNatsTransport`, and `LoginCombinationsTest` checking that its client does not reconnect, for the mutant that errored and the two that timed out |
 | `b9c6c0e` | The changelog and README: what changes without the option, the refusal of an overlapping pattern, the new tests in `docs/TESTS.md` and the "Tested by" lines, the mutation numbers |
+| `fbf73a8` | Merge of `main` (`b945b2d`: 5.11.0, then #138). Four conflicts: the README's upgrade notes, `main`'s "Upgrading from 5.10.1" as it is and the branch's two items after #138's under "Upgrading from 5.11.0", their two tests at the end of its "Tested by" line; the changelog, `main`'s side, so `[5.11.0]` stays as released, and the branch's items under `[Unreleased]`; `docs/TESTS.md`, both rows of the builder table and `main`'s mutation numbers; the functional app's `SendFailingMessagesCommand`, `main`'s four options and `subject`. One more git did not mark: each side added a fenced `php` block to the README, so `ReadmeExamplesTest` counts 10 |
+| `3265a5e` | 5.11.0 in place of 5.10.1 where a line means the last release without per-message subjects |
+| `30230ef` | `CLAUDE.md` and `STRUCTURE.md`: the filters `setup()` writes, `filter_subjects` whenever the union with the live consumer's has more than one entry, and `filter_subject` with the topic alone before NATS 2.10 |
+| `3867aba` | `examples/per-message-subjects.php`, the example the rule on retry paths asks for, and its rows in the README, `examples/README.md`, `docs/TESTS.md`, `STRUCTURE.md` and the changelog |
 
 ## What Was Measured
 
@@ -86,6 +90,8 @@ errored.
 - **Behat** (`tests/functional/features/nats_subjects.feature`): one consumer reading the topic and a stamped
   subject, a delayed stamped message, Symfony's retry keeping the subject, a stamped message routed to two
   transports, and the filters of an existing consumer widened, kept and not replayed.
+- **Example** (`examples/per-message-subjects.php`): the topic and a stamped subject through one consumer, and
+  Symfony's retry of a stamped message as a copy on its subject; on a server before 2.10, the refusal.
 
 ## Left Open
 
