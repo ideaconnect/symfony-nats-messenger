@@ -38,6 +38,7 @@ use IDCT\NatsMessenger\Stamp\NatsSubjectStamp;
 use IDCT\NatsMessenger\Stamp\ReceivedInNatsModeStamp;
 use IDCT\NatsMessenger\Stamp\UnrecoverableFailureStamp;
 use LogicException;
+use Psr\Container\ContainerInterface;
 use Psr\Log\LoggerInterface;
 use RuntimeException;
 use Symfony\Component\Messenger\Envelope;
@@ -106,9 +107,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
 
     /**
      * Whether the setup() now running warns about a nats-mode stream that loses what max_deliver stops
-     * ({@see warnIfNatsModeLosesWhatMaxDeliverStops()}): not when auto_setup runs it for a send.
+     * ({@see warnIfNatsModeLosesWhatMaxDeliverStops()}) and about a positive nak_delay that has no effect in
+     * symfony mode ({@see warnIfNakDelayHasNoEffect()}): not when auto_setup runs it for a send.
      */
-    private bool $warnAboutWhatMaxDeliverStops = true;
+    private bool $setupWarnsTheOperator = true;
 
     /** Tracks whether the one-shot {@see autoSetupIfEnabled()} provisioning has already run this instance. */
     private bool $autoSetupDone = false;
@@ -182,10 +184,12 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     private ?LoggerInterface $logger;
 
     /**
-     * Whether this transport has logged that Symfony's retry strategy is on while it is in nats mode
-     * ({@see warnThatSymfonysRetryStrategyIsOn()}), which it does once.
+     * The warnings this transport has logged, by name: each one is logged once per transport object
+     * ({@see firstReportOf()}).
+     *
+     * @var array<string, true>
      */
-    private bool $symfonysRetryStrategyReported = false;
+    private array $reportedOnce = [];
 
     /**
      * How long the max_deliver of the consumer, as the server last reported it, is trusted before
@@ -207,25 +211,11 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      */
     private bool $consumerUnreadableOnThisConnection = false;
 
-    /** Whether {@see consumersMaxDeliver()} has logged that the consumer could not be read, which it does once. */
-    private bool $consumerUnreadableReported = false;
-
-    /**
-     * Whether {@see consumersMaxDeliver()} has logged that the consumer's max_deliver is not the option's, which it
-     * does once.
-     */
-    private bool $maxDeliverMismatchReported = false;
-
     /**
      * Whether the stream was found to keep the delayed messages scheduled_messages publishes, or could not be checked
      * ({@see assertTheStreamKeepsDelayedMessages()}): then neither setup() nor a pull checks it again.
      */
     private bool $delayedMessagesChecked = false;
-
-    /**
-     * Whether {@see warnIfARetryLosesItsDelay()} has logged, which it does once.
-     */
-    private bool $retryDelayDroppedReported = false;
 
     /**
      * Creates a transport instance from DSN/options and optional serializer override.
@@ -243,8 +233,13 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      *                                           keeps it as well, for a warning in nats mode when Symfony's retry
      *                                           strategy is on ({@see warnThatSymfonysRetryStrategyIsOn()}). The
      *                                           bundle hands the application's logger to {@see NatsTransportFactory}.
+     * @param ContainerInterface|null $nonceSigners The services the nonce_signer option can name, by their ids: a
+     *                                           signer of the server's nonce that keeps the seed out of this process.
+     *                                           The bundle hands the factory a locator of the services tagged
+     *                                           {@see NatsTransportConfigurationBuilder::NONCE_SIGNER_TAG}. Without
+     *                                           it a transport that names a signer is refused when it is built.
      */
-    public function __construct(#[\SensitiveParameter] string $dsn, #[\SensitiveParameter] array $options, ?SerializerInterface $serializer = null, ?LoggerInterface $logger = null)
+    public function __construct(#[\SensitiveParameter] string $dsn, #[\SensitiveParameter] array $options, ?SerializerInterface $serializer = null, ?LoggerInterface $logger = null, ?ContainerInterface $nonceSigners = null)
     {
         $this->logger = $logger;
 
@@ -263,7 +258,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             $this->serializer = new PhpSerializer();
         }
 
-        $configuration = (new NatsTransportConfigurationBuilder())->build($dsn, $options, $logger);
+        $configuration = (new NatsTransportConfigurationBuilder())->build($dsn, $options, $logger, $nonceSigners);
         $this->configuration = $configuration;
         $this->topic = $configuration->topic;
         $this->streamName = $configuration->streamName;
@@ -467,11 +462,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      */
     private function warnIfARetryLosesItsDelay(Envelope $envelope, int $delayMs, bool $hadADeliveryToken): void
     {
-        if ($this->retryDelayDroppedReported || $envelope->last(ReceivedStamp::class) === null || RedeliveryStamp::getRetryCountFromEnvelope($envelope) <= 0) {
+        if ($envelope->last(ReceivedStamp::class) === null || RedeliveryStamp::getRetryCountFromEnvelope($envelope) <= 0 || !$this->firstReportOf('retry-delay-dropped')) {
             return;
         }
 
-        $this->retryDelayDroppedReported = true;
         if ($this->configuration->retryVia() !== RetryVia::NAK) {
             $this->logger?->warning(sprintf(
                 'retry_via=copy on stream "%s", subject "%s": Symfony\'s retry was published at once, without its delay of'
@@ -807,11 +801,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      */
     private function warnThatTheConsumerCouldNotBeRead(\Throwable $failure, ?array $known): void
     {
-        if ($this->consumerUnreadableReported) {
+        if (!$this->firstReportOf('consumer-unreadable')) {
             return;
         }
 
-        $this->consumerUnreadableReported = true;
         $this->logger?->warning(sprintf(
             'retry_via=nak on stream "%s": consumer "%s" could not be read for its max_deliver (%s), so %s tells which'
             . ' delivery is the last one.%s',
@@ -832,11 +825,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      */
     private function warnThatTheConsumersMaxDeliverIsNotTheOptions(?int $consumers, ?int $option): void
     {
-        if ($this->maxDeliverMismatchReported) {
+        if (!$this->firstReportOf('max-deliver-mismatch')) {
             return;
         }
 
-        $this->maxDeliverMismatchReported = true;
         $this->logger?->warning(sprintf(
             'retry_via=nak on stream "%s": consumer "%s" has max_deliver %s and the max_deliver option is %s. The'
             . ' transport follows the consumer, whose limit NATS applies. Run messenger:setup-transports to give the'
@@ -846,6 +838,20 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             self::describeMaxDeliver($consumers),
             self::describeMaxDeliver($option),
         ));
+    }
+
+    /**
+     * Whether the warning $name is logged now: true the first time this transport object asks, false after that.
+     */
+    private function firstReportOf(string $name): bool
+    {
+        if (isset($this->reportedOnce[$name])) {
+            return false;
+        }
+
+        $this->reportedOnce[$name] = true;
+
+        return true;
     }
 
     private static function describeMaxDeliver(?int $maxDeliver): string
@@ -871,11 +877,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      */
     private function warnThatSymfonysRetryStrategyIsOn(): void
     {
-        if ($this->symfonysRetryStrategyReported) {
+        if (!$this->firstReportOf('symfonys-retry-strategy')) {
             return;
         }
 
-        $this->symfonysRetryStrategyReported = true;
         $this->logger?->warning(sprintf(
             'retry_handler=nats on stream "%s", subject "%s": Symfony\'s retry strategy retried a message that NATS'
             . ' redelivers itself. Set max_retries: 0 on this transport (Symfony still retries a'
@@ -887,10 +892,41 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     }
 
     /**
+     * Logs a warning, once per transport object, when symfony mode has a positive nak_delay, which has no effect
+     * there (#117): only {@see sendNak()} reads {@see NatsTransportConfiguration::nakDelayMs()}, and only nats
+     * mode reaches it, through {@see handleFailedDelivery()} and through the NAK of a retry nats mode left out
+     * ({@see nakForRetry()}). Symfony mode TERMs a failed message instead, and Symfony's own retry strategy times
+     * its retry.
+     *
+     * Called from {@see get()} (a worker) and from {@see setup()}, guarded there the same as
+     * {@see warnIfNatsModeLosesWhatMaxDeliverStops()}: not when auto_setup runs setup() for a send. A send is not
+     * provisioning and never calls this on its own, for the same reason that guard exists - the transport is
+     * built once per request under PHP-FPM, and a warning at every send would repeat on every such request.
+     */
+    private function warnIfNakDelayHasNoEffect(): void
+    {
+        if ($this->configuration->nakDelayMs() === 0 || $this->configuration->retryHandler() !== RetryHandler::SYMFONY || !$this->firstReportOf('nak-delay-without-effect')) {
+            return;
+        }
+
+        $this->logger?->warning(sprintf(
+            'nak_delay=%s on stream "%s", subject "%s" has no effect with retry_handler: symfony: the transport'
+            . ' TERMs a failed message, and Symfony\'s retry strategy times its retry. Remove nak_delay, or use'
+            . ' retry_handler: nats.',
+            $this->configuration->nakDelayMs() / 1000,
+            $this->streamName,
+            $this->topic,
+        ));
+    }
+
+    /**
      * Pulls and decodes a batch of envelopes from JetStream.
      *
      * Fetches up to {@see NatsTransportConfiguration::batching()} messages with the
-     * configured timeout. A pull that found no messages (JetStream status 408, or 404) is an
+     * configured timeout. Symfony's Worker passes Messenger's fetch size from Messenger 8.1 on; it is not
+     * used here, because {@see NatsTransportConfiguration::batching()} decides the pull and a larger pull
+     * waits up to {@see NatsTransportConfiguration::maxBatchTimeoutMs()} for its messages. A pull that found
+     * no messages (JetStream status 408, or 404) is an
      * empty result, and so is one the server did not answer, though the next operation then checks
      * the connection first, unless ping_after_idle is 0. A missing consumer or stream does not report
      * 404 but 503, or 409 when the consumer is deleted mid-pull, and without auto_setup that
@@ -910,21 +946,33 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * instead, in either mode ({@see pullEndedByTheServer()}). So is a 503 from a server that is going
      * away, in a graceful stop or lame duck mode, which the client's diagnosis of the 503 tells from a
      * missing consumer ({@see pullMetAServerGoingAway()}, #106).
+     * With creds_file, a pull the server ended at the expiry of the JWT the connection logged in with
+     * (`User Authentication Expired`) is an empty batch too while the file holds a JWT that has not expired, which the
+     * next connection logs in with ({@see pullEndedByAnExpiryTheFileRenewed()}).
      *
      * A pull the server refuses because the connection is at its subscription limit fails with a
-     * TransportException that names the stream, the consumer and the limit ({@see fetchBatchMessages()}).
+     * TransportException that names the stream, the consumer and the limit ({@see fetchBatchMessages()}). So does
+     * a pull the server refuses because the connection's user may not pull from the consumer, naming the subject
+     * the user needs to publish to (#130).
      *
      * Each envelope carries its delivery token in a TransportMessageIdStamp, and in nats mode a
      * {@see ReceivedInNatsModeStamp} with the same token as well, by which
      * {@see EventListener\AddUnrecoverableFailureStampListener} tells the deliveries whose failure this
      * mode reads from those of other receivers (#125).
      *
+     * The fetch size is declared in a comment, as ReceiverInterface declares it until Symfony 9, and never as
+     * a real parameter: a real one would stop a subclass that overrides get(): iterable from loading.
+     *
+     * @param int $fetchSize Messenger's best-effort hint, since Messenger 8.1; not used (see above).
+     *
      * @return iterable<Envelope>
      *
-     * @throws TransportException If the pull fails because the connection is at its subscription limit.
+     * @throws TransportException If the pull fails because the connection is at its subscription limit, or because
+     *                            its user may not pull from the consumer.
      */
-    public function get(): iterable
+    public function get(/* int $fetchSize = 1 */): iterable // @phpstan-ignore parameter.notFound (declared in a comment, as ReceiverInterface declares it until Symfony 9)
     {
+        $this->warnIfNakDelayHasNoEffect();
         $this->autoSetupIfEnabled();
         // A worker is the process that sends Symfony's delayed retries, so it checks before its first pull.
         $this->assertTheStreamKeepsDelayedMessages(null);
@@ -937,6 +985,12 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             if ($messages === null) {
                 return [];
             }
+        } catch (ConnectionException $exception) {
+            if (!$this->pullEndedByAnExpiryTheFileRenewed($exception)) {
+                throw $exception;
+            }
+
+            return [];
         }
 
         foreach ($messages as $message) {
@@ -1319,11 +1373,18 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
 
     /**
      * Opens NATS connection and initializes JetStream context.
+     *
+     * The context is made for the configured JetStream domain or API prefix, when one is set, so that every JetStream
+     * API request of the transport goes there instead of to `$JS.API.`: the JetStream of a leaf node's hub, or another
+     * account's imported API. Publishes and acknowledgements keep their own subjects either way.
      */
     protected function connect(): void
     {
         $this->client->connect()->await();
-        $this->jetStream = $this->client->jetStream();
+        $this->jetStream = $this->client->jetStream(
+            domain: $this->configuration->jetStreamDomain(),
+            apiPrefix: $this->configuration->jetStreamApiPrefix(),
+        );
     }
 
     /**
@@ -1426,8 +1487,9 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             }
 
             // The live stream: an update leaves an existing stream's retention as it was.
-            if ($this->warnAboutWhatMaxDeliverStops) {
+            if ($this->setupWarnsTheOperator) {
                 $this->warnIfNatsModeLosesWhatMaxDeliverStops($streamInfo);
+                $this->warnIfNakDelayHasNoEffect();
             }
 
             // A setup() that changed stream_replicas reaches the consumer while NATS may still be moving it.
@@ -1516,9 +1578,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * done-flag is set only after {@see setup()} succeeds, so a transient provisioning failure is
      * retried on the next call rather than silently skipped.
      *
-     * A setup for a send does not warn about a nats-mode stream that loses what max_deliver stops: that warning is
-     * for the operator, who runs `messenger:setup-transports` or a worker, and a process that only sends sets the
-     * stream up once per transport object, which is once per request under PHP-FPM.
+     * A setup for a send does not warn about a nats-mode stream that loses what max_deliver stops, nor about a
+     * nak_delay without effect: those warnings are for the operator, who runs `messenger:setup-transports` or a
+     * worker, and a process that only sends sets the stream up once per transport object, which is once per request
+     * under PHP-FPM.
      */
     private function autoSetupIfEnabled(bool $toSend = false): void
     {
@@ -1535,11 +1598,11 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             return;
         }
 
-        $this->warnAboutWhatMaxDeliverStops = !$toSend;
+        $this->setupWarnsTheOperator = !$toSend;
         try {
             $this->setup();
         } finally {
-            $this->warnAboutWhatMaxDeliverStops = true;
+            $this->setupWarnsTheOperator = true;
         }
         $this->autoSetupDone = true;
         $this->reconnectsAtSetup = $this->clientOwnsRecovery() ? $this->client->statistics()->reconnects : null;
@@ -1684,9 +1747,11 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      *
      * nats-server answers a pull with 503 (no responders) whenever nothing is subscribed to the consumer's pull subject:
      * when the consumer does not exist, and also while a server that is going away has stopped the consumer and not yet
-     * closed the connection. In a graceful stop that moment lasts about 10 ms for each durable consumer on a file stream
-     * on NATS 2.15; in lame duck mode it lasts the whole grace period (10 s by default, on every version), since the
-     * server stops JetStream at once and keeps the connections open. The pull alone cannot tell them apart. The
+     * closed the connection, on a server released before nats-server 2.14.10 and 2.15.3 (those two close the client
+     * connections before they stop JetStream, and give no 503 from a stop). In a graceful stop that moment lasts about
+     * 10 ms for each durable consumer on a file stream on NATS 2.15; in lame duck mode it lasts the whole grace period
+     * (10 s by default), since such a server stops JetStream at once and keeps the connections open. The pull alone
+     * cannot tell them apart. The
      * client's diagnoseNoResponders() (client 2.29) does: it asks for the consumer while it watches the connection. A
      * server that stays answers; one that is going away answers nothing, and closes the connection or announces lame
      * duck mode, which ends the wait without request_timeout, also when the client keeps the question across its
@@ -1720,6 +1785,41 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     }
 
     /**
+     * Whether a pull failed because the server ended the connection at the expiry of the JWT it logged in with, while the
+     * creds_file holds a JWT that has not expired.
+     *
+     * At the expiry of a user's JWT nats-server sends `-ERR 'User Authentication Expired'` and closes the connection. The
+     * pull in flight fails with that frame's error, or with reconnect off as `Reconnect is disabled` with the frame's
+     * error as its previous one, and a running worker stops on it, though the next connection reads the file again and
+     * logs in with the JWT it holds now ({@see Options\CredentialsFile}). So while that JWT has not expired the pull is an
+     * empty batch. The next operation checks the connection first, as the failed pull armed that check
+     * ({@see awaitOnConnection()}): without reconnect the client is closed and the transport dials again, with it the
+     * client has recovered or is recovering on its own.
+     *
+     * Only with creds_file: a jwt option is fixed for the life of the transport, and stopping with the server's error
+     * is the clearer outcome there. Only for the user's JWT: a new user JWT cannot cure `Account Authentication Expired`.
+     * And only while the file's JWT has not expired, so that a file nobody renewed stops the worker with the server's
+     * reason rather than with a bare `Authorization Violation` at the next connect. A connection lost without that
+     * frame, such as `Reconnect is disabled` over a broken pipe, stays a lost connection. The text is matched, as
+     * {@see pullEndedByTheServer()} matches it: the client's own classifier is internal.
+     */
+    private function pullEndedByAnExpiryTheFileRenewed(ConnectionException $exception): bool
+    {
+        $credentialsFile = $this->configuration->credentialsFile();
+        if ($credentialsFile === null) {
+            return false;
+        }
+
+        for ($cause = $exception; $cause !== null; $cause = $cause->getPrevious()) {
+            if (stripos($cause->getMessage(), 'User Authentication Expired') !== false) {
+                return $credentialsFile->holdsAnUnexpiredJwt();
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Pulls one raw batch from the configured durable consumer.
      *
      * A pull needs a second subscription on the connection, its reply inbox, next to the reply inbox of the
@@ -1731,6 +1831,13 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * gets the same treatment. The pull still counts as an operation that failed on the connection
      * ({@see awaitOnConnection()}): the server sends the same error when an account's limit is lowered below what
      * the connection holds, and then closes the connection right behind it.
+     *
+     * A pull the connection's user may not publish (`$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`) is refused by
+     * the server with a permissions violation, and the client fails it at once with a PermissionViolationException
+     * (client ideaconnect/php-nats-jetstream-client#260). It becomes a TransportException too, naming the stream, the
+     * consumer and the subject the user needs to publish to, with the client's exception as its previous one (#130),
+     * so a worker stops with that error instead of reading the refusal as an empty pull for ever. It does not count
+     * as a failure on the connection: the server answered and keeps the connection open.
      *
      * @return list<NatsMessage>
      */
@@ -1745,6 +1852,13 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
                 $this->configuration->batching(),
                 $this->configuration->maxBatchTimeoutMs()
             ));
+        } catch (PermissionViolationException $refused) {
+            throw new TransportException(sprintf(
+                'Cannot pull from NATS stream "%s", consumer "%s". Grant the worker permission to publish to "%s".',
+                $this->streamName,
+                $this->configuration->consumer(),
+                $refused->getSubject(),
+            ), previous: $refused);
         } catch (SubscriptionLimitException $limit) {
             throw new TransportException(sprintf(
                 'Cannot pull from NATS stream "%s", consumer "%s": the subscription limit was exceeded. '
@@ -1912,8 +2026,9 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * limit and keeps the connection open, but it sends the same error when an account's limit is lowered below
      * what the connection holds, and then closes the connection about 20 ms later. The error cannot tell the two
      * apart, so the check stays: an open connection answers the PING and is kept, a closed one is replaced. A
-     * request refused for lack of permission (PermissionViolationException, client 2.30.0) does not count: the server
-     * answered it and keeps the connection open, as it does for every publish of that user it refuses.
+     * request refused for lack of permission (PermissionViolationException, client 2.30.0) does not count, nor does a
+     * pull refused that way (#130): the server answered it and keeps the connection open, as it does for every
+     * publish of that user it refuses.
      *
      * The call is passed as a closure that starts it, not as its Future (#115). With zend.exception_ignore_args off,
      * the default without a php.ini, the trace of an exception raised in the event loop records the arguments of
@@ -2362,12 +2477,14 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * was gone, with no failure-transport copy (measured on nats-server 2.15.2, one server and three replicas). NATS
      * calls this intended (ADR-51, "Stream Retention Interaction"; nats-server issue #7408).
      *
-     * Checked by setup(), before it writes the stream ({@see assertTheStreamToSetUpKeepsDelayedMessages()}), and by a
-     * worker before its first pull, since a worker sends Symfony's delayed retries; a process that only publishes is
-     * not checked. A stream with limits or work-queue retention passes, and so does an interest stream with a consumer
-     * whose filter covers the delayed subjects, such as one an operator added that nobody pulls from (ADR-51's
-     * pinning consumer). Once it passes it is not checked again by this transport object. A stream or consumer list a
-     * user may not read is logged once and let through, as the permission is the user's. A stream that does not exist
+     * Checked by setup(), before it writes the stream ({@see assertTheStreamToSetUpKeepsDelayedMessages()}), which
+     * auto_setup runs for the first get() or send(), and by a worker before its first pull, since a worker sends
+     * Symfony's delayed retries; without auto_setup a process that only publishes is not checked. A stream with limits
+     * or work-queue retention passes, and so does an interest stream with a consumer whose filter covers the delayed
+     * subjects, such as one an operator added that nobody pulls from (ADR-51's pinning consumer). Once it passes it is
+     * not checked again by this transport object. A stream or consumer list a user may not read is logged once and let
+     * through, as the permission is the user's; in setup(), which reads the stream itself first
+     * ({@see assertTheStreamToSetUpKeepsDelayedMessages()}), only the consumer list is. A stream that does not exist
      * is not checked yet: the pull reports it, or auto_setup creates it and checks it. Any other failure propagates, as
      * the pull's would: the first form of 5.9.1 took a failed dial for an unreadable stream, logged it, dialled again
      * for the pull, and never checked again on that transport object.
@@ -2432,6 +2549,11 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * never turns it off again, so a refusal after the write, as up to the first form of 5.9.1, left the stream with
      * schedules on, and the first remedy the refusal names, turning scheduled_messages off, then failed with "message
      * schedules can not be disabled".
+     *
+     * The stream that exists is read here with {@see getExistingStream()}, so a user who may not read it
+     * ($JS.API.STREAM.INFO.<stream>) fails setup(), and with auto_setup the get() or send() that ran it, where the check
+     * before the first pull logs the refusal and lets the worker go on (#130). A consumer list the user may not read is
+     * let through with a warning here too.
      */
     private function assertTheStreamToSetUpKeepsDelayedMessages(StreamConfiguration $streamConfiguration): void
     {
