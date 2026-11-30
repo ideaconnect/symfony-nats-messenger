@@ -1484,7 +1484,7 @@ The transport has no option that leaves such a message in a work-queue or intere
 `give_up_via: nak` ([#119](https://github.com/ideaconnect/symfony-nats-messenger/pull/119)), not taken for the
 reasons in [docs/PRs/PR-113-symfony-retry-via.md](docs/PRs/PR-113-symfony-retry-via.md) ("Rejected Alternatives").
 
-> **Tested by:** the Behat scenarios `Failed message routed to Symfony failure transport via TERM` (`nats_term.feature`) and `A message that keeps failing is retried through NAKs, then given up on with one failure copy` (`nats_retry_via.feature`), each with a failure transport on a NATS stream of its own that `messenger:stats` counts. Not in the suite: Symfony's `messenger:failed:*` commands on that transport, and what a TERM leaves on each retention, measured by hand with Symfony's Worker and commands on Symfony Messenger 7.4.0 and 8.2.0 and nats-server 2.10.29 and 2.15.3 (#128).
+> **Tested by:** the Behat scenarios `Failed message routed to Symfony failure transport via TERM` (`nats_term.feature`) and `A message that keeps failing is retried through NAKs, then given up on with one failure copy` (`nats_retry_via.feature`), each with a failure transport on a NATS stream of its own that `messenger:stats` counts, and the outline `A message given up on without a failure transport stays on a limits stream and leaves a <retention> one, with retry_via <via>` of `nats_retry_copy.feature` for what a TERM leaves on each retention. Not in the suite: Symfony's `messenger:failed:*` commands on that transport, measured by hand with Symfony's Worker and commands on Symfony Messenger 7.4.0 and 8.2.0 and nats-server 2.10.29 and 2.15.3 (#128).
 
 ### Long-Running Handlers (`--keepalive`)
 
