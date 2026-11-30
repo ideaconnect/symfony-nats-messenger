@@ -141,6 +141,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **The lists of feature files and examples, and the `fetchBatchMessages()` docblock** (#179): the lists of feature
+  files and of examples in `STRUCTURE.md` and the table of feature files in `tests/functional/README.md` name every
+  file, and the table of examples in `docs/TESTS.md` gets the row of `external-signer.php`. The docblock of
+  `fetchBatchMessages()` says what client 2.36.1 and later fail, and the two cases 2.36.1 does not fail, instead of
+  citing ideaconnect/php-nats-jetstream-client#260.
 - **The README lists the permissions a worker's NATS user needs** (#130, "Permissions a Worker Needs"): publish to the
   pull subject `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`; to the reply subjects of the deliveries, in the v1
   form `$JS.ACK.<stream>.<consumer>.>` and, on a server with the feature flag `js_ack_fc_v2` (NATS 2.14 and later), the
@@ -180,6 +185,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#126).
 - **`examples/serializer-exception.php`**: one sentence that it builds the transport directly, without
   FrameworkBundle, so the `SigningSerializer` wrapper above never applies to it (#126).
+- **Docs brought in line with 5.9.1 and 5.10.0** (#124): the README's retry table and the record of #113 say that
+  before Messenger 8.1 a message that cannot be decoded stops the worker; `docs/TESTS.md` keeps the mutation score
+  with the run it comes from, and the README and `infection.json5` point to it; the README names the examples that
+  need the test cluster without counting them, and STRUCTURE.md lists `nats-retry-on-a-cluster`; `docs/TESTS.md`
+  names the 19 unit tests it lacked; CLAUDE.md, AGENTS.md and STRUCTURE.md describe the refusal of
+  `scheduled_messages` on an interest stream nothing has interest in, and the consumer's own `max_deliver` that
+  `retry_via: nak` follows; AGENTS.md names the `### Testing & CI` and `### Documentation` categories this
+  changelog uses, and the guides ask for a `docs/PRs/` file for a contributor's pull request only.
 
 ## [5.11.0] - 2026-11-29
 

@@ -98,8 +98,6 @@ errored.
 - **Removing a pattern or an old topic** is manual (`nats consumer edit`, `nats stream edit`): on a stream that
   several transports share, or one an operator edited, the transport cannot tell its own old pattern from a subject
   someone else needs.
-- **`infection.json5`** still quotes 1768 of 1793 and a headroom of 64 in its comment; `docs/TESTS.md` has the
-  numbers of this head.
 - **`JetStreamInjectedNatsTransport`** is a third copy of the test doubles in `tests/unit/NatsTransportTest.php`,
   which another test file cannot load, and `filterSubjectsOf()` could read the config through `configOf()`. Both
   left as they are in this round.
