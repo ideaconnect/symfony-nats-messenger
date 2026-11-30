@@ -7,6 +7,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Testing & CI
+
+- **A pull request's CI run is cancelled when a newer commit of the pull request starts one** (#170), running or
+  pending, so the runners go to the current heads. Runs started by a push to `main` or `new-client` are never
+  cancelled: each has a concurrency group of its own.
+- **Two Behat scenarios and the example `serializer-exception.php` pin what an exception of the serializer other
+  than a `MessageDecodingFailedException` costs** (#126), through a serializer whose `decode()` always throws a
+  `\RuntimeException`. What settles it depends on the installed Symfony Messenger release: from 8.1 on,
+  FrameworkBundle's `SigningSerializer` wraps the transport's serializer whenever a message type requires a
+  signature, so the first consumer settles it as a decoding failure, with one delivery, one `MSG_TERMINATED` and
+  no `MAX_DELIVERIES`, and the second, which never meets it, runs to its time limit too, with or without
+  `max_deliver`. Before 8.1, and for a transport built without the bundle: without `max_deliver` it comes back
+  every `ack_wait` and stops a worker each time, the same in `retry_handler: symfony` and `nats`; with
+  `max_deliver: 1` and two consumers, the first stops on the exception and the second runs to its time limit, with
+  NATS publishing `MAX_DELIVERIES` once the delivery's `ack_wait` expires, with nobody pulling. The functional app
+  gains `App\Serializer\ErrorSerializer` (encodes through Symfony's `PhpSerializer`, always throws from
+  `decode()`), registered by its class name like every service under `src/`.
+- **Three new unit tests pin "each warning once per transport object"** (README, "Logging"; #129):
+  `testAConsumerUnreadableForTwoReasonsIsLoggedOnce` (two retries unreadable for two different messages still log
+  one warning, with the first), `testAConsumersLimitThatChangesIsLoggedOnce` (the consumer's limit read as 4 and
+  then, a minute later, as 6, both above the option, still log one warning, with the first value),
+  `testASendThatIsNoRetryLeavesTheDelayWarningForTheFirstRetry` (data provider: an application's own delayed
+  message, a received message with no retry count, and a delayed message not received here, each followed by a
+  genuine retry, which still gets the delay warning).
+
+### Documentation
+
+- **README, "Creating Custom Serializers"**: a new paragraph, "What `decode()` must throw", on what decides
+  whether a message is one that cannot be decoded or an exception that leaves it for redelivery, per Symfony
+  Messenger release (through FrameworkBundle, 8.1 and later wrap every transport serializer that needs a signature
+  into one that always throws `MessageDecodingFailedException`; before 8.1, and for a transport built without the
+  bundle, what `decode()` throws decides), what each costs, and how `AbstractEnveloperSerializer` and Symfony's
+  `SerializerInterface` tell the two apart; one clause each added to "Upgrading from 5.9.1", "Upgrading from
+  5.10.0", "Which warnings make a message one that cannot be decoded" and `docs/symfony_retry_via.md`'s "A message
+  that cannot be decoded" linking back to it, and one sentence added to "Any other exception of the serializer"
+  (#126).
+- **`examples/serializer-exception.php`**: one sentence that it builds the transport directly, without
+  FrameworkBundle, so the `SigningSerializer` wrapper above never applies to it (#126).
+- **Docs brought in line with 5.9.1 and 5.10.0** (#124): the README's retry table and the record of #113 say that
+  before Messenger 8.1 a message that cannot be decoded stops the worker; `docs/TESTS.md` keeps the mutation score
+  with the run it comes from, and the README and `infection.json5` point to it; the README names the examples that
+  need the test cluster without counting them, and STRUCTURE.md lists `nats-retry-on-a-cluster`; `docs/TESTS.md`
+  names the 19 unit tests it lacked; CLAUDE.md, AGENTS.md and STRUCTURE.md describe the refusal of
+  `scheduled_messages` on an interest stream nothing has interest in, and the consumer's own `max_deliver` that
+  `retry_via: nak` follows; AGENTS.md names the `### Testing & CI` and `### Documentation` categories this
+  changelog uses, and the guides ask for a `docs/PRs/` file for a contributor's pull request only.
+
+## [5.11.0] - 2026-11-29
+
+A **minor** release: two new logins, a transport on a leaf node or behind an account import, and three fixes. In nats
+mode a failure of several handlers is TERMed only when every handler failed for good, and NAKed otherwise, whichever
+handler ran first (#125); the bundle registers the new `AddUnrecoverableFailureStampListener` for it, and an application
+without the bundle registers it itself. `setup()` keeps the metadata and the description of a durable consumer that
+exists, where every `setup()` cleared them (#145). `get()` declares Messenger's fetch size, so Symfony's
+`DebugClassLoader` no longer reports a deprecation (#150). New options: `creds_file`, a JWT login from a `.creds` file
+read on every connect, so a rotated JWT is picked up without a restart (#104); `nonce_signer`, an NKey or JWT login
+whose seed stays out of PHP (#105); `jetstream_domain` and `jetstream_api_prefix`, the JetStream of a leaf node's hub or
+of another account (#173). A positive `nak_delay` with `retry_handler: symfony`, where it has no effect, now logs a
+warning (#117). ⚠️ The refusals of `jwt` and `nkey` without a signer are worded anew. The transport now requires
+`idct/php-nats-jetstream-client` `^2.34.0` and declares `psr/container`. Tests and docs follow Symfony Messenger 8.1.12
+and 8.2 (#140, #141, #149, #154), every retry path has a Behat scenario and an example (#123), and the docs name
+nats-server 2.14.10 and 2.15.3 as the releases whose stop gives a pull no 503 (#157).
+
 ### Fixed
 
 - **`get()` now declares Messenger's fetch size** (#150). Symfony Messenger 8.1 added a `$fetchSize` hint to
@@ -47,6 +110,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`jetstream_domain` and `jetstream_api_prefix`: a transport on a leaf node uses the JetStream of its hub, and one in
+  an account that imports another account's JetStream API uses that one** (#173). On a leaf node without JetStream of
+  its own, whose hub runs JetStream under a domain, every JetStream API request on `$JS.API.` gets no responder: up to
+  now `messenger:setup-transports` failed with `No JetStream responder for subject $JS.API.STREAM.INFO.<stream>`, a
+  worker's first pull with `JetStream pull request ended with status 503`, and `messenger:stats` showed 0 while the
+  hub's stream held the messages; only `send()` worked, to a stream someone else had created. With `jetstream_domain`
+  the transport's JetStream context sends every API request to `$JS.<domain>.API.`, and with `jetstream_api_prefix`
+  under the prefix the account imports the API with (`JS.from-a.API`); `connect()` hands them to the client's
+  `NatsClient::jetStream(domain: ..., apiPrefix: ...)`, the one place the context is made. Publishes and
+  acknowledgements keep their own subjects. Both are null by default and come from the options or the DSN query. The
+  builder refuses a blank value, the two together, and what the client's own rule (`JetStreamApi::resolvePrefix()`)
+  refuses, when the transport is built: a domain with `.`, `*`, `>`, whitespace or a control character, and a prefix
+  with an empty token, `*`, `>` or whitespace. Its message names the option, repeats the value only when it is plain,
+  and chains nothing, as the client's message repeats the value as it was typed. Measured on nats-server 2.10.29 to
+  2.15.3, through a leaf node and through an account import. The README's new section "JetStream Domains and Leaf
+  Nodes" says what else differs on a leaf node: a missing consumer gives empty pulls instead of a 503, and the
+  version checks read the leaf node's release.
+- **A positive `nak_delay` with `retry_handler: symfony` now warns once per transport object (#117)**: only
+  `sendNak()` reads the option, and only nats mode's NAKs reach it, so in symfony mode, the default, it never
+  applied. Symfony mode TERMs a failed message and Symfony's own retry strategy times the retry; the warning is
+  logged from `get()` (a worker) and from `setup()` run directly (`messenger:setup-transports`), not from the
+  `setup()` a send's `auto_setup` runs, which a PHP-FPM process runs once per request and would otherwise repeat
+  it there. Refusing the option outright is left for a future major release (#167).
+- **`creds_file`: a JWT login from a user's `.creds` file, read on every connect, and a worker that goes on through the
+  expiry of its JWT** (#104). The option takes the path of the file `nsc generate creds` writes, in the options, the DSN
+  query or `%env()%`. The client asks the file for the JWT on every connect and reconnect (its `jwtProvider`) and signs
+  the server's nonce with the seed of that same read (the file is its nonce signer), so a file replaced while the
+  process runs, as a rotation writes it, gives the next connection its new JWT. A file that is missing or cannot be used
+  at a connect fails that connection; nothing of an earlier read is used. At the build the file is checked as a connect
+  reads it, and refused when it is not a readable file with a JWT and a user's seed, as are an empty, blank or
+  non-string value and `creds_file` next to `jwt`, `nkey`, `nkey_seed`, `nonce_signer`, a username, a password or a
+  token. No error repeats the file's text or chains the client parser's exception, whose frames hold the seed. With
+  `creds_file`, `get()` reads the server's `User Authentication Expired`, on the exception or a previous one, as an empty
+  pull while the JWT the file holds now has not expired, and the next operation checks the connection first; a file
+  still holding the expired JWT, `Account Authentication Expired` and a transport without `creds_file` stop the worker
+  as before.
+  `Options\CredentialsFile`, `NatsTransportConfiguration::credentialsFile()`, `pullEndedByAnExpiryTheFileRenewed()`.
+  `tests/nats/auth/generate.sh` writes nsc's `.creds` files of three test users, which `.gitignore` keeps out of the
+  repository, the operator-mode scenarios log in from them, and `examples/creds-login.php` shows the rotation.
+- **`nonce_signer`**, a login with an NKey or a JWT whose seed stays out of the PHP process (#105). The option holds the
+  id of a service of the application that implements the client's `IDCT\NATS\Auth\NonceSignerInterface` and signs the
+  server's nonce, for example by asking a KMS, an HSM, Vault or a sidecar; it can come from the options, the DSN query or
+  `%env()%`, so each transport can log in as a user of its own. Next to it `nkey` is the user's public key, which the
+  CONNECT carries as it is (the interface cannot tell which key it signs with), or `jwt` the user's JWT. The bundle
+  autoconfigures the interface with the tag `idct_nats_messenger.nonce_signer` and hands `NatsTransportFactory` a
+  `tagged_locator` of that tag, a new optional second constructor argument `$nonceSigners`, which reaches the transport
+  as its new optional fifth argument and `NatsTransportConfigurationBuilder::build()` as its fourth. The id is looked up
+  when the transport is built, and the client gets the service itself. Refused then: `nonce_signer` with neither `nkey`
+  nor `jwt` (the client would send no credentials and log in as the server's `no_auth_user` or anonymously), next to
+  `nkey_seed`, a username, a password or a token, a blank or non-string value, an id the locator does not have, a
+  transport built without the locator, a service that does not implement the interface, and next to it an `nkey` that is
+  not a user's public key. The message names the id when it looks like one and never repeats a value that may be a
+  credential. An application's own entry for the factory replaces the bundle's and needs
+  `$nonceSigners: !tagged_locator idct_nats_messenger.nonce_signer` for this. The bundle registers the interface for
+  autoconfiguration in its `build()`, so an application that autoconfigures it in its kernel's `build()` keeps its own
+  tag next to the bundle's; another bundle that autoconfigures it in its extension makes the container fail to build, as
+  Symfony's `merge()` refuses an interface autoconfigured twice. `composer.json` now declares
+  `psr/container` (`^1.1 || ^2.0`), which Symfony's DependencyInjection already installed. The example
+  `external-signer.php` logs in with the seed in a second process; README "External Signer".
+- The refusals of `jwt` and `nkey` without a signer name both sources of one: "The jwt option needs a signer, from
+  nkey_seed or nonce_signer" and "The nkey option needs a signer, from nkey_seed or nonce_signer", where they said
+  "needs nkey_seed".
+
 - **`AddUnrecoverableFailureStampListener`**, a `WorkerMessageFailedEvent` subscriber the bundle registers
   (`kernel.event_subscriber`), for the fix above. For a `HandlerFailedException` it adds an `UnrecoverableFailureStamp`
   (not sendable) saying whether every exception it wraps directly is unrecoverable, and the worker passes that envelope
@@ -69,8 +195,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   copy. An application without the bundle registers it in its services.yaml with the `kernel.event_subscriber` tag,
   and a worker built by hand adds it to its event dispatcher with `addSubscriber()` (README, "Retry Handler Behavior").
 
+### Changed
+
+- **`idct/php-nats-jetstream-client` `^2.34.0`** (#173), in `composer.json` and in the functional test app: 2.34.0 is
+  the first release whose `NatsClient::jetStream()` takes a JetStream domain or an API prefix, which the two new options
+  need. `composer update` installs it.
+
 ### Testing & CI
 
+- **A transport whose JetStream API requests go under a domain or a prefix (#173)**:
+  `testBuildAcceptsAJetStreamDomainOrApiPrefixFromTheOptionsAndTheDsnQuery`,
+  `testBuildRefusesAJetStreamDomainOrApiPrefixTheClientWouldRefuse` (data provider: both together, also with one from
+  the DSN query; an empty, a blank and a non-string value; `a.b`, `a*`, `a>`, `h ub` as a domain and `a..b`, `.a`,
+  `a.*` as a prefix, each with the whole message and no previous exception), `testReadmeLeafNodeOptionsAreAccepted`,
+  and new rows of `SecretsInExceptionsTest`'s `plainMistakes` (a plain domain or prefix is repeated) and
+  `shortNamesWithACharacterOfAQuery` (one with a `;`, a second `?` or an encoded `&` is not), whose two tests now also
+  assert that the exception chains nothing. `JetStreamDomainTest` runs the real client over the scripted server:
+  `testTheContextOfARealConnectHasTheApiPrefixOfTheDomainOrThePrefix` (`$JS.hub.API.`, `JS.from-a.API.` and `$JS.API.`,
+  the options from the options map and from the DSN query) and
+  `testSetupGetAndTheMessageCountSendTheirRequestsUnderTheDomainOrThePrefix` (`setup()`, `get()` and
+  `getMessageCount()` send every request under the prefix and none under `$JS.API.`). `SubscriptionLimitNatsServer`
+  takes the API prefix it answers under (`$JS.API.` by default) and, with `answersSetup`, answers the stream and
+  consumer creation of `setup()`. Both `JetStreamDomainTest` tests turn red with `connect()` without the arguments, with
+  the domain passed as the prefix and with the two swapped, and
+  `testTheContextOfARealConnectHasTheApiPrefixOfTheDomainOrThePrefix` also with the options read from the options map
+  alone (its two DSN-query rows).
+- **The Behat feature `nats_leaf_node.feature`** on two new test servers, `nats-hub` (JetStream under the domain
+  `hub`, `tests/nats/nats-hub.conf`, port 4232) and `nats-leaf` (no JetStream, `tests/nats/nats-leaf.conf`, port 4231):
+  through the leaf node with `jetstream_domain: hub` setup, three sends, `messenger:stats` 3, a worker that handles the
+  three and stops on its count, and `messenger:stats` 0; without the option the setup fails with
+  `No JetStream responder for subject $JS.API.STREAM.INFO.stream`. Both CI jobs wait for the two ports, the failure
+  logs and `netstat` cover them, and the oldest-server check lists both containers. **The example `leaf-node.php`**
+  shows the same with the transport alone, and checks that the stream lives on the hub.
+- **A positive `nak_delay` with `retry_handler: symfony` (#117)**: `testGetWarnsOnceAboutANakDelayThatHasNoEffect`
+  (data provider: `nak_delay` from the options, from the DSN, with `retry_via: copy` spelled out, and with
+  `auto_setup`; two pulls give one warning with the value in seconds, and a `setup()` afterwards still leaves
+  that one), `testSetupAloneWarnsOnceAboutANakDelayThatHasNoEffect` (`messenger:setup-transports` runs only
+  `setup()`), `testSendNeverWarnsAboutANakDelayThatHasNoEffect` (data provider: `auto_setup` on and off; two
+  sends log nothing, a `setup()` afterwards logs the one warning), `testNoNakDelayWarningFromGetSetupOrSend`
+  (data provider: no `nak_delay`, `nak_delay: 0` from the options and the DSN, nats mode with `nak_delay` from
+  the options and the DSN; `get()`, `setup()` and `send()` log nothing),
+  `testNakDelayWarningGoesNowhereWithoutALoggerAndGetSetupAndSendStillRun` (without a logger, `get()`, `setup()`
+  and `send()` all still run).
 - **Two new unit tests pin what `--keepalive` and a stop inside a pull settle, through Symfony's Worker**
   (#141): `testKeepaliveThroughTheWorkerCoversTheWholePullFromMessenger8112On` (`batching: 2`, a pull of two,
   `StopWorkerOnMessageLimitListener(2)`, a handler that calls `$worker->keepalive(null)` once per run: from
@@ -164,6 +330,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **The counts after #174, and what `JetStreamDomainTest`'s sabotage shows** (#175): the README says 1672 unit tests
+  (was 1641), and the README, `docs/TESTS.md` and the comment in `infection.json5` say 1998 of 2026 mutants killed (was
+  1958 of 1986, stale since #159). `docs/TESTS.md` and the #173 entry under Testing & CI said that every test turns red
+  with the options read from the options map alone; only
+  `testTheContextOfARealConnectHasTheApiPrefixOfTheDomainOrThePrefix` does, through its two DSN-query rows.
+  `examples/leaf-node.php` names the README section it mirrors.
+- **README, "JetStream Domains and Leaf Nodes"** (#173): the hub's `domain` and the leaf node's `remotes`, which option
+  to set, what an account import needs beyond the prefix, why `send()` works without the option, and the two things
+  that differ on a leaf node: a pull for a missing consumer gets no 503 there, so a worker gets empty pulls and
+  `auto_setup` does not create again a consumer deleted while a worker runs, and the version checks read the leaf
+  node's release. Two lines in the options block, a Features line, an example row, and two bullets in "Upgrading from
+  5.10.1". `AGENTS.md`, `docs/PROJECT_MEMORY.md`, `docs/TESTS.md` and `examples/README.md` name the new servers,
+  feature and tests.
+- **`docs/PROJECT_MEMORY.md`**: `LoginCombinationsTest` has 128 combinations since `creds_file` (#104), not 64 (#171).
 - **README, "Long-Running Handlers" and "Batching Explained"**: from Messenger 8.1.12 on (8.2 included), a
   keepalive covers the message being handled and the messages of the same pull that still wait for their
   turn; before, the message being handled only. What `ack_wait` and `batching` must cover without
@@ -177,18 +357,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **README, "Batching Explained"**: one sentence that from Messenger 8.1.12 on the Worker reads the whole pull
   before it handles the first message, linking to the paragraph above (#140).
 - **`docs/TESTS.md` and `docs/PROJECT_MEMORY.md`** updated for the tests and the Worker behavior above (#140).
-- **Docs brought in line with 5.9.1 and 5.10.0** (#124): the README's retry table and the record of #113 say that
-  before Messenger 8.1 a message that cannot be decoded stops the worker; `docs/TESTS.md` keeps the mutation score
-  with the run it comes from, and the README and `infection.json5` point to it; the README names the examples that
-  need the test cluster without counting them, and STRUCTURE.md lists `nats-retry-on-a-cluster`; `docs/TESTS.md`
-  names the 19 unit tests it lacked; CLAUDE.md, AGENTS.md and STRUCTURE.md describe the refusal of
-  `scheduled_messages` on an interest stream nothing has interest in, and the consumer's own `max_deliver` that
-  `retry_via: nak` follows; AGENTS.md names the `### Testing & CI` and `### Documentation` categories this
-  changelog uses, and the guides ask for a `docs/PRs/` file for a contributor's pull request only.
+- **README, "Upgrading from 5.8.0", "Automatic Reconnect" and "Note on a server that stops"**: a stopping server
+  gives a pull 503 only on nats-server releases before 2.14.10 and 2.15.3. Those two (both 2026-11-11) close the
+  client connections before they stop JetStream, and keep JetStream running in lame duck mode until they close the
+  connections, so a worker on them sees its connection close, or goes on pulling through the grace period, and gets
+  no 503 from the stop. Nothing changes in the transport. `AGENTS.md`, `CLAUDE.md`, `docs/TESTS.md`,
+  `docs/PROJECT_MEMORY.md` and the comments of `pullMetAServerGoingAway()` and of the tests say the same (#157).
 - **README, "Retry Handler Behavior"**: one paragraph on what a `DispatchOnFailureStamp` (Symfony Messenger 8.2)
   does in nats mode and with `retry_via: nak`, and the sentence in `docs/symfony_retry_via.md` that the stamp's
   failure message is dispatched on each run Symfony gives up on (#154).
-- **README, "Upgrading from 5.10.1"**: a section naming the unreleased changes an operator can notice (nats mode
+- **README, "Upgrading from 5.10.1"**: a section naming the changes since 5.10.1 an operator can notice (nats mode
   with several handlers, #125; `setup()` keeping a consumer's metadata and description, #145), and the sentence
   in `docs/PROJECT_MEMORY.md` that the "Upgrading from" sections get such a bullet on the branch that makes the
   change (#147).

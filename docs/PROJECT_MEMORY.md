@@ -251,7 +251,7 @@ apply only with the option on.
 - **NKey and JWT (#89):** `nkey_seed` builds the client's `NkeySeedSigner`, and the public key sent is derived from
   it. Only null means no seed. A blank or non-string value, an invalid seed and a seed that is not a user key are refused
   at build, as are a username, password or token next to it (a server with both kinds of users ignores them without a
-  word) and `jwt` or `nkey` without it (the client throws before the CONNECT without a signer, on every server, and for
+  word) and `jwt` or `nkey` without a signer (the client throws before the CONNECT without one, on every server, and for
   a bearer JWT too, though the server would not check the signature). So are a `jwt` without a JWT's three parts, which the
   CONNECT would carry to the server, and a credential after a second `?` or a `;` in the DSN query, which `parse_str()`
   leaves in the value of the option before it. `nkey` stays as an optional check: it must equal
@@ -262,16 +262,31 @@ apply only with the option on.
   dump and its first 32 bytes are the seed; its frames and `encodeConnect`'s are unmarked; the wording of a seed on a
   server with no nonce, which `reconnect: true` retries for about 43 s. Real logins run in the functional suite and
   the examples: NKey on `nats`, `nats-tls` and `nats-mtls`, JWT on `nats-jwt`, token on `nats-token`, also across a restart
-  for NKey and JWT. On every `composer test` the 32 combinations in `LoginCombinationsTest` are refused when built, or go
+  for NKey and JWT. On every `composer test` the 128 combinations in `LoginCombinationsTest` are refused when built, or go
   through the real client as a CONNECT that carries them. Measured by hand, not in the suite: cluster failover with a seed, a JWT that expires under a worker.
   A scenario that restarts a server must wait for the worker's connection first, as `I start a messenger consumer expecting
   :count messages` does: on CI's runners the console boots after the restart begins, so without the wait nothing reconnects
   and the scenario proves nothing, while a local run looks fine. That step used to pause 300 ms after the connection, to
-  stay out of the 503 of a graceful stop of NATS 2.15 (a worker whose pull ended less than `--sleep` into its iteration
-  waits right into it); since #106 the transport reads that 503 as an empty batch and the pause is gone, so the scenarios
-  run into that moment as a worker would.
+  stay out of the 503 of a graceful stop of NATS 2.15 before 2.15.3 (a worker whose pull ended less than `--sleep` into
+  its iteration waits right into it); since #106 the transport reads that 503 as an empty batch and the pause is gone,
+  so the scenarios run into that moment as a worker would, on a server released before 2.14.10 and 2.15.3 (those two
+  close the client connections first and leave no such moment).
   Docker's CLI takes about 180 ms to reach the server here, through this machine's long PATH, and about 20 ms on
   CI, which hides this: to rehearse, call Docker's API directly and boot the worker at a random phase of the step's poll.
+- **External signer (#105):** `nonce_signer` names a service of the application that implements the client's
+  `NonceSignerInterface`, so the seed stays out of PHP. The bundle autoconfigures the interface with the tag
+  `idct_nats_messenger.nonce_signer` and gives the factory a `tagged_locator` of it (`$nonceSigners`, also the 5th argument
+  of the transport and the 4th of `build()`); the id is looked up when the transport is built and the client gets the
+  service itself. The autoconfiguration is registered in the bundle's `build()`, not in `loadExtension()`: an extension's
+  container is merged into the application's after the kernel's own `build()`, and `merge()` refuses an interface that is
+  autoconfigured on both sides, so in `loadExtension()` it broke an application that autoconfigures the interface itself.
+  Another bundle that does it in its extension is still refused there (`IDCTNatsMessengerBundleTest`). The interface
+  has only `sign()`, so next to it `nkey` names the user's public key and is passed on as
+  it is (a user's key only), or is left out next to a `jwt`. Refused at build: no `nkey` and no `jwt`, a seed, user,
+  password or token next to it, an unknown id, no locator, a service that is not a signer. An application's own factory
+  entry replaces the bundle's and must pass the locator itself. Measured for the README with client 2.35.0: a signer has
+  the server's authorization timeout (2 s by default) to answer, and a slower one fails with a client error that does not
+  name it. Not in the suite: the timings, a reconnect, a signer that throws.
 - **Stats:** consumer `num_pending + num_ack_pending`, falling back to stream messages and then 0.
   Stream count can include already acknowledged messages; outage and empty queue both read as 0.
   A failed initial connection gets one dial attempt, not a second for the fallback (#54).
@@ -341,7 +356,8 @@ Coverage: `composer test:unit`, then `composer coverage:check` (>= 90%). Live tr
 `tests/nats/auth/generate.sh` makes the credentials with `nsc` from `natsio/nats-box`, and the unit tests use `TestNkeys`.
 Fixtures expose plain/TLS/mTLS/stale-idle NATS on 4222/4223/4224/4225, a three-server JetStream cluster
 `east` for the examples on 4226-4228 (containers and server names `nats_cluster_1..3`; two servers tagged
-`disk:ssd`, one `disk:hdd`), a server in operator mode on 4229 and one with a token on 4230, these two on the loopback
+`disk:ssd`, one `disk:hdd`), a server in operator mode on 4229 and one with a token on 4230, a leaf node without
+JetStream on 4231 and its hub, whose JetStream runs under the domain `hub`, on 4232 (#173), these four on the loopback
 address only. Examples that stop or restart a server with docker start it again. Measured on it
 (2026-10-19, client 2.27.0): after a graceful `docker stop` of a stream's leader (nats 2.15.1 and 2.10.29) a
 `reconnect: true` worker failed over with no empty pull; after `docker kill` (2.15.1) the first send timed out after
@@ -384,6 +400,12 @@ Two traps when reading results. `nats:alpine` is whatever this machine last pull
 version when it matters: `NATS_IMAGE=nats:2.15.2-alpine composer nats:start`. `gh run view --log` stops at the Large Messages
 feature, probably on its 131 KB lines, which hides every later feature and Behat's summary, so read a CI job's whole log with
 `gh api --allow-escape-sequences repos/ideaconnect/symfony-nats-messenger/actions/jobs/<id>/logs` into a file.
+
+A pull request's CI run is cancelled when a newer commit of the same pull request starts one (`concurrency` in
+`ci.yml`, #170): a leg of a replaced head that had not finished is gone, so read and cite the run of the head.
+GitHub's re-runs keep the event that started the run, so re-running a replaced head's run cancels the head's run while
+it is still going. Runs started by a push to `main` or `new-client` each have a group of their own and are never
+cancelled.
 
 Mutation testing has a specific harness trap: Infection's file interceptor can displace
 BypassFinals and make final-class mock failures look like killed mutants. `tests/bootstrap.php`
@@ -611,6 +633,17 @@ These are posted recommendations; the tests and proposed issue-summary edits are
   that changes the iterator's default behaviour and is the maintainer's call.
 - **Not measured:** a cluster (another server may answer CONSUMER.INFO for an R3 consumer while the local one stops, and
   the 503 then keeps its old reading).
+- **nats-server 2.14.10 and 2.15.3 changed the order (both 2026-11-11; read and measured 2026-11-28, #157).**
+  `Shutdown()` now closes the client connections before `shutdownEventing()` and `shutdownJetStream()`, and
+  `runLameDuckMode()` no longer stops JetStream, which runs until `Shutdown()` (nats-io/nats-server@9cf1ba64d92c, also
+  in 2.14.11-RC.1 and 2.15.4-RC.1). Measured with the raw protocol and 48 consumers on a file stream: after SIGTERM the
+  connection closed within 0.5 ms in 11 of 12 rounds and at 50 ms in one, with no 503; after SIGUSR2 the `ldm` INFO
+  came within 1 ms, and every pull and CONSUMER.INFO was answered for the 1.5 s watched. 2.10.29, 2.11.17, 2.12.15,
+  2.14.9 and 2.15.0 to 2.15.2 keep the order above (read in the source). So in CI only `functional-oldest-nats`
+  (2.10.29) can meet the 503 on a real server; on the PHP jobs' `nats:alpine` (2.15.3 in the run of 2026-11-27) the
+  restart and lame duck scenarios check the reconnect alone, and the diagnosis rests on `GracefulStopPullTest`'s
+  scripted server there. `nats:2.10-alpine` is a moving tag: a 2.10 release with the new order would take that last
+  real-server 503 away without a word.
 
 ## Dated snapshot: 2026-11-17
 
@@ -688,3 +721,17 @@ These are posted recommendations; the tests and proposed issue-summary edits are
   `$JS.API.CONSUMER.INFO.>`, the server killed during the watch): `get()` returned after 1.18 s, the client still
   Connecting, where client 2.30.0 took 7.21 s, until after the server was back.
 
+## Dated snapshot: 2026-11-29
+
+- **5.11.0, a minor release,** ships what was merged since 5.10.1: the fixes #125 (with
+  `AddUnrecoverableFailureStampListener`), #145 and #150; the options `creds_file` (#104), `nonce_signer` (#105),
+  `jetstream_domain` and `jetstream_api_prefix` (#173); the warning about `nak_delay` in symfony mode (#117); client
+  `^2.34.0`; and the tests and docs of #123, #140, #141, #149, #154 and #157. The changelog cut is on the branch of #165
+  (#157's docs), and the tag is on its merge commit.
+- Its checks, on PR #165's CI: PHPStan clean; 1672 tests on PHP 8.5 with client 2.36.1 and Symfony Messenger 8.2.0,
+  also stopped at random moments, and 1671, 8 of them skipped, on PHP 8.2 with the lowest releases (client 2.34.0,
+  Messenger 7.4.0); coverage 99.81 % (1622/1625); Infection killed 1998 of 2026 mutants, the 28 survivors
+  `docs/TESTS.md` lists; Behat 151 of 151 on both PHP jobs and 143 of 143 on nats-server 2.10.29; 28 of 28 examples
+  on each.
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.11.0]` without a conflict marker.

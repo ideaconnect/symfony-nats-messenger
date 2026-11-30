@@ -8,7 +8,7 @@ for Claude Code. For architecture see [STRUCTURE.md](STRUCTURE.md); for human on
 
 A Symfony Messenger **transport** for NATS JetStream. It implements `TransportInterface`,
 `MessageCountAwareInterface`, and `SetupableTransportInterface`, bridging Symfony's message bus to
-NATS via the async `idct/php-nats-jetstream-client` (`^2.30.1`, amphp-based). It ships
+NATS via the async `idct/php-nats-jetstream-client` (`^2.34.0`, amphp-based). It ships
 `IDCTNatsMessengerBundle` (auto-enabled by Flex), which registers the transport factory
 and the igbinary serializer so projects need no manual wiring.
 
@@ -110,15 +110,36 @@ composer nats:stop               # stop NATS
   Nats-Msg-Id written again on the recovered connection); the builder requires `reconnect: true` with it and a
   configured `stream_duplicate_window` longer than `request_timeout`.
 - **Logins with a signature.** `jwt` and `nkey` need a signer: the client throws before it writes the CONNECT without one, on
-  every server. The transport's one source of a signer is `nkey_seed`, so the builder refuses `jwt` or `nkey` without it, a
-  seed next to a username, password or token (a server with both kinds of users ignores them without a word), a blank or
-  non-string seed, a seed that is not a user's, a `jwt` that does not have a JWT's three parts, and a credential after a second
-  `?` or a `;` in the DSN query. `nkey` stays as an optional check of the seed's key, and an external signer would need it.
-  Word such a rule as "no signer", not "no seed". On each `composer test` `LoginCombinationsTest` refuses the 32 combinations
-  of a user, token, `jwt`, `nkey` and seed when built, or sends them through the real client as a CONNECT; the other refusals
-  are in the builder's tests and `SecretsInExceptionsTest`, and the real logins are in `nats_nkey.feature`,
-  `nats_jwt.feature`, `nats_token.feature` and the examples. Test keys are never committed (#9): the unit tests build theirs
-  with `TestNkeys`, and `tests/nats/auth/generate.sh` makes the servers' at `composer nats:start`. An option stored in
+  every server. The transport has three sources of a signer: `nkey_seed`; `nonce_signer`, the id of a service of the
+  application that implements the client's `NonceSignerInterface` (#105), which keeps the seed out of PHP (a KMS, an HSM,
+  Vault, a sidecar); and `creds_file` (below). The bundle tags such a service `idct_nats_messenger.nonce_signer` by
+  autoconfiguration and hands the factory a `tagged_locator` of that tag as its second argument (`$nonceSigners`); a
+  transport constructed directly takes it as its fifth. The id is looked up when the transport is built, and the client
+  gets the service itself, never a wrapper that looks it up at the first `sign()`. So the builder refuses `jwt` or `nkey`
+  without a signer, a signer next to a username, password or token (a server with both kinds of users ignores them
+  without a word), a seed next to `nonce_signer`, `nonce_signer` with neither `nkey` nor `jwt` (the client then signs
+  nothing and sends no credentials), an id the locator does not have, no locator, a service that is not a signer, a blank
+  or non-string seed or id, a seed that is not a user's, a `jwt` that does not have a JWT's three parts, and a credential
+  after a second `?` or a `;` in the DSN query. With a seed `nkey` stays as an optional check of the seed's key; next to
+  `nonce_signer` it names the key the signer signs with, as `NonceSignerInterface` has only `sign()`, so it must be a
+  user's public key (`U` and 55 of `A-Z2-7`) and is passed on as it is. Word such a rule as "no signer", not "no seed".
+  `creds_file` (#104) is the path of a `.creds` file and holds the whole login: it is refused next to `jwt`, `nkey`,
+  `nkey_seed`, `nonce_signer`, a username, a password or a token, and checked when built.
+  `Options\CredentialsFile` is the client's `jwtProvider` and its nonce signer, and gives both from **one read per
+  CONNECT**: the provider's read keeps the seed for the `sign()` that follows and drops it there (a connect that fails
+  before it signs, a server with no nonce in its INFO, leaves it until a later connect's read); a second read could pair
+  one user's JWT with another's seed. Its errors name the option and the path and chain no exception of the client's
+  `CredentialsParser`, whose frames hold the file's text. With `creds_file`, `get()` reads `User Authentication Expired`
+  (on the exception or a previous one, as the client reports it as `Reconnect is disabled` too) as an empty pull while the
+  JWT the file holds now has not expired (`pullEndedByAnExpiryTheFileRenewed()`); the failed pull has already armed the
+  connection check. Not `Account Authentication Expired`, and not without `creds_file`. On each `composer test`
+  `LoginCombinationsTest` refuses the 128 combinations of a user, token, `jwt`, `nkey`, seed, signer and `creds_file` when
+  built, or sends them through the real client as a CONNECT; the other refusals are in the builder's tests,
+  `CredsFileOptionTest` and `SecretsInExceptionsTest`, the container's part in `IDCTNatsMessengerBundleTest`, and the
+  real logins are in `nats_nkey.feature`, `nats_jwt.feature` (a second process holds the seed for the signer,
+  `examples/_signing-service.php`), `nats_token.feature` and the examples. Test keys are never committed (#9): the unit
+  tests build theirs with `TestNkeys` (and `.creds` files with `TestCredsFiles`), and `tests/nats/auth/generate.sh` makes
+  the servers' at `composer nats:start`. An option stored in
   `NatsOptions` proves nothing about a login, which is how `jwt` and `nkey` shipped unable to log in.
 - **Pull consumers + explicit ACK.** A message is only "processed" once ACK'd. This underpins
   `retry_handler` and shared-consumer load balancing.
@@ -126,9 +147,11 @@ composer nats:stop               # stop NATS
   missing consumer reports 503, not 404: with `auto_setup` it is re-provisioned once, otherwise `get()` throws.
   The client also reports a pull that got no answer before its own deadline as 408 ("No messages received
   within timeout"); that one makes the next operation PING first, since the server did not answer.
-  A server that is going away answers a pull with that same 503, from a consumer it has already stopped (#106): in the
-  last moments of a graceful stop (NATS 2.15 stops each durable consumer on a file stream in about 10 ms), and for the
-  whole grace period of lame duck mode (10 s by default), as it stops JetStream at once and keeps the connections. So
+  A server released before nats-server 2.14.10 and 2.15.3 that is going away answers a pull with that same 503, from a
+  consumer it has already stopped (#106): in the last moments of a graceful stop (NATS 2.15 stops each durable
+  consumer on a file stream in about 10 ms), and for the whole grace period of lame duck mode (10 s by default), as it
+  stops JetStream at once and keeps the connections; 2.14.10 and 2.15.3 close the client connections before they stop
+  JetStream and give no such 503. So
   after a 503 the transport asks the client why (`pullMetAServerGoingAway()`, the client's `diagnoseNoResponders()`,
   `^2.29`), which asks for the consumer while it watches the connection: a server that stays answers, with the consumer
   or 404, and the 503 keeps its reading; a server going away leaves the question unanswered (Server.Shutdown() drops

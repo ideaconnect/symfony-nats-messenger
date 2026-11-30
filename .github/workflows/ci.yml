@@ -6,6 +6,14 @@ on:
   pull_request:
     branches: [ main, new-client ]
 
+# A pull request's run is cancelled, running or pending, when a newer commit of the same pull request starts one
+# (#170). A run started by a push to main or new-client has a group of its own, its run id: GitHub cancels a pending
+# run of a group whenever a newer run joins it, even without cancel-in-progress, and the run on main after a merge is
+# the one a release is checked against.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   test:
     # Named after the PHP version and client only, so a matrix value such as phpunit-args does not change the
@@ -109,6 +117,8 @@ jobs:
         timeout 60 bash -c 'until nc -z localhost 4229; do sleep 2; done'
         echo "Waiting for NATS (token) on port 4230..."
         timeout 60 bash -c 'until nc -z localhost 4230; do sleep 2; done'
+        echo "Waiting for the NATS leaf node and its hub on ports 4231 and 4232..."
+        timeout 60 bash -c 'until nc -z localhost 4231 && nc -z localhost 4232; do sleep 2; done'
         echo "All NATS servers are ready"
 
         # Verify monitoring endpoints
@@ -201,13 +211,15 @@ jobs:
         docker logs nats_test_stale || echo "Could not get the logs of the NATS that drops idle clients"
         docker logs nats_test_jwt || echo "Could not get the logs of the NATS in operator mode"
         docker logs nats_test_token || echo "Could not get the logs of the NATS with a token"
+        docker logs nats_test_hub || echo "Could not get the logs of the NATS hub"
+        docker logs nats_test_leaf || echo "Could not get the logs of the NATS leaf node"
         for server in nats_cluster_1 nats_cluster_2 nats_cluster_3; do
           docker logs --tail 200 "$server" || echo "Could not get the logs of $server"
         done
         echo "=== Docker Containers ==="
         docker ps -a
         echo "=== Network Status ==="
-        netstat -tlnp | grep -E ':(422[2-9]|4230)' || echo "NATS ports not listening"
+        netstat -tlnp | grep -E ':(422[2-9]|423[0-2])' || echo "NATS ports not listening"
 
     - name: Upload coverage reports
       uses: actions/upload-artifact@v7
@@ -280,6 +292,7 @@ jobs:
         timeout 60 bash -c 'until nc -z localhost 4226 && nc -z localhost 4227 && nc -z localhost 4228; do sleep 2; done'
         timeout 60 bash -c 'until nc -z localhost 4229; do sleep 2; done'
         timeout 60 bash -c 'until nc -z localhost 4230; do sleep 2; done'
+        timeout 60 bash -c 'until nc -z localhost 4231 && nc -z localhost 4232; do sleep 2; done'
         docker exec nats_test nats-server --version
 
     - name: Set up functional tests
@@ -297,10 +310,11 @@ jobs:
 
     # Belt and braces for the same hazard: if anything recreated the containers from the default
     # image mid-run, the suite above proved nothing about the oldest supported server. The cluster the
-    # examples ran on is checked too, and so are the servers of the JWT and token logins.
+    # examples ran on is checked too, and so are the servers of the JWT and token logins and the leaf
+    # node with its hub.
     - name: Verify the suite really ran against the oldest supported server
       run: |
-        for server in nats_test nats_test_jwt nats_test_token nats_cluster_1 nats_cluster_2 nats_cluster_3; do
+        for server in nats_test nats_test_jwt nats_test_token nats_test_hub nats_test_leaf nats_cluster_1 nats_cluster_2 nats_cluster_3; do
           VERSION=$(docker exec "$server" nats-server --version)
           echo "$server: $VERSION"
           echo "$VERSION" | grep -q ' v2\.10\.' || {
