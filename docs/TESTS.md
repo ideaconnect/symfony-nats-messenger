@@ -674,8 +674,29 @@ Runs against `nats-stale` (port 4225, `tests/nats/nats-stale.conf`), a test serv
 
 Runnable scripts against a live server, run in CI after the functional suite, on the latest and the oldest
 supported NATS. Each prints `OK ...` when what it shows held, and fails otherwise. The ones on the test cluster first wait
-until a stream with three replicas can be created through each server (`waitForClusterServer()`), as a server that just
-rejoined can still refuse one on NATS 2.10 after it answers JetStream requests.
+until a stream with three replicas can be created through each server (`requireTestCluster()`, and
+`waitForClusterServer()` for a server started again), as a server that just rejoined can still refuse one on NATS 2.10
+after it answers JetStream requests. That first wait takes up to 20 s for the three servers together; when it gives up,
+the example fails with each server that did not create the stream, its address and the error of its last try.
+
+Every wait of an example (`waitUntil()`) gives up by the deadline the runner sets for it, 10 s before the runner's 60 s
+limit (`EXAMPLE_DEADLINE`), and prints its message at once, before the cleanup it runs through. The first cluster example
+of a run that gives up on a wait also prints how each server sees the cluster, from the monitoring ports 8227 to 8229
+(meta leader, peers, routes), and the last 30 lines of each server's log. The runner shows a failed example's whole
+output, and its first PHP fatal error on the `FAIL` line. Before #180 four cluster examples could end with `exit 124` and
+no output at all (CI run 46330822102): the first wait took up to 60 s per server and the runner stopped them at 60 s, and
+the runner kept the last 20 lines of an output, which lose the message of an exception 17 frames deep or of one followed
+by a second from a `finally`. Should every cluster example give up at the first wait, the examples step still reaches its
+summary line within its 5 minutes: the other examples take about 110 s in CI, and the five cluster examples at 20 s
+each 100 s (120 s for six, with #139's). Locally on NATS 2.10.29, with one cluster server stopped, all 30 examples took
+199 s; that run came before #164 added the 31st.
+
+The failover examples take a stream's leader from the `leader` field alone, and wait for one before they use it: for a
+leader at all after `setup()`, and for one other than the stopped server after the failover. Read in the server's source
+(v2.10.29), not reproduced: while a stream has no leader, a member of its group answers its info, without that field and
+with every peer, a stopped one too, as a replica, sorted by name. The first of them was taken for the leader, so the
+worker could be connected to a follower, and the consumer read through the stopped server; the `ConnectionException` in
+CI run 46187595946 is probably that.
 
 | Example | Verifies |
 |---|---|
