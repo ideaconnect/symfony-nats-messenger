@@ -82,8 +82,9 @@ tests/
 │       ├── AbstractEnveloperSerializerTest.php
 │       └── IgbinarySerializerTest.php
 ├── functional/                                 # Behat - requires a running NATS server (Docker)
-│   ├── features/*.feature                      # setup, batching, consumer, nak, term, retry_via, retry_copy, delayed,
-│   │                                           # tls, mtls, stream_limits, nkey, jwt, token, pull_permission, ack_sync,
+│   ├── features/*.feature                      # setup, batching, consumer, nak, term, retry_via,
+│   │                                           # retry_via_consumer_info, retry_copy, delayed, tls, mtls,
+│   │                                           # stream_limits, nkey, jwt, token, pull_permission, ack_sync,
 │   │                                           # auto_setup, deduplicate, idle_connection, keepalive, large_messages,
 │   │                                           # leaf_node, max_deliver, reconnect, stream_placement, type_coercion
 │   ├── tests/Behat/NatsSetupContext.php        # all step definitions

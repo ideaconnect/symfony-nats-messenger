@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+
+- **The lists of feature files name `nats_retry_via_consumer_info.feature`** (#186): the feature file 5.11.1 added for
+  #127 is now in `STRUCTURE.md`'s list of feature files and in the table of `tests/functional/README.md`.
+
 ## [5.11.1] - 2026-11-30
 
 A **patch** release with two fixes, and the client release the first needs. A worker whose NATS user may not pull from
