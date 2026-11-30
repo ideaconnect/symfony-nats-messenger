@@ -739,3 +739,19 @@ These are posted recommendations; the tests and proposed issue-summary edits are
   on each.
 - Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
   git did not move its entries into `[5.11.0]` without a conflict marker.
+
+## Dated snapshot: 2026-11-30
+
+- **5.11.1, a patch release,** ships what was merged since 5.11.0: the fixes #130 (a pull refused for lack of
+  permission fails `get()` with a `TransportException` naming the subject to grant, on client `^2.36.1`) and #127 (with
+  `retry_via: nak`, a consumer read that fails on the connection or times out decides as a JetStream error does); and
+  the tests and docs of #124, #126, #129, #170 and #179. The changelog cut is on the branch of #164 (#127), and the tag
+  is on its merge commit.
+- Its checks, on PR #164's CI: PHPStan clean; 1692 tests on PHP 8.5 with client 2.36.2 and Symfony Messenger 8.2.0,
+  also stopped at random moments, and 1691, 8 of them skipped, on PHP 8.2 with the lowest releases (client 2.36.1,
+  Messenger 7.4.0); coverage 99.81 % (1630/1633); Infection killed 2008 of 2037 mutants, the 29 survivors
+  `docs/TESTS.md` lists; Behat 158 of 158 on both PHP jobs and 150 of 150 on nats-server 2.10.29; 31 of 31 examples
+  on each.
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.11.1]` without a conflict marker. Their README bullets go into a new "Upgrading
+  from 5.11.1" section, and their lines that say "up to 5.11.0" about a behaviour they change say 5.11.1.
