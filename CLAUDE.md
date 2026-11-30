@@ -183,7 +183,8 @@ composer nats:stop               # stop NATS
   credentials, `nats_term.feature`).
 - **`setup()` create-then-update.** On a stream conflict it reads the live config, **merges** subjects,
   preserves server fields, and updates - it never blindly overwrites an existing stream. An existing consumer keeps
-  its filters too: the configured ones are added to them, never written in their place.
+  its filters too: the configured ones are added to them, never written in their place, except on a server before
+  NATS 2.10, which gets `filter_subject` with the topic alone.
 - **Retry strategy:** `retry_handler=symfony` (default) → TERM (Symfony's failure transport retries);
   `retry_handler=nats` → NAK (NATS redelivers), and `send()` skips the copy Symfony's retry sends (a received
   envelope with a retry count), so Symfony's `max_retries` has no effect in nats mode. Nats mode TERMs what can
@@ -230,7 +231,9 @@ composer nats:stop               # stop NATS
   `ReceivedStamp` from the worker and a retry count above 0. A failure-transport copy has a retry count of 0
   (Symfony's listener appends a `RedeliveryStamp(0)`), so it goes to the topic without a stamp check; a message
   retried on the failure transport is a retry like any other.
-  The consumer filters on the topic plus `additional_subjects` (`filter_subjects` only when there are extras).
+  The consumer filters on the topic plus `additional_subjects`, and on the filters the live consumer had:
+  `filter_subjects` whenever that union has more than one entry (a renamed topic too), `filter_subject` otherwise;
+  a server before NATS 2.10 always gets `filter_subject` with the topic.
 - **Serializer security:** the default `IgbinarySerializer` `unserialize()`s payloads - unsafe on
   untrusted subjects. Don't weaken the README security warnings.
 - **The bundle registers each service under one id, its class name.** An application's own entry under that id
