@@ -6,7 +6,8 @@
 # Quick start: composer nats:start, then composer examples (or bash scripts/run-examples.sh).
 # NATS_DSN points the examples at another server ("nats-jetstream://[user:password@]host:port").
 # EXAMPLES_STRICT=1 (used in CI) makes a skipped example fail the run too. EXAMPLE_TIMEOUT overrides the
-# per-example timeout in seconds.
+# per-example timeout: whole seconds, more than 10. "7.5" or "90s" stop the runner with an arithmetic error, and
+# 10 or less puts every deadline in the past.
 #
 # Each example gets EXAMPLE_DEADLINE, the Unix time 10 s before its timeout: its waits give up by then with what
 # they waited for (waitUntil() in examples/_bootstrap.php), and the 10 s are left for its cleanup. A failed

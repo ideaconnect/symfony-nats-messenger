@@ -687,14 +687,16 @@ output, and its first PHP fatal error on the `FAIL` line. Before #180 four clust
 no output at all (CI run 46330822102): the first wait took up to 60 s per server and the runner stopped them at 60 s, and
 the runner kept the last 20 lines of an output, which lose the message of an exception 17 frames deep or of one followed
 by a second from a `finally`. Should every cluster example give up at the first wait, the examples step still reaches its
-summary line within its 5 minutes: the other examples take about 110 s in CI, and six cluster examples at 20 s each 120 s
-(locally on NATS 2.10.29, with one cluster server stopped, all 30 examples took 199 s).
+summary line within its 5 minutes: the other examples take about 110 s in CI, and the five cluster examples at 20 s
+each 100 s (120 s for six, with #139's). Locally on NATS 2.10.29, with one cluster server stopped, all 30 examples took
+199 s; that run came before #164 added the 31st.
 
 The failover examples take a stream's leader from the `leader` field alone, and wait for one before they use it: for a
-leader at all after `setup()`, and for one other than the stopped server after the failover. While a stream has no
-leader, NATS 2.10 answers its info from a member of its group, without that field and with every peer, a stopped one
-too, as a replica, sorted by name. The first of them was taken for the leader, so the worker could be connected to a
-follower, and the consumer read through the stopped server (`ConnectionException` in CI run 46187595946).
+leader at all after `setup()`, and for one other than the stopped server after the failover. Read in the server's source
+(v2.10.29), not reproduced: while a stream has no leader, a member of its group answers its info, without that field and
+with every peer, a stopped one too, as a replica, sorted by name. The first of them was taken for the leader, so the
+worker could be connected to a follower, and the consumer read through the stopped server; the `ConnectionException` in
+CI run 46187595946 is probably that.
 
 | Example | Verifies |
 |---|---|

@@ -30,9 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The runner shows a failed example's whole output, and its first PHP fatal error on the `FAIL` line: the last 20 lines
   it kept lost the message of an exception 17 frames deep, or of one followed by a second from a `finally`. The three
   failover examples take the stream's leader from the `leader` field alone and wait for one, other than the stopped
-  server after the failover: while a stream has no leader, NATS 2.10 answers its info from a member of its group with
-  every peer as a replica, sorted by name, and the first of them was taken for the leader. What the examples assert is
-  unchanged. The cause of the silent timeouts is not known yet; the next red run names it.
+  server after the failover: by a reading of the server's source (v2.10.29), not reproduced, while a stream has no
+  leader a member of its group answers its info with every peer as a replica, sorted by name, and the first of them was
+  taken for the leader. What the examples assert is unchanged. The cause of the silent timeouts is not known yet; the
+  next red run names it.
 
 ## [5.11.1] - 2026-11-30
 
