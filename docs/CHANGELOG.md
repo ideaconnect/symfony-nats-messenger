@@ -86,6 +86,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **The lists of feature files and examples, and the `fetchBatchMessages()` docblock** (#179): the lists of feature
+  files and of examples in `STRUCTURE.md` and the table of feature files in `tests/functional/README.md` name every
+  file, and the table of examples in `docs/TESTS.md` gets the row of `external-signer.php`. The docblock of
+  `fetchBatchMessages()` says what client 2.36.1 and later fail, and the two cases 2.36.1 does not fail, instead of
+  citing ideaconnect/php-nats-jetstream-client#260.
 - **The README lists the permissions a worker's NATS user needs** (#130, "Permissions a Worker Needs"): publish to the
   pull subject `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`; to the reply subjects of the deliveries, in the v1
   form `$JS.ACK.<stream>.<consumer>.>` and, on a server with the feature flag `js_ack_fc_v2` (NATS 2.14 and later), the

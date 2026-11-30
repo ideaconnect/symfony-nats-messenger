@@ -1707,11 +1707,14 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * the connection holds, and then closes the connection right behind it.
      *
      * A pull the connection's user may not publish (`$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`) is refused by
-     * the server with a permissions violation, and the client fails it at once with a PermissionViolationException
-     * (client ideaconnect/php-nats-jetstream-client#260). It becomes a TransportException too, naming the stream, the
-     * consumer and the subject the user needs to publish to, with the client's exception as its previous one (#130),
-     * so a worker stops with that error instead of reading the refusal as an empty pull for ever. It does not count
-     * as a failure on the connection: the server answered and keeps the connection open.
+     * the server with a permissions violation, and client 2.36.1 and later fail it with a PermissionViolationException
+     * as soon as they read the refusal. It becomes a TransportException too, naming the stream, the consumer and the
+     * subject the user needs to publish to, with the client's exception as its previous one (#130), so a worker stops
+     * with that error instead of reading the refusal as an empty pull for ever. It does not count as a failure on the
+     * connection: the server answered and keeps the connection open. Client 2.36.1 does not fail a pull that has
+     * received a message (it goes on to its usual end, and the next pull fails), nor see a refusal whose subject it
+     * cannot match to the pull's (a mapped subject, a name written with `\u` escapes:
+     * ideaconnect/php-nats-jetstream-client#259).
      *
      * @return list<NatsMessage>
      */
