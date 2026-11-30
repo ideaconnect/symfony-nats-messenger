@@ -55,6 +55,8 @@
 | `3265a5e` | 5.11.0 in place of 5.10.1 where a line means the last release without per-message subjects |
 | `30230ef` | `CLAUDE.md` and `STRUCTURE.md`: the filters `setup()` writes, `filter_subjects` whenever the union with the live consumer's has more than one entry, and `filter_subject` with the topic alone before NATS 2.10 |
 | `3867aba` | `examples/per-message-subjects.php`, the example the rule on retry paths asks for, and its rows in the README, `examples/README.md`, `docs/TESTS.md`, `STRUCTURE.md` and the changelog |
+| `8c12887` | The README's unit-test count after the merge, 1783, and the rows of this round above |
+| `90a9291` | Merge of `main` (`6b715bd`: #181, then #169). One conflict, the list of examples in `STRUCTURE.md`: `main`'s line, then `per-message-subjects`. #179 made the lists of feature files in `STRUCTURE.md` and `tests/functional/README.md` complete, so both gain `nats_subjects.feature`; #124 took the numbers out of `infection.json5`'s comment, so "Left Open" no longer lists them |
 
 ## What Was Measured
 
