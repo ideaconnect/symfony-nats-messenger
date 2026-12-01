@@ -759,3 +759,19 @@ These are posted recommendations; the tests and proposed issue-summary edits are
 - Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
   git did not move its entries into `[5.11.1]` without a conflict marker. Their README bullets go into a new "Upgrading
   from 5.11.1" section, and their lines that say "up to 5.11.0" about a behaviour they change say 5.11.1.
+
+## Dated snapshot: 2026-12-01
+
+- **5.12.0, a minor release,** ships `inbox_prefix` (#195: every inbox of the transport's client under the option's
+  prefix, checked when the transport is built; client `^2.39.1`, the first release whose pull inbox follows the
+  prefix) and the tests and CI changes merged since 5.11.1 (#185, #188, #180, #191). The changelog cut is on the
+  branch of #197 (#195), and the tag is on its merge commit.
+- Its checks, on PR #197's CI (run 46629076126, head 4a62691): PHPStan clean; 1710 tests on PHP 8.5 with client
+  2.42.0 and Symfony Messenger 8.2.0, and 1709, 8 of them skipped, on PHP 8.2 with the lowest releases
+  (client 2.39.1, Messenger 7.4.0); coverage 99.81 % (1644/1647); Infection killed 2015 of 2045 mutants,
+  the 30 survivors `docs/TESTS.md` lists; Behat 160 of 160 on both PHP jobs and 152 of 152 on nats-server 2.10.29;
+  32 of 32 examples on PHP 8.2 and on 2.10.29. On PHP 8.5 the job's 40-minute cap stopped "Run examples" after 20
+  had passed, `inbox-prefix.php` among them, as on `main`'s push run of 2876bdd (#178).
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.12.0]` without a conflict marker. Their README bullets go into a new "Upgrading
+  from 5.12.0" section, and their lines that say "up to 5.11.1" about a behaviour they change say 5.12.0.
