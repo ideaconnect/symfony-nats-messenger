@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.12.0] - 2026-12-01
+
+A **minor** release with one new option. `inbox_prefix` puts every inbox the transport's client subscribes to, the
+request inbox and each pull's, under a prefix of its own, so that a worker's NATS user can be granted `<prefix>.>`
+instead of `_INBOX.>`, the grant that also lets it subscribe to the replies of every other client of the account
+that keeps the default prefix (#195). A user limited that way could not set up, send, pull or count before; without
+the option nothing changes. The transport now requires `idct/php-nats-jetstream-client` `^2.39.1`, the first release
+whose pull inbox follows the prefix. Tests and CI: the functional test app runs the unit tests' client release
+(#185), the Behat step that starts the signing service reads a split line (#188), a cluster example that fails says
+why (#180), and the scripted lame-duck session follows client 2.37.1 (#191).
+
 ### Added
 
 - **`inbox_prefix`: a worker's user can be limited to its own inbox prefix instead of `_INBOX.>`** (#195). Every
@@ -53,7 +64,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `main` of #169's and v5.11.1's merges went red this way). It now matches `$process->getOutput()`, everything the
   process has printed so far, against the whole line (`/^listening on (\d+)\n/m`), and its exception names the
   exit code and both outputs, so the next failure of this kind says why.
-
 - **A cluster example that fails says why** (#180). The examples on the test cluster failed in CI now and then, on
   heads whose change had nothing to do with them, in three of five such runs with `exit 124` and no output: the first
   wait took up to 60 s per server, and the runner stopped an example at 60 s. Every wait of an example (`waitUntil()`) now
