@@ -26,3 +26,20 @@ Feature: A transport on a leaf node
     Given I have a messenger transport on the leaf node without a JetStream domain
     When I run the messenger setup command
     Then the setup should fail saying "No JetStream responder for subject $JS.API.STREAM.INFO.stream"
+
+  # The leaf node runs 2.11, which has no message schedules, and its hub a release that has them. The transport goes by
+  # the API level of the hub's JetStream, which it asks under the domain, not by the leaf node's release: up to 5.11.1
+  # it refused the setup and every delayed send here. The oldest-server job skips @delayed: its hub runs 2.10.
+  @leafnode @delayed
+  Scenario: A transport with scheduled messages on a leaf node older than 2.12 sets up and its delayed messages arrive through the hub
+    Given the leaf node older than message schedules is running
+    And I have a messenger transport with scheduled messages on the older leaf node with the hub's JetStream domain
+    And the NATS stream is set up
+    And the stream on the hub should allow message schedules
+    And the test files directory is clean
+    When I send 3 messages with 2000 milliseconds delay to the transport
+    Then the messenger stats should show 0 messages waiting
+    When I start 1 consumer that processes 3 messages
+    And I wait for the consumers to finish
+    Then 3 messages should have been processed by the consumers
+    And the test files directory should contain exactly 3 files

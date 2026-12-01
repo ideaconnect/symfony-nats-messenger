@@ -30,7 +30,7 @@ A Symfony Messenger transport integration for [NATS JetStream](https://docs.nats
   an import (see [JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes))
 - ↩️ **Retries by Symfony or by NATS** - Symfony's retry strategy carried out as a new message or as a NAK with
   Symfony's delay (`retry_via`), or NATS's own redelivery (see [Retry Handler Behavior](#retry-handler-behavior))
-- 🧪 **Thoroughly Tested** - 1692 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
+- 🧪 **Thoroughly Tested** - 1721 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
 
 ## 🚀 This project looks for funding. Love my work? Support it! 💖
 
@@ -317,6 +317,33 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   ending it as an empty one.
 
 > **Tested by:** `testPullRefusedForLackOfPermissionFailsWithATransportExceptionAndLeavesTheUsualIdleCheck`, `testAutoSetupPullRefusedForLackOfPermissionFailsWithATransportException`, the Behat scenario `A worker whose user may not pull stops with the permission it needs` (`nats_pull_permission.feature`), the example `refused-pull.php`; `testAConsumerReadThatFailsOnTheConnectionOrTimesOutLeavesTheOptionForThisRetryAndIsAskedAgain`, `testAConsumerReadThatFailsOnTheConnectionOrTimesOutLaterLeavesTheValueReadBefore`, `testAConsumerReadThatFailsOtherwisePropagatesFromTheSendOfTheRetry`, the Behat feature `nats_retry_via_consumer_info.feature`, the example `retry-via-nak-consumer-info.php`.
+
+### Upgrading from 5.11.1
+
+- **`scheduled_messages` follows the JetStream the transport uses** (#193). `setup()` and the send of a delayed
+  message ask that JetStream for its API level, once per connection and under `jetstream_domain` or
+  `jetstream_api_prefix` when one is set, where up to 5.11.1 they read the release of the server they are connected
+  to. On a leaf node before 2.12 in front of a hub of 2.12 or later, `messenger:setup-transports` and delayed
+  messages now work, where they were refused. On a leaf node of 2.12 or later in front of an older hub, both are now
+  refused before the setup writes anything: up to 5.11.1 the setup failed only after it had written the stream
+  without message schedules, and every delayed message sent afterwards was stored on the hub and never delivered.
+  Without a leaf node nothing changes (see [Delayed / Scheduled Messages](#delayed--scheduled-messages)).
+- **With `scheduled_messages`, the transport's user publishes to `$JS.API.INFO`**, or to `$JS.<domain>.API.INFO`
+  with `jetstream_domain` (see [Permissions a Worker Needs](#permissions-a-worker-needs)). A user without that
+  permission gets the version check of 5.11.1, and the client logs one error line for the refused request on each
+  connection.
+- **The refusals say what decided after their first words.** `The 'scheduled_messages' option requires NATS Server
+  >= 2.12, but the JetStream of this account reports API level 1, and message schedules need API level 2.`, or
+  `reports no API level` for a server before 2.11, and for a level that could not be read the connected server's
+  version and the client's reason. The refusal of a delayed send ends with `The delayed message was not sent: a
+  JetStream without message schedules would store it and never deliver it.`, where it said "this server would store
+  it". A log alert that matches `The 'scheduled_messages' option requires NATS Server >= 2.12` or `The delayed
+  message was not sent` still matches.
+- **Client 2.37.0 or later.** The transport requires `idct/php-nats-jetstream-client` `^2.37.0`, which
+  `composer update` installs: 2.37.0 is the first release that reports the API level (`AccountInfo::$apiLevel`), and
+  the first that no longer refuses `allow_msg_schedules` itself by the connected server's version.
+
+> **Tested by:** `testSetupAndADelayedSendGoOnWhenTheJetStreamHasSchedulesThoughTheConnectedServerIsOlder`, `testSetupAndADelayedSendAreRefusedWhenTheJetStreamHasNoSchedules`, `testTheApiLevelIsReadOncePerConnection`, `testARefusedReadOfTheLevelLeavesItToTheVersionOfAnOlderServer`, `testARefusedReadOfTheLevelLeavesItToTheVersionOfANewerServer`, `testALevelReadThatGetsNoAnswerLeavesThisCallToTheVersionAndIsAskedAgain`, `testALevelReadThatFailsOtherwisePropagates`, `testScheduledMessagesAskForTheApiLevelUnderTheDomainOrThePrefix`, the Behat scenario `A transport with scheduled messages on a leaf node older than 2.12 sets up and its delayed messages arrive through the hub` (`nats_leaf_node.feature`), the example `delayed-messages.php`.
 
 ### Logging
 
@@ -1779,6 +1806,11 @@ A worker's NATS user therefore needs, besides the subscribe permission for the c
   subject;
 - publish to `$JS.API.CONSUMER.INFO.<stream>.<consumer>`, for `messenger:stats`, the diagnosis of a pull's 503 and the
   consumer's `max_deliver` with `retry_via: nak`;
+- with `scheduled_messages`, publish to `$JS.API.INFO`, for the JetStream API level that tells whether the JetStream
+  has message schedules. The setup and the first delayed send on a connection ask for it, a worker's retries with a
+  delay among them. Without it, the client logs an error line for the refusal once per connection, and the release
+  of the server the worker is connected to decides instead, as up to 5.11.1 (see
+  [Delayed / Scheduled Messages](#delayed--scheduled-messages));
 - with `scheduled_messages`, publish to `$JS.API.STREAM.INFO.<stream>`, and on a stream with interest retention to
   `$JS.API.CONSUMER.LIST.<stream>`, for the check that the stream keeps the delayed messages (see
   [Delayed / Scheduled Messages](#delayed--scheduled-messages)). A worker makes it before its first pull, in the setup
@@ -2376,14 +2408,15 @@ Two things are different on a leaf node, measured on nats-server 2.10.29, 2.11.1
   use), and run `messenger:setup-transports` again after a consumer was deleted: with `auto_setup` a consumer deleted
   while a worker runs is not created again. Through an account import the 503 comes as on the hub, and `auto_setup`
   creates the consumer again.
-- **The version checks read the leaf node's release.** The transport reads the NATS release of the server it is
-  connected to, the leaf node, not of the hub whose JetStream answers. On a leaf node before 2.12 `setup()` refuses
-  `scheduled_messages` although a hub of 2.12 or later has message schedules. On a leaf node of 2.12 or later with an
-  older hub the stream setting is still refused, as the hub ignores it, but the error names the leaf node's release
-  (`requires NATS Server >= 2.12, but the connected server reports 2.14.10`). Nats mode's warning about a stream that
-  loses what `max_deliver` stops goes by the leaf node's release too. Run the leaf node on the hub's release.
+- **`scheduled_messages` follows the hub, nats mode's warning the leaf node.** With `scheduled_messages` the
+  transport asks the hub's JetStream for its API level, under the domain, and goes by that (#193): a leaf node before
+  2.12 in front of a hub of 2.12 or later sets up and sends delayed messages, and a leaf node of 2.12 or later in
+  front of an older hub is refused before the setup writes anything (`but the JetStream of this account reports API
+  level 1`). Only for a user who may not ask (`$JS.<domain>.API.INFO`) does the leaf node's release decide. Nats
+  mode's warning about a stream that loses what `max_deliver` stops still reads the release of the leaf node, not
+  of the hub: for that warning, run the leaf node on the hub's release.
 
-> **Tested by:** `testBuildAcceptsAJetStreamDomainOrApiPrefixFromTheOptionsAndTheDsnQuery`, `testBuildRefusesAJetStreamDomainOrApiPrefixTheClientWouldRefuse`, `testTheContextOfARealConnectHasTheApiPrefixOfTheDomainOrThePrefix`, `testSetupGetAndTheMessageCountSendTheirRequestsUnderTheDomainOrThePrefix`, `testReadmeLeafNodeOptionsAreAccepted`, the Behat scenarios `A transport on the leaf node with the hub's JetStream domain sets up, sends, counts and consumes` and `A transport on the leaf node without a JetStream domain meets no JetStream responder` (`nats_leaf_node.feature`), the example `leaf-node.php` (on the test hub and leaf node, `tests/nats/nats-hub.conf` and `nats-leaf.conf`). The two differences on a leaf node and the account import are measured, not tested.
+> **Tested by:** `testBuildAcceptsAJetStreamDomainOrApiPrefixFromTheOptionsAndTheDsnQuery`, `testBuildRefusesAJetStreamDomainOrApiPrefixTheClientWouldRefuse`, `testTheContextOfARealConnectHasTheApiPrefixOfTheDomainOrThePrefix`, `testSetupGetAndTheMessageCountSendTheirRequestsUnderTheDomainOrThePrefix`, `testReadmeLeafNodeOptionsAreAccepted`, the Behat scenarios `A transport on the leaf node with the hub's JetStream domain sets up, sends, counts and consumes` and `A transport on the leaf node without a JetStream domain meets no JetStream responder` (`nats_leaf_node.feature`), the example `leaf-node.php` (on the test hub and leaf node, `tests/nats/nats-hub.conf` and `nats-leaf.conf`); for `scheduled_messages` on a leaf node older than its hub, `testScheduledMessagesAskForTheApiLevelUnderTheDomainOrThePrefix` and the Behat scenario `A transport with scheduled messages on a leaf node older than 2.12 sets up and its delayed messages arrive through the hub` (on a second leaf node of the test hub, pinned to NATS 2.11). The first difference on a leaf node, nats mode's warning there and the account import are measured, not tested.
 
 ## Testing
 
@@ -2681,16 +2714,32 @@ framework:
 
 ### Delayed / Scheduled Messages
 
-**Requires NATS Server >= 2.12** with JetStream enabled. An older server has no message schedules and ignores the
-setting without a word, so the transport reads the server's version: `messenger:setup-transports` fails there,
-before it creates anything, and so does the send of a delayed message, which that server would store and never
-deliver. A message without a delay is sent as always.
+**Requires NATS Server >= 2.12** with JetStream enabled, on the servers whose JetStream holds the stream. An older
+server has no message schedules and ignores the setting without a word, so the transport asks that JetStream for its
+API level ([ADR-44](https://github.com/nats-io/nats-architecture-and-design/blob/main/adr/ADR-44.md)), once per
+connection and under `jetstream_domain` or `jetstream_api_prefix` when one is set: 2.12 reports level 2 or more,
+2.11 level 1, and an older server none. Below 2, `messenger:setup-transports` fails, before it creates anything,
+and so does the send of a delayed message, which that JetStream would store and never deliver. A message without a
+delay is sent as always. On a leaf node the level is the hub's, whatever the leaf node's release (see
+[JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes)); in a cluster the meta leader answers, with
+its own level.
 
 ```text
-The 'scheduled_messages' option requires NATS Server >= 2.12, but the connected server reports 2.10.29. Disable scheduled_messages or upgrade NATS.
+The 'scheduled_messages' option requires NATS Server >= 2.12, but the JetStream of this account reports no API level, and message schedules need API level 2. Disable scheduled_messages or upgrade NATS.
 ```
 
-> **Tested by:** `testSetupRefusesScheduledMessagesOnAServerWithoutSchedules`, `testSendRefusesToScheduleOnAServerWithoutSchedules`, `testSetupWithScheduledMessagesGoesOnWhenTheServerMaySchedule`, `testSendSchedulesOnAServerThatMaySchedule`, `testSetupWithoutScheduledMessagesDoesNotLookAtTheServersVersion`, `testSendWithoutAScheduleDoesNotLookAtTheServersVersion`, `testSetupConnectsBeforeItLooksAtTheServersVersion`, `testTheFirstDelayedSendConnectsBeforeItLooksAtTheServersVersion`, the example `delayed-messages.php`, which CI runs on the latest and on the oldest supported server
+When the level cannot be read, the version the connected server gave when the connection opened decides, as up to
+5.11.1, and the message says why. A user who may not publish to `$JS.API.INFO` is refused at once: the client logs
+an error line for the refusal, and the level is not asked again on that connection. A read that fails on the
+connection, gets no answer within `request_timeout` or gets a JetStream error decides that call alone, and the next
+setup or delayed send asks again. A server that gave no version, or one the transport cannot read, is then let
+through, for the server to decide. Measured with a user without that permission on a NATS 2.11.17 leaf node:
+
+```text
+The 'scheduled_messages' option requires NATS Server >= 2.12, but the connected server reports 2.11.17, and the JetStream API level could not be read (The server refused the request to "$JS.hub.API.INFO": Permissions Violation for Publish to "$JS.hub.API.INFO". No responder received it. Grant this connection's user permission to publish to "$JS.hub.API.INFO"). Disable scheduled_messages or upgrade NATS.
+```
+
+> **Tested by:** `testSetupRefusesScheduledMessagesOnAServerWithoutSchedules`, `testSendRefusesToScheduleOnAServerWithoutSchedules`, `testSetupWithScheduledMessagesGoesOnWhenTheServerMaySchedule`, `testSendSchedulesOnAServerThatMaySchedule`, `testSetupWithoutScheduledMessagesDoesNotLookAtTheServersVersion`, `testSendWithoutAScheduleDoesNotLookAtTheServersVersion`, `testSetupConnectsBeforeItLooksAtTheServersVersion`, `testTheFirstDelayedSendConnectsBeforeItLooksAtTheServersVersion`, `testSetupAndADelayedSendGoOnWhenTheJetStreamHasSchedulesThoughTheConnectedServerIsOlder`, `testSetupAndADelayedSendAreRefusedWhenTheJetStreamHasNoSchedules`, `testTheApiLevelIsReadOncePerConnection`, `testARefusedReadOfTheLevelLeavesItToTheVersionOfAnOlderServer`, `testARefusedReadOfTheLevelLeavesItToTheVersionOfANewerServer`, `testALevelReadThatGetsNoAnswerLeavesThisCallToTheVersionAndIsAskedAgain`, `testALevelReadThatFailsOtherwisePropagates`, `testScheduledMessagesAskForTheApiLevelUnderTheDomainOrThePrefix`, the Behat scenario `A transport with scheduled messages on a leaf node older than 2.12 sets up and its delayed messages arrive through the hub` (`nats_leaf_node.feature`), the example `delayed-messages.php`, which CI runs on the latest and on the oldest supported server
 
 **Not on a stream with interest retention that nothing listens on.** Such a stream stores nothing published to a
 subject no consumer has interest in, and the transport's consumer reads the topic alone, so a delayed message,

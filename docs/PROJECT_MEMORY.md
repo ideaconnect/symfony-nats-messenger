@@ -210,9 +210,12 @@ apply only with the option on.
 - **Scheduled messages need a server that has them:** NATS before 2.12 ignores the stream's `allow_msg_schedules`
   setting without rejecting it, so up to 5.8.1 `setup()` succeeded there and every delayed message was stored on
   `<topic>.delayed.<uuid>` and never delivered (measured on 2.9.25, 2.10.29 and 2.11.17). The client's
-  `UnsupportedFeatureException` only comes from a server that rejects the setting, so the transport reads
-  `serverInfo()->version` once connected (`schedulesUnsupportedByTheServer()`) and refuses in `setup()` and in the
-  send of a delayed message. A server that gives no version, or one that cannot be read, is let through.
+  `UnsupportedFeatureException` only comes from a server that rejects the setting, so the transport asks the
+  JetStream API level (`accountInfo()->apiLevel`, client 2.37.0, ADR-44) through its own context, once per connection
+  (`schedulesUnsupportedByTheServer()`, #193), and refuses in `setup()` and in the send of a delayed message below
+  level 2. Up to 5.11.1 it read `serverInfo()->version`, the leaf node's release on a leaf node; that version still
+  decides when the level cannot be read (a refusal for the connection, other failures for one call), and a server
+  that gives no version, or one that cannot be read, is then let through.
 - **Keepalive:** Symfony invokes it from SIGALRM. It queues `inProgress()->ignore()` without
   awaiting, pinging, or connecting, because a signal handler cannot switch fibers (#48).
   The event loop must run for the queued write to leave. Plain blocking PHP work therefore
