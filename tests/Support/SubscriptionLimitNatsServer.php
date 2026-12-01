@@ -40,7 +40,8 @@ use function Amp\async;
  *    waits for its write, the client's heartbeat is the only other reader;
  *  - limitErrorAndCloseOnNextWriteContaining(): the closing form. The server answers the next write that contains a
  *    needle with "-ERR 'maximum subscriptions exceeded'" alone, as nats-server does when an account's limit is lowered
- *    below what the connection holds, and closes the connection 20 ms later. serverClose() completes once it has;
+ *    below what the connection holds, and closes that connection 20 ms later; a connection the client opened in the
+ *    meantime stays open. serverClose() completes once it has;
  *  - {@see $pullsFindNoResponder}: every pull ends with status 503, as nats-server ends one when nothing is subscribed
  *    to the consumer's pull subject: the consumer is missing, or a server that stops gracefully has stopped it (#106).
  *
@@ -224,8 +225,11 @@ final class SubscriptionLimitNatsServer implements TransportInterface
             }
             $this->send($this->closeOnError);
             $serverClose = $this->serverClose;
-            EventLoop::delay(0.02, function () use ($serverClose): void {
-                $this->endSession();
+            $session = $this->session;
+            EventLoop::delay(0.02, function () use ($serverClose, $session): void {
+                if ($this->session === $session) {
+                    $this->endSession();
+                }
                 $serverClose?->complete();
             });
 
@@ -349,7 +353,7 @@ final class SubscriptionLimitNatsServer implements TransportInterface
 
     /**
      * The closing form: the next write that contains $needle is answered with the limit -ERR alone, and the server
-     * closes the connection 20 ms later. One-shot.
+     * closes that connection 20 ms later; a connection the client opened in the meantime stays open. One-shot.
      */
     public function limitErrorAndCloseOnNextWriteContaining(string $needle): void
     {
@@ -358,7 +362,8 @@ final class SubscriptionLimitNatsServer implements TransportInterface
 
     /**
      * The same with another -ERR, such as "-ERR 'User Authentication Expired'", which nats-server sends at the expiry of
-     * the JWT a connection logged in with before it closes the connection. One-shot.
+     * the JWT a connection logged in with before it closes that connection; a connection the client opened in the
+     * meantime stays open. One-shot.
      */
     public function errorAndCloseOnNextWriteContaining(string $needle, string $error): void
     {

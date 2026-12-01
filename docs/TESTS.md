@@ -106,10 +106,11 @@ the client's next read of that same session, as nats-server closes it at the end
 Runs the real client against an in-memory server (`tests/Support/SubscriptionLimitNatsServer.php`) with one stream and
 one pull consumer. It answers in wire order, refuses a SUB beyond its limit with `-ERR 'maximum subscriptions exceeded'`
 and keeps the connection open, stores what a send publishes, delivers it to a pull with an ack subject, and records
-acknowledgements. It can also send the limit error and close the connection 20 ms later, as nats-server does when an
-account's limit is lowered below what the connection holds, and signal once it has. The transport's checks are counted
-through `rtt()` (`tests/Support/RttCountingNatsClient.php`), since the heartbeat and the PING behind each inbox's SUB are
-PINGs too, and `ping_after_idle` stays at 30. Each test but the limit-two guard fails on 5.4.1 (#76).
+acknowledgements. It can also send the limit error and close that connection 20 ms later, as nats-server does when an
+account's limit is lowered below what the connection holds, leaving a connection the client opened in the meantime
+open, and signal once it has. The transport's checks are counted through `rtt()`
+(`tests/Support/RttCountingNatsClient.php`), since the heartbeat and the PING behind each inbox's SUB are PINGs too,
+and `ping_after_idle` stays at 30. Each test but the limit-two guard fails on 5.4.1 (#76).
 
 | Feature | Tests |
 |---------|-------|
@@ -275,7 +276,7 @@ JWT-shaped strings whose claims the test chooses. The failures run with `zend.ex
 | **A file that fails at a connect** | `testAFileDeletedAfterTheBuildFailsTheConnectNamingTheOptionAndThePath`, `testAFileThatIsNoLongerACredsFileFailsTheConnectWithoutItsText` (the parser's exception, whose frame holds the text, is not chained), `testAMistypedSeedFailsTheSignatureWithoutTheSeed` |
 | **Whether the file's JWT has expired** | `testAJwtWithAnExpiryLaterThanNowHasNotExpired`, `testAJwtWithoutAnExpiryHasNotExpired`, `testAJwtWithAnExpiryInThePastHasExpired`, `testAJwtWhoseExpiryIsNowHasExpired`, `testTheExpiryIsReadFromTheFileAsItIsNow`, `testAFileWhoseExpiryCannotBeReadDoesNotCountAsRenewed` (a JWT block without a JWT, claims that are not JSON, an expiry that is not a number, no file) |
 | **Read per connect, with the real client** | `testTheConnectionAfterALostOneLogsInWithTheReplacedFile` (over `FaultInjectingNatsServer`: the file replaced by another user's and the connection dropped; the second CONNECT carries that user's JWT and a signature for that user's seed, with reconnect off, where the transport dials again, and on, where the client recovers) |
-| **`get()` at the expiry of the JWT** | `testAWorkerKeepsPullingThroughTheExpiryOfItsJwtWhenTheFileWasRenewed` (the real client over the scripted server, both reconnect modes: `-ERR 'User Authentication Expired'` during a pull and the server closes; `get()` returns `[]`, and the next `get()` runs on a new connection whose CONNECT carries the renewed JWT and receives the message sent before the expiry), `testAWorkerStopsWithTheServersReasonWhenTheFileStillHoldsTheExpiredJwt`, `testAnExpiryIsAnEmptyBatchWhileTheFileHoldsAJwtThatHasNotExpired` (the frame's error, and `Reconnect is disabled` over it; the next pull PINGs first), `testOtherConnectionFailuresAndAnExpiryNoFileCuresStillEndTheWorker` (an expired JWT in the file, no `creds_file`, `Account Authentication Expired`, `Stale Connection`, `Reconnect is disabled` over a broken pipe: the exception propagates as it is) |
+| **`get()` at the expiry of the JWT** | `testAWorkerKeepsPullingThroughTheExpiryOfItsJwtWhenTheFileWasRenewed` (the real client over the scripted server, both reconnect modes: `-ERR 'User Authentication Expired'` during a pull and the server closes; `get()` returns `[]`, the server closes the expired connection before the next `get()`, which runs on a new connection whose CONNECT carries the renewed JWT, stays open, and receives the message sent before the expiry; the sessions assertion names what each session received), `testAWorkerStopsWithTheServersReasonWhenTheFileStillHoldsTheExpiredJwt`, `testAnExpiryIsAnEmptyBatchWhileTheFileHoldsAJwtThatHasNotExpired` (the frame's error, and `Reconnect is disabled` over it; the next pull PINGs first), `testOtherConnectionFailuresAndAnExpiryNoFileCuresStillEndTheWorker` (an expired JWT in the file, no `creds_file`, `Account Authentication Expired`, `Stale Connection`, `Reconnect is disabled` over a broken pipe: the exception propagates as it is) |
 
 ### Test NKeys (`tests/unit/TestNkeysTest.php`)
 

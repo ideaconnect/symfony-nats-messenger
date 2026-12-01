@@ -53,6 +53,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client as one `LameDuck` connection event (none in the close data set). Run in copies of `main` with the client at
   2.36.1, 2.36.7, 2.37.0, 2.37.1 and 2.38.0: the method green 20 of 20 on each, `composer test` green, and
   `php scripts/run-tests-with-pauses.php --filter GracefulStopPullTest` green 10 of 10.
+- **The JWT-expiry test with reconnect could see a third session under a paused process** (#199). The scripted
+  server's delayed close after the limit/expiry `-ERR` (`SubscriptionLimitNatsServer::errorAndCloseOnNextWriteContaining()`)
+  ended whichever session was live 20 ms later, not the session that got the `-ERR`; with `reconnect: true` the
+  client logs in again well inside those 20 ms, so a process paused in between let the timer close the new session
+  instead and the client dialled a third time (`CredsFileConnectTest::testAWorkerKeepsPullingThroughTheExpiryOfItsJwtWhenTheFileWasRenewed`,
+  "Failed asserting that 3 is identical to 2."). The delayed close now keys to the session it was armed for, as the
+  lame-duck close already does, and ends it only while it is still live. The test now waits for the server's close
+  (`serverClose()`) before its next `get()`, so it always sees the order a paused run saw, and its sessions
+  assertion lists what each session received. `composer test` green, `composer test:unit:paused` green, and
+  `php scripts/run-tests-with-pauses.php --filter 'CredsFileConnectTest|SubscriptionLimitPullTest'` green 10 of 10.
 
 ## [5.11.1] - 2026-11-30
 
