@@ -1824,9 +1824,10 @@ With `jetstream_domain` or `jetstream_api_prefix` set, every `$JS.API.` subject 
 `$JS.hub.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`, not `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`. The server
 checks the subject the transport publishes to, so a grant of the `$JS.API.` form allows none of these calls: grant
 the subject the transport actually uses. The acknowledgement subjects (`$JS.ACK.`), `<topic>` and the reply inboxes
-(`_INBOX.>`) keep their own names either way. The same applies to every other `$JS.API.` subject named elsewhere in
-this README. See [JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes) for the grants this makes on
-a leaf node and through an account import.
+(`_INBOX.>`, or `<inbox_prefix>.>` with `inbox_prefix`) keep their own names either way. The same applies to every
+other `$JS.API.` subject named elsewhere in this README. See
+[JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes) for the grants this makes on a leaf node and
+through an account import.
 
 When the failure transport is a NATS transport too, the worker's process sends the messages Symfony gives up on
 through it, with the credentials of that transport's DSN. They need both of these:
@@ -2483,7 +2484,9 @@ With `jetstream_api_prefix`, the same list with the prefix (`JS.from-a.API.`) in
 the imports the client's [Account imports](https://github.com/ideaconnect/php-nats-jetstream-client#account-imports)
 lists. These grants, on a leaf node and through an import, were measured end to end on nats-server 2.10.29, 2.11.17,
 2.12.15, 2.14.10 and 2.15.3. `scheduled_messages` and `auto_setup` need what
-[Permissions a Worker Needs](#permissions-a-worker-needs) lists for them, under the same domain or prefix.
+[Permissions a Worker Needs](#permissions-a-worker-needs) lists for them, under the same domain or prefix. With
+`inbox_prefix`, the subscribe grant is `<inbox_prefix>.>` in place of `_INBOX.>` (see
+[A User Limited to Its Own Inbox Prefix](#a-user-limited-to-its-own-inbox-prefix)).
 
 Two things are different on a leaf node, measured on nats-server 2.10.29, 2.11.17, 2.12.15, 2.14.10 and 2.15.3:
 
