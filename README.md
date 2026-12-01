@@ -318,6 +318,19 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
 
 > **Tested by:** `testPullRefusedForLackOfPermissionFailsWithATransportExceptionAndLeavesTheUsualIdleCheck`, `testAutoSetupPullRefusedForLackOfPermissionFailsWithATransportException`, the Behat scenario `A worker whose user may not pull stops with the permission it needs` (`nats_pull_permission.feature`), the example `refused-pull.php`; `testAConsumerReadThatFailsOnTheConnectionOrTimesOutLeavesTheOptionForThisRetryAndIsAskedAgain`, `testAConsumerReadThatFailsOnTheConnectionOrTimesOutLaterLeavesTheValueReadBefore`, `testAConsumerReadThatFailsOtherwisePropagatesFromTheSendOfTheRetry`, the Behat feature `nats_retry_via_consumer_info.feature`, the example `retry-via-nak-consumer-info.php`.
 
+### Upgrading from 5.11.1
+
+- **With `jetstream_domain` or `jetstream_api_prefix`, the warning about a consumer the user may not read names the
+  subject to grant** (#194). With `retry_via: nak`, a worker whose user may not ask for consumer info logs a warning
+  that ends with `Let this user ask for consumer info (<subject>).` The subject is now the one the server refused:
+  `$JS.<domain>.API.CONSUMER.INFO.<stream>.<consumer>` with `jetstream_domain`, and
+  `<prefix>.CONSUMER.INFO.<stream>.<consumer>` with `jetstream_api_prefix`. Up to 5.11.1 it was
+  `$JS.API.CONSUMER.INFO.<stream>.<consumer>` with either option, a subject the transport does not use then. Without
+  either option the warning is unchanged. A log alert that matches the old subject needs the new one; the grants are
+  in [Permissions a Worker Needs](#permissions-a-worker-needs).
+
+> **Tested by:** `testTheUnreadableConsumerWarningNamesTheSubjectJetstreamDomainOrApiPrefixQualifies`, the Behat feature `nats_retry_via_consumer_info.feature` and the example `retry-via-nak-consumer-info.php` (the warning without either option).
+
 ### Logging
 
 The NATS client reports what it does with the connection through a PSR-3 logger: the connection's lifecycle
@@ -2398,9 +2411,9 @@ authorization {
 
 With `jetstream_api_prefix`, the same list with the prefix (`JS.from-a.API.`) in place of `$JS.hub.API.`, besides
 the imports the client's [Account imports](https://github.com/ideaconnect/php-nats-jetstream-client#account-imports)
-lists. `scheduled_messages` and `auto_setup` need what
-[Permissions a Worker Needs](#permissions-a-worker-needs) lists for them, under the same domain or prefix. Measured
-on nats-server 2.10.29, 2.11.17, 2.12.15, 2.14.10 and 2.15.3, as the section's other measurements below.
+lists. These grants, on a leaf node and through an import, were measured end to end on nats-server 2.10.29, 2.11.17,
+2.12.15, 2.14.10 and 2.15.3. `scheduled_messages` and `auto_setup` need what
+[Permissions a Worker Needs](#permissions-a-worker-needs) lists for them, under the same domain or prefix.
 
 Two things are different on a leaf node, measured on nats-server 2.10.29, 2.11.17, 2.12.15, 2.14.10 and 2.15.3:
 
