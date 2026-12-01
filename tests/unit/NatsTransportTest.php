@@ -21,6 +21,7 @@ use IDCT\NATS\Exception\UnsupportedFeatureException;
 use IDCT\NATS\JetStream\Configuration\ConsumerConfiguration;
 use IDCT\NATS\JetStream\Configuration\StreamConfiguration;
 use IDCT\NATS\JetStream\JetStreamContext;
+use IDCT\NATS\JetStream\Models\AccountInfo;
 use IDCT\NATS\JetStream\Models\ConsumerInfo;
 use IDCT\NATS\JetStream\Models\StreamInfo;
 use IDCT\NATS\Protocol\ServerInfo;
@@ -39,6 +40,7 @@ use InvalidArgumentException;
 use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
+use PHPUnit\Framework\MockObject\Stub;
 use PHPUnit\Framework\TestCase;
 use Revolt\EventLoop;
 use Symfony\Component\ErrorHandler\DebugClassLoader;
@@ -256,6 +258,9 @@ class DeliveryTimeNatsTransport extends RuntimeTestableNatsTransport
 final class NatsTransportTest extends TestCase
 {
     private const VALID_DSN = 'nats://admin:password@localhost:4222/test-stream/test-topic';
+
+    /** What the refusal of a delayed send adds to the refusal of scheduled_messages. */
+    private const DELAYED_MESSAGE_NOT_SENT = ' The delayed message was not sent: a JetStream without message schedules would store it and never deliver it.';
 
     /**
      * retry_handler nats, with the connection check that the NAK of a failed delivery runs first turned off: the
@@ -3177,6 +3182,7 @@ final class NatsTransportTest extends TestCase
     public function testASendThatKeepsItsDelayOrHasNoneIsNotLogged(array $options, array $stamps): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $jetStream->expects(self::once())->method('publish')->willReturn(Future::complete());
         $logger = new RecordingLogger();
 
@@ -5372,6 +5378,7 @@ final class NatsTransportTest extends TestCase
     public function testSetupGivesClearErrorWhenScheduledMessagesUnsupported(): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $jetStream->expects(self::once())
             ->method('addStream')
             ->willReturn(Future::error(new UnsupportedFeatureException(
@@ -5397,13 +5404,14 @@ final class NatsTransportTest extends TestCase
 
     /**
      * NATS before 2.12 has no message schedules, and never rejects the stream's allow_msg_schedules setting: it
-     * ignores it. So the transport reads the version the server gave when the connection opened, and refuses the
-     * setup itself, before it creates anything.
+     * ignores it. So the transport asks the JetStream it uses for its API level (ADR-44), which such a server reports
+     * as 1 (2.11) or not at all (before 2.11), and refuses the setup itself, before it creates anything.
      */
     #[DataProvider('serversWithoutSchedules')]
-    public function testSetupRefusesScheduledMessagesOnAServerWithoutSchedules(string $version): void
+    public function testSetupRefusesScheduledMessagesOnAServerWithoutSchedules(string $version, ?int $level): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream, $level);
         $jetStream->expects(self::never())->method('addStream');
         $jetStream->expects(self::never())->method('addConsumer');
 
@@ -5412,31 +5420,34 @@ final class NatsTransportTest extends TestCase
         $transport->setJetStreamContext($jetStream);
 
         $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage("The 'scheduled_messages' option requires NATS Server >= 2.12, but the connected server reports $version. Disable scheduled_messages or upgrade NATS.");
+        $this->expectExceptionMessage(self::refusalByTheLevel($level));
 
         $transport->setup();
     }
 
     /**
-     * @return iterable<string, array{string}>
+     * Servers without message schedules, with the API level their JetStream reports.
+     *
+     * @return iterable<string, array{string, int|null}>
      */
     public static function serversWithoutSchedules(): iterable
     {
-        yield 'NATS 2.9' => ['2.9.25'];
-        yield 'NATS 2.10' => ['2.10.29'];
-        yield 'NATS 2.11, the last release without schedules' => ['2.11.17'];
-        yield 'a version with a leading v' => ['v2.11.0'];
-        yield 'a version without its patch number' => ['2.11'];
+        yield 'NATS 2.9' => ['2.9.25', null];
+        yield 'NATS 2.10' => ['2.10.29', null];
+        yield 'NATS 2.11, the last release without schedules' => ['2.11.17', 1];
+        yield 'a version with a leading v' => ['v2.11.0', 1];
+        yield 'a version without its patch number' => ['2.11', 1];
     }
 
     /**
-     * From 2.12 on the server schedules messages and the setup goes on. It also goes on when the server gave no
-     * version, or one the transport cannot read: that is left for the server to decide.
+     * From 2.12 on the server schedules messages, its JetStream reports API level 2 or more, and the setup goes on.
+     * The level decides, so a server that gave no version, or one the transport cannot read, goes on as well.
      */
     #[DataProvider('serversThatMaySchedule')]
-    public function testSetupWithScheduledMessagesGoesOnWhenTheServerMaySchedule(?string $version): void
+    public function testSetupWithScheduledMessagesGoesOnWhenTheServerMaySchedule(?string $version, int $level): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream, $level);
         $jetStream->expects(self::once())->method('addStream')
             ->with(self::callback(static fn (StreamConfiguration $config): bool => ($config->toArray()['allow_msg_schedules'] ?? false) === true))
             ->willReturn(Future::complete());
@@ -5455,27 +5466,31 @@ final class NatsTransportTest extends TestCase
     }
 
     /**
-     * @return iterable<string, array{string|null}>
+     * Servers with message schedules, with the API level their JetStream reports.
+     *
+     * @return iterable<string, array{string|null, int}>
      */
     public static function serversThatMaySchedule(): iterable
     {
-        yield 'NATS 2.12, the first release with schedules' => ['2.12.0'];
-        yield 'a release candidate of 2.12' => ['2.12.0-RC.1'];
-        yield 'NATS 2.15' => ['2.15.2'];
-        yield 'NATS 3' => ['3.0.0'];
-        yield 'a version with a leading v' => ['v2.12.4'];
-        yield 'a version without its patch number' => ['2.12'];
-        yield 'a version the transport cannot read' => ['nightly'];
-        yield 'a version that starts with something else' => ['build-2.10.3'];
-        yield 'no server info' => [null];
+        yield 'NATS 2.12, the first release with schedules' => ['2.12.0', 2];
+        yield 'a release candidate of 2.12' => ['2.12.0-RC.1', 2];
+        yield 'NATS 2.15' => ['2.15.2', 5];
+        yield 'NATS 3, a later level' => ['3.0.0', 9];
+        yield 'a version with a leading v' => ['v2.12.4', 2];
+        yield 'a version without its patch number' => ['2.12', 2];
+        yield 'a version the transport cannot read' => ['nightly', 4];
+        yield 'a version that starts with something else' => ['build-2.10.3', 4];
+        yield 'no server info' => [null, 4];
     }
 
     /**
-     * Without scheduled_messages the server's version plays no part: a setup on an older server goes on.
+     * Without scheduled_messages neither the server's version nor the JetStream API level plays a part: a setup on
+     * an older server goes on, and the account info is not asked for.
      */
     public function testSetupWithoutScheduledMessagesDoesNotLookAtTheServersVersion(): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::never())->method('accountInfo');
         $jetStream->expects(self::once())->method('addStream')->willReturn(Future::complete());
         $jetStream->expects(self::once())->method('addConsumer')->willReturn(Future::complete(new ConsumerInfo(
             streamName: 'test-stream',
@@ -5492,13 +5507,14 @@ final class NatsTransportTest extends TestCase
     }
 
     /**
-     * A delayed message is not published to a server without schedules, which would store it on its delayed subject
+     * A delayed message is not published to a JetStream without schedules, which would store it on its delayed subject
      * and never deliver it: send() throws instead, also when setup() never ran in this process (auto_setup off).
      */
     #[DataProvider('serversWithoutSchedules')]
-    public function testSendRefusesToScheduleOnAServerWithoutSchedules(string $version): void
+    public function testSendRefusesToScheduleOnAServerWithoutSchedules(string $version, ?int $level): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream, $level);
         $jetStream->expects(self::never())->method('publish');
         $serializer = $this->createStub(SerializerInterface::class);
         $serializer->method('encode')->willReturn(['body' => 'encoded']);
@@ -5511,11 +5527,7 @@ final class NatsTransportTest extends TestCase
             $transport->send(new Envelope(new \stdClass(), [new DelayStamp(5000)]));
             self::fail('A delayed message was sent to a server that cannot schedule it.');
         } catch (TransportException $refusal) {
-            self::assertSame(
-                "The 'scheduled_messages' option requires NATS Server >= 2.12, but the connected server reports $version. Disable scheduled_messages or upgrade NATS."
-                . ' The delayed message was not sent: this server would store it and never deliver it.',
-                $refusal->getMessage(),
-            );
+            self::assertSame(self::refusalByTheLevel($level) . self::DELAYED_MESSAGE_NOT_SENT, $refusal->getMessage());
             self::assertInstanceOf(UnsupportedFeatureException::class, $refusal->getPrevious());
             self::assertSame(0, $refusal->getCode());
         }
@@ -5523,7 +5535,8 @@ final class NatsTransportTest extends TestCase
 
     /**
      * What the refusal leaves alone on a server without schedules: a message without a delay, or with a delay of 0,
-     * is published as always, and so is a delayed one when scheduled_messages is off, where the delay is ignored.
+     * is published as always, and so is a delayed one when scheduled_messages is off, where the delay is ignored. None
+     * of them asks for the JetStream API level.
      *
      * @param array<string, mixed> $options
      * @param list<StampInterface> $stamps
@@ -5532,6 +5545,7 @@ final class NatsTransportTest extends TestCase
     public function testSendWithoutAScheduleDoesNotLookAtTheServersVersion(array $options, array $stamps): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::never())->method('accountInfo');
         $jetStream->expects(self::once())->method('publish')->with('test-topic', 'encoded')->willReturn(Future::complete());
         $serializer = $this->createStub(SerializerInterface::class);
         $serializer->method('encode')->willReturn(['body' => 'encoded']);
@@ -5554,12 +5568,14 @@ final class NatsTransportTest extends TestCase
     }
 
     /**
-     * A delayed message goes out with its schedule to a server from 2.12 on, and to one whose version is unknown.
+     * A delayed message goes out with its schedule to a JetStream of API level 2 or more, whatever version the
+     * connected server gave.
      */
     #[DataProvider('serversThatMaySchedule')]
-    public function testSendSchedulesOnAServerThatMaySchedule(?string $version): void
+    public function testSendSchedulesOnAServerThatMaySchedule(?string $version, int $level): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream, $level);
         $jetStream->expects(self::once())->method('publish')
             ->with(self::stringStartsWith('test-topic.delayed.'), 'encoded', self::arrayHasKey('Nats-Schedule'))
             ->willReturn(Future::complete());
@@ -5574,12 +5590,326 @@ final class NatsTransportTest extends TestCase
     }
 
     /**
-     * The server gives its version when the connection opens. So a transport that has not connected yet connects
-     * before it looks: the first delayed send of a process (auto_setup off, nothing sent before) is refused too.
+     * The JetStream API level decides, not the version the connected server gave: a leaf node whose INFO reports
+     * 2.11.17, older than message schedules, in front of a hub whose JetStream has them (2.12.0 reports level 2, 2.12.15
+     * level 3, 2.14.10 level 4) sets up with allow_msg_schedules and sends a delayed message with its schedule. Up to
+     * 5.11.1 both were refused there, although the hub schedules and delivers those messages.
+     */
+    #[DataProvider('levelsWithSchedules')]
+    public function testSetupAndADelayedSendGoOnWhenTheJetStreamHasSchedulesThoughTheConnectedServerIsOlder(int $level): void
+    {
+        $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream, $level);
+        $jetStream->method('getStream')->willReturnCallback(static fn (): Future => Future::error(new JetStreamException('stream not found', 404)));
+        $jetStream->expects(self::once())->method('addStream')
+            ->with(self::callback(static fn (StreamConfiguration $config): bool => ($config->toArray()['allow_msg_schedules'] ?? false) === true))
+            ->willReturn(Future::complete(self::streamWithRetention('limits')));
+        $jetStream->expects(self::once())->method('addConsumer')->willReturn(Future::complete($this->consumerInfo()));
+        $jetStream->expects(self::once())->method('publish')
+            ->with(self::stringStartsWith('test-topic.delayed.'), 'encoded', self::arrayHasKey('Nats-Schedule'))
+            ->willReturn(Future::complete());
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['scheduled_messages' => true], $this->encodingSerializer());
+        $transport->setClient($this->clientOfAServer('2.11.17'));
+        $transport->setJetStreamContext($jetStream);
+
+        $transport->setup();
+        $transport->send(new Envelope(new \stdClass(), [new DelayStamp(5000)]));
+    }
+
+    /**
+     * @return iterable<string, array{int}>
+     */
+    public static function levelsWithSchedules(): iterable
+    {
+        yield 'level 2, NATS 2.12.0' => [2];
+        yield 'level 3, NATS 2.12.15' => [3];
+        yield 'level 4, NATS 2.14.10' => [4];
+    }
+
+    /**
+     * A JetStream that reports API level 0 or 1, or none, has no message schedules, whatever version the connected
+     * server gave: the setup is refused before it looks for or writes the stream, and a delayed send before it publishes.
+     * The last row is the reverse of a leaf node older than its hub: a leaf node of 2.14.10 in front of a hub of 2.11.
+     * Up to 5.11.1 its version let both through: the setup failed only on the hub's reply, after it had written the
+     * stream without allow_msg_schedules, and every delayed send was stored there and never delivered.
+     */
+    #[DataProvider('levelsWithoutSchedules')]
+    public function testSetupAndADelayedSendAreRefusedWhenTheJetStreamHasNoSchedules(string $version, ?int $level): void
+    {
+        $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream, $level);
+        $jetStream->expects(self::never())->method('getStream');
+        $jetStream->expects(self::never())->method('addStream');
+        $jetStream->expects(self::never())->method('updateStream');
+        $jetStream->expects(self::never())->method('addConsumer');
+        $jetStream->expects(self::never())->method('publish');
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['scheduled_messages' => true], $this->encodingSerializer());
+        $transport->setClient($this->clientOfAServer($version));
+        $transport->setJetStreamContext($jetStream);
+
+        try {
+            $transport->setup();
+            self::fail('setup() should have refused scheduled_messages');
+        } catch (\RuntimeException $refusal) {
+            self::assertSame(self::refusalByTheLevel($level), $refusal->getMessage());
+            self::assertInstanceOf(UnsupportedFeatureException::class, $refusal->getPrevious());
+        }
+
+        try {
+            $transport->send(new Envelope(new \stdClass(), [new DelayStamp(5000)]));
+            self::fail('A delayed message was sent to a JetStream that cannot schedule it.');
+        } catch (TransportException $refusal) {
+            self::assertSame(self::refusalByTheLevel($level) . self::DELAYED_MESSAGE_NOT_SENT, $refusal->getMessage());
+        }
+    }
+
+    /**
+     * @return iterable<string, array{string, int|null}>
+     */
+    public static function levelsWithoutSchedules(): iterable
+    {
+        yield 'level 0' => ['2.11.17', 0];
+        yield 'level 1, NATS 2.11' => ['2.11.17', 1];
+        yield 'no level, NATS before 2.11' => ['2.11.17', null];
+        yield 'the reverse: a connected server of 2.14.10 in front of a JetStream of level 1' => ['2.14.10', 1];
+    }
+
+    /**
+     * The level is read once per connection: a setup and two delayed sends ask once. After close() the next delayed
+     * send asks again on the new connection, and so does the one after a connection the client closed, which the
+     * transport replaced.
+     */
+    public function testTheApiLevelIsReadOncePerConnection(): void
+    {
+        $asked = 0;
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->method('accountInfo')->willReturnCallback(static function () use (&$asked): Future {
+            $asked++;
+
+            return Future::complete(self::accountInfoOfLevel(4));
+        });
+        $jetStream->method('getStream')->willReturnCallback(static fn (): Future => Future::error(new JetStreamException('stream not found', 404)));
+        $jetStream->expects(self::once())->method('addStream')->willReturn(Future::complete(self::streamWithRetention('limits')));
+        $jetStream->expects(self::once())->method('addConsumer')->willReturn(Future::complete($this->consumerInfo()));
+        $jetStream->expects(self::exactly(4))->method('publish')->willReturn(Future::complete());
+
+        $state = ConnectionState::Open;
+        $client = $this->createStub(NatsClient::class);
+        $client->method('state')->willReturnCallback(static function () use (&$state): ConnectionState {
+            return $state;
+        });
+        $client->method('connect')->willReturnCallback(static function () use (&$state): Future {
+            $state = ConnectionState::Open;
+
+            return Future::complete();
+        });
+        $client->method('disconnect')->willReturnCallback(static function () use (&$state): Future {
+            $state = ConnectionState::Closed;
+
+            return Future::complete();
+        });
+        $client->method('jetStream')->willReturn($jetStream);
+        $client->method('serverInfo')->willReturn(new ServerInfo('SERVERID', 'nats-0', '2.11.17', true, 1048576, true));
+
+        $transport = new RealConnectNatsTransport(self::VALID_DSN, ['scheduled_messages' => true, 'ping_after_idle' => 0], $this->encodingSerializer());
+        $transport->setClient($client);
+        $sendADelayedMessage = static function () use ($transport): void {
+            $transport->send(new Envelope(new \stdClass(), [new DelayStamp(5000)]));
+        };
+
+        $transport->setup();
+        $sendADelayedMessage();
+        $sendADelayedMessage();
+        self::assertSame(1, $asked, 'a setup and two delayed sends on one connection');
+
+        $transport->close();
+        $sendADelayedMessage();
+        self::assertSame(2, $asked, 'the first delayed send after close()');
+
+        // The server went away: the next operation finds the client closed and dials again.
+        $state = ConnectionState::Closed;
+        $sendADelayedMessage();
+        self::assertSame(3, $asked, 'the first delayed send on the connection that replaced a closed one');
+    }
+
+    /**
+     * A user who may not ask for the account info ($JS.API.INFO, or its form under the domain or prefix) gets the
+     * request refused at once: the version the connected server gave decides, as up to 5.11.1, and the level is not
+     * asked again on that connection, as the permission is the user's. A server before 2.12 is refused, and the
+     * message says that the level could not be read, and why.
+     */
+    #[DataProvider('versionsWithoutSchedules')]
+    public function testARefusedReadOfTheLevelLeavesItToTheVersionOfAnOlderServer(string $version): void
+    {
+        $refused = 'The server refused the request to "$JS.API.INFO": Permissions Violation for Publish to "$JS.API.INFO". No responder received it. Grant this connection\'s user permission to publish to "$JS.API.INFO".';
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::once())->method('accountInfo')->willReturnCallback(static fn (): Future => Future::error(new PermissionViolationException($refused, subject: '$JS.API.INFO')));
+        $jetStream->expects(self::never())->method('addStream');
+        $jetStream->expects(self::never())->method('publish');
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['scheduled_messages' => true], $this->encodingSerializer());
+        $transport->setClient($this->clientOfAServer($version));
+        $transport->setJetStreamContext($jetStream);
+
+        $expected = "The 'scheduled_messages' option requires NATS Server >= 2.12, but the connected server reports $version,"
+            . ' and the JetStream API level could not be read (' . rtrim($refused, '.') . '). Disable scheduled_messages or upgrade NATS.';
+        try {
+            $transport->setup();
+            self::fail('setup() should have refused scheduled_messages');
+        } catch (\RuntimeException $refusal) {
+            self::assertSame($expected, $refusal->getMessage());
+        }
+
+        try {
+            $transport->send(new Envelope(new \stdClass(), [new DelayStamp(5000)]));
+            self::fail('A delayed message was sent to a server that cannot schedule it.');
+        } catch (TransportException $refusal) {
+            self::assertSame($expected . self::DELAYED_MESSAGE_NOT_SENT, $refusal->getMessage());
+        }
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function versionsWithoutSchedules(): iterable
+    {
+        foreach (self::serversWithoutSchedules() as $name => [$version]) {
+            yield $name => [$version];
+        }
+    }
+
+    /**
+     * The same refusal on a server of 2.12 or later, one that gave no version or one the transport cannot read: the
+     * setup and a delayed send go on, for the server to decide, and the level is asked once.
+     */
+    #[DataProvider('versionsThatMaySchedule')]
+    public function testARefusedReadOfTheLevelLeavesItToTheVersionOfANewerServer(?string $version): void
+    {
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::once())->method('accountInfo')->willReturnCallback(static fn (): Future => Future::error(new PermissionViolationException('refused', subject: '$JS.API.INFO')));
+        $jetStream->method('getStream')->willReturnCallback(static fn (): Future => Future::error(new JetStreamException('stream not found', 404)));
+        $jetStream->expects(self::once())->method('addStream')->willReturn(Future::complete(self::streamWithRetention('limits')));
+        $jetStream->expects(self::once())->method('addConsumer')->willReturn(Future::complete($this->consumerInfo()));
+        $jetStream->expects(self::once())->method('publish')
+            ->with(self::stringStartsWith('test-topic.delayed.'), 'encoded', self::arrayHasKey('Nats-Schedule'))
+            ->willReturn(Future::complete());
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['scheduled_messages' => true], $this->encodingSerializer());
+        $transport->setClient($this->clientOfAServer($version));
+        $transport->setJetStreamContext($jetStream);
+
+        $transport->setup();
+        $transport->send(new Envelope(new \stdClass(), [new DelayStamp(5000)]));
+    }
+
+    /**
+     * @return iterable<string, array{string|null}>
+     */
+    public static function versionsThatMaySchedule(): iterable
+    {
+        foreach (self::serversThatMaySchedule() as $name => [$version]) {
+            yield $name => [$version];
+        }
+    }
+
+    /**
+     * A read of the level that fails on the connection, gets no answer within request_timeout, or gets a JetStream
+     * error leaves that call to the version the connected server gave, and the next call asks again: on a server whose
+     * INFO reports 2.11.17 the setup is refused, saying why, and the delayed send after it, asked again, finds level 4
+     * and goes out. A third call asks no more.
+     */
+    #[DataProvider('levelReadsThatGetNoAnswer')]
+    public function testALevelReadThatGetsNoAnswerLeavesThisCallToTheVersionAndIsAskedAgain(\Throwable $unanswered): void
+    {
+        $answers = [Future::error($unanswered), Future::complete(self::accountInfoOfLevel(4))];
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::exactly(2))->method('accountInfo')->willReturnCallback(static function () use (&$answers): Future {
+            return array_shift($answers) ?? self::fail('the level was asked more than twice');
+        });
+        $jetStream->expects(self::never())->method('addStream');
+        $jetStream->expects(self::exactly(2))->method('publish')->willReturn(Future::complete());
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['scheduled_messages' => true, 'ping_after_idle' => 0], $this->encodingSerializer());
+        $transport->setClient($this->clientOfAServer('2.11.17'));
+        $transport->setJetStreamContext($jetStream);
+
+        try {
+            $transport->setup();
+            self::fail('setup() should have refused scheduled_messages');
+        } catch (\RuntimeException $refusal) {
+            self::assertSame(
+                "The 'scheduled_messages' option requires NATS Server >= 2.12, but the connected server reports 2.11.17,"
+                . ' and the JetStream API level could not be read (' . $unanswered->getMessage() . '). Disable scheduled_messages or upgrade NATS.',
+                $refusal->getMessage(),
+            );
+        }
+
+        $transport->send(new Envelope(new \stdClass(), [new DelayStamp(5000)]));
+        $transport->send(new Envelope(new \stdClass(), [new DelayStamp(5000)]));
+    }
+
+    /**
+     * @return iterable<string, array{\Throwable}>
+     */
+    public static function levelReadsThatGetNoAnswer(): iterable
+    {
+        yield 'no answer within request_timeout' => [new TimeoutException('Request to "$JS.API.INFO" timed out')];
+        yield 'a read that fails on the connection' => [new ConnectionException('Connection refused')];
+        yield 'a JetStream error' => [new JetStreamException('JetStream not enabled for account', 503)];
+    }
+
+    /**
+     * Any other failure of the read propagates: from setup() wrapped as any failure of the setup is, from a delayed
+     * send as it is. Nothing is written or published.
+     */
+    #[DataProvider('levelReadsThatFailOtherwise')]
+    public function testALevelReadThatFailsOtherwisePropagates(\Throwable $other): void
+    {
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::exactly(2))->method('accountInfo')->willReturnCallback(static fn (): Future => Future::error($other));
+        $jetStream->expects(self::never())->method('addStream');
+        $jetStream->expects(self::never())->method('publish');
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['scheduled_messages' => true, 'ping_after_idle' => 0], $this->encodingSerializer());
+        $transport->setClient($this->clientOfAServer('2.14.10'));
+        $transport->setJetStreamContext($jetStream);
+
+        try {
+            $transport->setup();
+            self::fail('setup() should have failed with the read of the level');
+        } catch (\RuntimeException $failure) {
+            self::assertSame("Failed to setup NATS stream 'test-stream': " . $other->getMessage(), $failure->getMessage());
+            self::assertSame($other, $failure->getPrevious());
+        }
+
+        try {
+            $transport->send(new Envelope(new \stdClass(), [new DelayStamp(5000)]));
+            self::fail('send() should have failed with the read of the level');
+        } catch (\Throwable $failure) {
+            self::assertSame($other, $failure);
+        }
+    }
+
+    /**
+     * @return iterable<string, array{\Throwable}>
+     */
+    public static function levelReadsThatFailOtherwise(): iterable
+    {
+        yield 'a protocol error' => [new ProtocolException('Unexpected frame')];
+        yield 'an exception that is not the client\'s' => [new \LogicException('not the client\'s')];
+    }
+
+    /**
+     * The server gives its version when the connection opens, and the JetStream context exists only once the transport
+     * has connected. So a transport that has not connected yet connects before it asks: the first delayed send of a
+     * process (auto_setup off, nothing sent before) is refused too.
      */
     public function testTheFirstDelayedSendConnectsBeforeItLooksAtTheServersVersion(): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream, null);
         $jetStream->expects(self::never())->method('publish');
         $serializer = $this->createStub(SerializerInterface::class);
         $serializer->method('encode')->willReturn(['body' => 'encoded']);
@@ -5588,7 +5918,7 @@ final class NatsTransportTest extends TestCase
         $transport->setClient($this->clientThatLearnsItsServersVersionOnConnect('2.10.29', $jetStream));
 
         $this->expectException(TransportException::class);
-        $this->expectExceptionMessage("The 'scheduled_messages' option requires NATS Server >= 2.12, but the connected server reports 2.10.29.");
+        $this->expectExceptionMessage(self::refusalByTheLevel(null));
 
         $transport->send(new Envelope(new \stdClass(), [new DelayStamp(5000)]));
     }
@@ -5599,13 +5929,14 @@ final class NatsTransportTest extends TestCase
     public function testSetupConnectsBeforeItLooksAtTheServersVersion(): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream, null);
         $jetStream->expects(self::never())->method('addStream');
 
         $transport = new RealConnectNatsTransport(self::VALID_DSN, ['scheduled_messages' => true]);
         $transport->setClient($this->clientThatLearnsItsServersVersionOnConnect('2.10.29', $jetStream));
 
         $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage("The 'scheduled_messages' option requires NATS Server >= 2.12, but the connected server reports 2.10.29.");
+        $this->expectExceptionMessage(self::refusalByTheLevel(null));
 
         $transport->setup();
     }
@@ -5639,6 +5970,30 @@ final class NatsTransportTest extends TestCase
         return $client;
     }
 
+    /**
+     * Gives a JetStream double the account info of a JetStream of that API level (ADR-44), by default 4 (NATS 2.14),
+     * which has message schedules: setup() and a delayed send() with scheduled_messages ask for it.
+     */
+    private static function answerTheApiLevel(JetStreamContext $jetStream, ?int $level = 4): void
+    {
+        self::assertInstanceOf(Stub::class, $jetStream);
+        $jetStream->method('accountInfo')->willReturnCallback(static fn (): Future => Future::complete(self::accountInfoOfLevel($level)));
+    }
+
+    /** The account info as the client reads it from a reply with that API level, or from one without a level. */
+    private static function accountInfoOfLevel(?int $level): AccountInfo
+    {
+        return AccountInfo::fromArray(['memory' => 0, 'storage' => 0, 'streams' => 0, 'consumers' => 0] + ($level === null ? [] : ['api' => ['level' => $level, 'required' => 0]]));
+    }
+
+    /** What setup() says when the JetStream API level rules message schedules out. */
+    private static function refusalByTheLevel(?int $level): string
+    {
+        return "The 'scheduled_messages' option requires NATS Server >= 2.12, but the JetStream of this account reports "
+            . ($level === null ? 'no API level' : 'API level ' . $level)
+            . ', and message schedules need API level 2. Disable scheduled_messages or upgrade NATS.';
+    }
+
     public function testSetupWrapsUnsupportedFeatureGenericallyWhenNotScheduledMessages(): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
@@ -5669,6 +6024,7 @@ final class NatsTransportTest extends TestCase
     {
         $unsupported = new UnsupportedFeatureException('allow_atomic', '2.12', '2.11.0', 'unknown field "allow_atomic"', 400);
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $jetStream->expects(self::once())->method('addStream')->willReturn(Future::error($unsupported));
         $jetStream->expects(self::never())->method('addConsumer');
 
@@ -6025,6 +6381,7 @@ final class NatsTransportTest extends TestCase
             ->willReturn(['body' => 'encoded-payload']);
 
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $jetStream->expects(self::once())
             ->method('publish')
             ->with(
@@ -6055,6 +6412,7 @@ final class NatsTransportTest extends TestCase
 
         $capturedHeaders = [];
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $jetStream->expects(self::once())->method('publish')->willReturnCallback(
             function (string $subject, string $payload, array $headers) use (&$capturedHeaders): Future {
                 $capturedHeaders = $headers;
@@ -6086,6 +6444,7 @@ final class NatsTransportTest extends TestCase
 
         $capturedHeaders = [];
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $jetStream->expects(self::once())->method('publish')->willReturnCallback(
             function (string $subject, string $payload, array $headers) use (&$capturedHeaders): Future {
                 $capturedHeaders = $headers;
@@ -6145,6 +6504,7 @@ final class NatsTransportTest extends TestCase
 
         $capturedHeaders = [];
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $jetStream->expects(self::once())->method('publish')->willReturnCallback(
             function (string $subject, string $payload, array $headers) use (&$capturedHeaders): Future {
                 $capturedHeaders = $headers;
@@ -6170,6 +6530,7 @@ final class NatsTransportTest extends TestCase
 
         $capturedHeaders = [];
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $jetStream->expects(self::once())->method('publish')->willReturnCallback(
             function (string $subject, string $payload, array $headers) use (&$capturedHeaders): Future {
                 $capturedHeaders = $headers;
@@ -6226,6 +6587,7 @@ final class NatsTransportTest extends TestCase
 
         $subjects = [];
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $jetStream->expects(self::exactly(2))->method('publish')->willReturnCallback(
             function (string $subject, string $payload, array $headers) use (&$subjects): Future {
                 $subjects[] = $subject;
@@ -6364,7 +6726,9 @@ final class NatsTransportTest extends TestCase
     public function testSendDelayedMessageWithDeduplicationPublishesItsMessageId(): void
     {
         $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['deduplicate' => true, 'scheduled_messages' => true], $this->encodingSerializer());
-        $transport->setJetStreamContext($this->jetStreamRecordingPublishes($publishes));
+        $jetStream = $this->jetStreamRecordingPublishes($publishes);
+        self::answerTheApiLevel($jetStream);
+        $transport->setJetStreamContext($jetStream);
 
         $sent = $transport->send(new Envelope(new \stdClass(), [new DelayStamp(5000)]));
 
@@ -6458,6 +6822,7 @@ final class NatsTransportTest extends TestCase
     public function testSetupWithScheduledMessagesAddsDelayedSubjectAndFlag(): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $jetStream->expects(self::once())
             ->method('addStream')
             ->with(self::callback(function (StreamConfiguration $config): bool {
@@ -6724,6 +7089,7 @@ final class NatsTransportTest extends TestCase
     public function testSetupRefusesScheduledMessagesOnAnInterestStreamNothingHasInterestIn(array $consumers): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $jetStream->expects(self::once())->method('getStream')->with('test-stream')->willReturn(Future::complete(self::streamWithRetention('interest')));
         $jetStream->expects(self::once())->method('listConsumers')->with('test-stream')->willReturn(Future::complete($consumers));
         $jetStream->expects(self::never())->method('addStream');
@@ -6756,6 +7122,7 @@ final class NatsTransportTest extends TestCase
     public function testSetupRefusesScheduledMessagesOnAnInterestStreamItWouldCreateWithoutCreatingIt(): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $jetStream->expects(self::once())->method('getStream')->with('test-stream')->willReturn(Future::error(new JetStreamException('stream not found', 404)));
         $jetStream->expects(self::never())->method('listConsumers');
         $jetStream->expects(self::never())->method('addStream');
@@ -6793,6 +7160,7 @@ final class NatsTransportTest extends TestCase
     public function testSetupKeepsScheduledMessagesOnAnInterestStreamWithAConsumerOnTheDelayedSubjects(ConsumerInfo $consumer): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $jetStream->method('getStream')->willReturn(Future::complete(self::streamWithRetention('interest')));
         $jetStream->method('addStream')->willReturn(Future::complete(self::streamWithRetention('interest')));
         $jetStream->expects(self::once())->method('listConsumers')->willReturn(Future::complete([self::consumerFilteredOn('test-topic'), $consumer]));
@@ -6828,6 +7196,7 @@ final class NatsTransportTest extends TestCase
     public function testSetupAsksForNoConsumersOnAStreamThatKeepsDelayedMessages(string $retention): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $jetStream->method('addStream')->willReturn(Future::complete(self::streamWithRetention($retention)));
         $jetStream->expects(self::never())->method('listConsumers');
         // setup()'s look for the stream before it creates it.
@@ -6925,6 +7294,7 @@ final class NatsTransportTest extends TestCase
     public function testASecondSetupDoesNotCheckTheStreamForDelayedMessagesAgain(): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $jetStream->expects(self::once())->method('getStream')->willReturn(Future::error(new JetStreamException('stream not found', 404)));
         $jetStream->expects(self::exactly(2))->method('addStream')->willReturn(Future::complete(self::streamWithRetention('limits')));
         $jetStream->method('addConsumer')->willReturn(Future::complete($this->consumerInfo()));
@@ -7029,6 +7399,7 @@ final class NatsTransportTest extends TestCase
     {
         $refused = new PermissionViolationException('refused', subject: '$JS.API.STREAM.INFO.test-stream');
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $jetStream->expects(self::once())->method('getStream')->willReturnCallback(static fn (): Future => Future::error($refused));
         $jetStream->expects(self::never())->method('listConsumers');
         $jetStream->expects(self::never())->method('addStream');
@@ -7057,6 +7428,7 @@ final class NatsTransportTest extends TestCase
     public function testWithAutoSetupAConsumerListThatCannotBeReadIsLetThroughWithOneWarning(): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $jetStream->method('getStream')->willReturn(Future::complete(self::streamWithRetention('interest')));
         $jetStream->expects(self::once())->method('listConsumers')->willReturnCallback(static fn (): Future => Future::error(new PermissionViolationException('refused', subject: '$JS.API.CONSUMER.LIST.test-stream')));
         $jetStream->expects(self::once())->method('addStream')->willReturn(Future::complete(self::streamWithRetention('interest')));
@@ -7086,6 +7458,7 @@ final class NatsTransportTest extends TestCase
     {
         $refused = new PermissionViolationException('refused', subject: '$JS.API.STREAM.INFO.test-stream');
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $jetStream->expects(self::once())->method('getStream')->willReturnCallback(static fn (): Future => Future::error($refused));
         $jetStream->expects(self::never())->method('addStream');
         $jetStream->expects(self::never())->method('publish');
@@ -7112,6 +7485,7 @@ final class NatsTransportTest extends TestCase
     public function testWithoutAutoSetupASendChecksNoStream(): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $jetStream->expects(self::never())->method('getStream');
         $jetStream->expects(self::never())->method('listConsumers');
         $jetStream->expects(self::once())->method('publish')
@@ -7242,6 +7616,7 @@ final class NatsTransportTest extends TestCase
     public function testSetupUpdateStreamWithScheduledMessagesIncludesDelayedSubject(): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $streamInfo = new StreamInfo(
             name: 'test-stream',
             subjects: ['test-topic'],
@@ -8166,6 +8541,7 @@ final class NatsTransportTest extends TestCase
     public function testSetupUpdateLeavesOutServerSubjectsThatAreNotNonEmptyStrings(bool $scheduledMessages, array $expected): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $jetStream->expects(self::once())
             ->method('addStream')
             ->willReturn(Future::error(new JetStreamException('already exists', 0)));
@@ -9107,6 +9483,7 @@ final class NatsTransportTest extends TestCase
             ]);
 
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $jetStream->expects(self::once())
             ->method('publish')
             ->with(
@@ -9865,6 +10242,7 @@ final class NatsTransportTest extends TestCase
     {
         $publishes = [];
         $jetStream = $this->createMock(JetStreamContext::class);
+        self::answerTheApiLevel($jetStream);
         $jetStream->expects(self::exactly(2))->method('addStream')->willReturn(Future::complete());
         $jetStream->expects(self::exactly(2))->method('addConsumer')->willReturn(Future::complete($this->consumerInfo()));
         $reconnects = 0;
