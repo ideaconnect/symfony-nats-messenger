@@ -30,7 +30,7 @@ A Symfony Messenger transport integration for [NATS JetStream](https://docs.nats
   an import (see [JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes))
 - ↩️ **Retries by Symfony or by NATS** - Symfony's retry strategy carried out as a new message or as a NAK with
   Symfony's delay (`retry_via`), or NATS's own redelivery (see [Retry Handler Behavior](#retry-handler-behavior))
-- 🧪 **Thoroughly Tested** - 1692 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
+- 🧪 **Thoroughly Tested** - 1710 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
 
 ## 🚀 This project looks for funding. Love my work? Support it! 💖
 
@@ -317,6 +317,16 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   ending it as an empty one.
 
 > **Tested by:** `testPullRefusedForLackOfPermissionFailsWithATransportExceptionAndLeavesTheUsualIdleCheck`, `testAutoSetupPullRefusedForLackOfPermissionFailsWithATransportException`, the Behat scenario `A worker whose user may not pull stops with the permission it needs` (`nats_pull_permission.feature`), the example `refused-pull.php`; `testAConsumerReadThatFailsOnTheConnectionOrTimesOutLeavesTheOptionForThisRetryAndIsAskedAgain`, `testAConsumerReadThatFailsOnTheConnectionOrTimesOutLaterLeavesTheValueReadBefore`, `testAConsumerReadThatFailsOtherwisePropagatesFromTheSendOfTheRetry`, the Behat feature `nats_retry_via_consumer_info.feature`, the example `retry-via-nak-consumer-info.php`.
+
+### Upgrading from 5.11.1
+
+- **`inbox_prefix` is new** (#195): the prefix of every inbox the transport's client subscribes to, so that a worker's
+  user can be granted `<prefix>.>` instead of `_INBOX.>` (see
+  [A User Limited to Its Own Inbox Prefix](#a-user-limited-to-its-own-inbox-prefix)). Without it nothing changes.
+- **Client 2.39.1 or later.** The transport requires `idct/php-nats-jetstream-client` `^2.39.1`, which
+  `composer update` installs: 2.39.1 is the first release whose pull inbox follows the inbox prefix.
+
+> **Tested by:** `testTheBuilderHandsThePrefixToTheClient`, `testTheBuilderRefusesAPrefixThatIsNotASubjectOfNonEmptyTokens`, `testEveryInboxOfTheTransportIsUnderThePrefix`, the Behat feature `nats_inbox_prefix.feature`, the example `inbox-prefix.php`.
 
 ### Logging
 
@@ -628,6 +638,7 @@ the test server and print `OK` when what they show held:
 | `external-signer.php` | `nonce_signer` with `nkey`: a signer that asks another process, which holds the seed, logs in; a signing process with another user's seed is refused by the server, and a signer with neither `nkey` nor `jwt` or next to a seed when the transport is built |
 | `token-login.php` | `token`: a client logs in with the server's token, and a wrong one is refused |
 | `refused-pull.php` | a worker whose user may not pull: `get()` fails at once with the `TransportException` naming the subject to grant, and a worker that may pull then receives the waiting message |
+| `inbox-prefix.php` | `inbox_prefix`: a user who may subscribe only under its own prefix counts, receives and acknowledges with the option; without it `send()` and `setup()` fail naming `_INBOX.>`, a pull fails on `_INBOX.JS.FETCH.<id>`, and the count reads 0 |
 | `leaf-node.php` | `jetstream_domain`: a transport on a leaf node without JetStream sets up, sends, counts, receives and acknowledges through the hub's JetStream, and without the option `setup()` meets no JetStream responder |
 | `reconnect.php` | `reconnect: true`: a worker polls through a restart of its server, and `auto_setup` recreates the memory stream the restart lost |
 | `cluster-failover.php` | `reconnect: true` on a cluster: a worker carries on through another server when the one it is connected to stops |
@@ -719,6 +730,9 @@ framework:
           jetstream_api_prefix: null        # The prefix of another account's imported JetStream API, such as
                                             # 'JS.from-a.API'; not with jetstream_domain (see "JetStream
                                             # Domains and Leaf Nodes")
+          inbox_prefix: null                # The prefix of the client's inboxes, for a user who may subscribe
+                                            # only under its own, such as 'worker-a' (null = _INBOX; see
+                                            # "Permissions a Worker Needs")
 
           # Consumer Flow Control & Lifecycle
           max_ack_pending: 1000             # Max delivered-but-unacked messages outstanding
@@ -1760,7 +1774,8 @@ below what the connection holds, and closes the connection right behind it.
 ### Permissions a Worker Needs
 
 A pull is a publish to `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`, with a reply inbox the worker subscribes to.
-A worker's NATS user therefore needs, besides the subscribe permission for the client's reply inboxes (`_INBOX.>`):
+A worker's NATS user therefore needs, besides the subscribe permission for the client's reply inboxes (`_INBOX.>`, or
+`<inbox_prefix>.>` with `inbox_prefix`; see [A User Limited to Its Own Inbox Prefix](#a-user-limited-to-its-own-inbox-prefix)):
 
 - **publish to `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`**, to pull;
 - publish to the reply subjects of the deliveries, to acknowledge, NAK or TERM them:
@@ -1795,7 +1810,9 @@ When the failure transport is a NATS transport too, the worker's process sends t
 through it, with the credentials of that transport's DSN. They need both of these:
 
 - **publish to the failure transport's topic**, for the copy;
-- **subscribe to the client's reply inboxes (`_INBOX.>`)**, where JetStream's acknowledgement of that publish arrives.
+- **subscribe to the client's reply inboxes (`_INBOX.>`, or `<inbox_prefix>.>` with the failure transport's own
+  `inbox_prefix`)**, where JetStream's acknowledgement of that publish arrives. The failure transport is a transport
+  of its own, with its own client and options: the worker's `inbox_prefix` does not reach it.
 
 Without the second, the send fails, and the worker stops before it settles the original, which stays pending. Which
 exception reaches the worker depends on `auto_setup` on the failure transport:
@@ -1848,6 +1865,57 @@ What client 2.36.1 does not fail (its release notes):
   pull ends as an empty one once it expires, and the worker idles as before 2.36.1.
 
 > **Tested by:** `testPullRefusedForLackOfPermissionFailsWithATransportExceptionAndLeavesTheUsualIdleCheck`, `testAutoSetupPullRefusedForLackOfPermissionFailsWithATransportException`, Behat scenario `A worker whose user may not pull stops with the permission it needs`, the example `refused-pull.php`
+
+#### A User Limited to Its Own Inbox Prefix
+
+A grant of `_INBOX.>` lets a user subscribe to the replies of every client of the account that keeps the default
+prefix: their request replies and, with JetStream, the messages their pulls receive. NATS deployments that keep users
+apart give each one an inbox prefix of its own and grant only that. `inbox_prefix` (#195) sets the prefix of every inbox
+the transport's client subscribes to:
+
+- the request inbox, `<prefix>.<id>.*`, where the replies of `setup()`, the acknowledgement of `send()`, the message
+  count and an `ack_sync` acknowledgement arrive;
+- the pull inbox, `<prefix>.JS.FETCH.<id>`, one per pull, where the pulled messages arrive. It follows the prefix from
+  client 2.39.1, the lowest release the transport allows; before it, it stayed under `_INBOX`.
+
+```yaml
+framework:
+  messenger:
+    transports:
+      orders:
+        dsn: 'nats-jetstream://worker-a:%env(NATS_PASSWORD)%@nats.internal:4222/orders/orders.created'
+        options:
+          inbox_prefix: 'worker-a'
+```
+
+```text
+# The worker's user: publish as listed above, subscribe only under its own prefix.
+{ user: worker-a, password: "...", permissions: { publish: [...], subscribe: ["worker-a.>"] } }
+```
+
+- **One grant covers both inboxes: `<prefix>.>`.** A grant of `<prefix>.*.*` covers only the request inbox, since the
+  pull inbox has three tokens after the prefix and the request inbox's replies two.
+- **A prefix is a subject of non-empty tokens** without whitespace, control characters, `*` or `>`, such as `worker-a`
+  or `acc.w1`. An empty or blank value, a leading, trailing or double dot and a wildcard are refused when the transport
+  is built; the client would refuse them only at the first request of each connection.
+- **Give each user a prefix of its own.** Every user granted `<prefix>.>` can subscribe to the replies under it, the
+  pulled messages included.
+- **A NATS failure transport** has its own client and options: give it its own `inbox_prefix` when its user is limited
+  the same way.
+
+Without `inbox_prefix`, such a user cannot use the transport. Measured with client 2.42.0 on nats-server 2.15.3, as a
+user whose only subscribe grant is its own prefix:
+
+- `send()` fails with the client's `IDCT\NATS\Exception\ConnectionException`, `request/reply is unavailable on this
+  connection: the shared reply-inbox subscription "_INBOX.<inbox>.*" was rejected by the server (permissions
+  violation). Grant the account subscribe permission for the reply-inbox wildcard "_INBOX.>" to use
+  request()/requestMany().`, and `setup()` with a `\RuntimeException`, `Failed to setup NATS stream '<stream>': `
+  followed by the same message, that `ConnectionException` as its previous exception;
+- each `get()` fails with the same exception class, `JetStream pull fetch failed: the server rejected its reply-inbox
+  subscription "_INBOX.JS.FETCH.<id>": 'Permissions Violation for Subscription to "_INBOX.JS.FETCH.<id>"'`;
+- `messenger:stats` shows 0, as the count reads as 0 on any error.
+
+> **Tested by:** `testTheBuilderHandsThePrefixToTheClient`, `testTheBuilderTrimsThePrefix`, `testTheBuilderRefusesAPrefixThatIsNotASubjectOfNonEmptyTokens`, `testEveryInboxOfTheTransportIsUnderThePrefix`, the Behat feature `nats_inbox_prefix.feature`, the example `inbox-prefix.php`
 
 ### Automatic Reconnect
 
@@ -2358,7 +2426,9 @@ framework:
   README lists under [Account imports](https://github.com/ideaconnect/php-nats-jetstream-client#account-imports),
   among it the export of `$JS.API.>` with `response: stream`, an import of `$JS.ACK.>`, without which
   acknowledgements, NAKs and TERMs reach nobody, and the subjects of the stream the transport publishes to, under
-  their own names.
+  their own names. The transport needs no stream export of its inboxes through the import, with or without
+  `inbox_prefix`: the replies of its requests and its pulls come back as responses of the `$JS.API.>` import, and the
+  client's `_INBOX.*` stream exports are for calls the transport does not make.
 - **One or the other:** a domain stands for the prefix `$JS.<domain>.API.`, so the two options together are refused.
 - **Without the option**, on a leaf node without JetStream, `messenger:setup-transports` fails with
   `No JetStream responder for subject $JS.API.STREAM.INFO.<stream>`, a worker's first pull fails with

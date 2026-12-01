@@ -76,6 +76,7 @@ tests/
 │   │   ├── nats_jwt.feature                    # Logins with a JWT and its seed on a server in operator mode
 │   │   ├── nats_token.feature                  # Logins with a token
 │   │   ├── nats_pull_permission.feature        # A worker whose user may not pull stops with the permission it needs
+│   │   ├── nats_inbox_prefix.feature           # A user limited to its own inbox prefix works with inbox_prefix
 │   │   └── nats_leaf_node.feature              # A transport on a leaf node with the hub's JetStream domain
 │   └── tests/Behat/NatsSetupContext.php        # All step definitions
 └── nats/                                       # Docker Compose + NATS configs for testing
@@ -118,6 +119,7 @@ tests/
 - **Publish validation**: JetStream publish responses are parsed and validated
 - **Connection checks**: a lost connection is dialled again; `ping_after_idle` PINGs a connection that sat idle, or that an operation failed on, before reuse, and before the NAK or TERM of a failed delivery
 - **JetStream domains**: `jetstream_domain` (the JetStream of a leaf node's hub, `$JS.<domain>.API.`) or `jetstream_api_prefix` (another account's imported JetStream API), handed to the client's `jetStream()` in `connect()`; checked when built with the client's own `JetStreamApi::resolvePrefix()`
+- **Inbox prefix**: `inbox_prefix`, the prefix of every inbox the client subscribes to (the request inbox and, from client 2.39.1, the pull inbox), for a user granted only `<prefix>.>` instead of `_INBOX.>`; handed to `NatsOptions::inboxPrefix` only when set, and checked when built (`assertInboxPrefix()`, a subject of non-empty tokens, not `resolvePrefix()`, which strips a trailing dot)
 - **Timeouts**: `connection_timeout` (the dial), `request_timeout` (replies from the server), `max_batch_timeout` (pulls)
 - **Duplicate protection**: the `deduplicate` option and `DeduplicationIdStamp`, sent as `Nats-Msg-Id`; with `reconnect: true`, `resend_on_reconnect` sends such a publish again on the recovered connection
 - **Keepalive**: `messenger:consume --keepalive`, an in-progress acknowledgement queued from the signal handler
@@ -179,7 +181,9 @@ composer nats:stop               # Stop NATS
   (ideaconnect/php-nats-jetstream-client#259). The plain test server's user `nopull` (`tests/nats/nats.conf`) may do
   everything but pull from a consumer named `worker`: `nats_pull_permission.feature` and `examples/refused-pull.php`
   use it. Its user `failure` may only publish to `fail.messages` and subscribe to `_INBOX.>`, the grants of a failure
-  transport's own credentials: `nats_term.feature` uses it.
+  transport's own credentials: `nats_term.feature` uses it. Its user `own_inbox` may publish anywhere and subscribe only
+  under `own_inbox.>`, a user limited to its own inbox prefix (#195): `nats_inbox_prefix.feature` and
+  `examples/inbox-prefix.php` use it.
 - No frame that waits on a Future takes it as a parameter (#115). With `zend.exception_ignore_args` off, the default
   without a php.ini, the trace of an exception raised in the event loop records the arguments of every frame waiting on
   it, so a Future taken as a parameter, holding that exception, makes a cycle only the cycle collector frees: one per
