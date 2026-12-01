@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The unreadable-consumer warning names the subject under `jetstream_domain` or `jetstream_api_prefix`** (#194).
+  With `retry_via: nak`, when a consumer could not be read because the user may not ask for consumer info, the
+  warning named the fixed subject `$JS.API.CONSUMER.INFO.<stream>.<consumer>`, even with `jetstream_domain` or
+  `jetstream_api_prefix` set, where the subject the server actually refused, and the one to grant, was
+  `$JS.<domain>.API.CONSUMER.INFO.<stream>.<consumer>` or `<prefix>.CONSUMER.INFO.<stream>.<consumer>`.
+  `warnThatTheConsumerCouldNotBeRead()` now names the subject the `PermissionViolationException` carries
+  (`$failure->getSubject()`), the same one the refused-pull error already named.
+
 ### Testing & CI
 
 - **A client release published mid-run no longer turns the 8.5 leg red (#185):** the root installs
@@ -53,6 +63,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client as one `LameDuck` connection event (none in the close data set). Run in copies of `main` with the client at
   2.36.1, 2.36.7, 2.37.0, 2.37.1 and 2.38.0: the method green 20 of 20 on each, `composer test` green, and
   `php scripts/run-tests-with-pauses.php --filter GracefulStopPullTest` green 10 of 10.
+
+### Documentation
+
+- **"Permissions a Worker Needs" and "JetStream Domains and Leaf Nodes" name the subjects `jetstream_domain` and
+  `jetstream_api_prefix` change** (#194). The permissions list named every JetStream API subject under `$JS.API.`;
+  with either option set, every one of them goes out under `$JS.<domain>.API.` or under the prefix instead, and
+  that is the subject to grant, since the server checks the subject the transport publishes to. "Permissions a
+  Worker Needs" now says so, with an example and a link to "JetStream Domains and Leaf Nodes", which gets the
+  worker's grants on a leaf node (`jetstream_domain`) and through an account import (`jetstream_api_prefix`),
+  measured end to end on nats-server 2.10.29, 2.11.17, 2.12.15, 2.14.10 and 2.15.3.
 
 ## [5.11.1] - 2026-11-30
 
