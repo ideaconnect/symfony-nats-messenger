@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.12.1] - 2026-12-01
+
+A **patch** release with one fix. With `retry_via: nak` and `jetstream_domain` or `jetstream_api_prefix` set, the
+warning about a consumer the worker's user may not read now names the subject the server refused, the one to grant:
+`$JS.<domain>.API.CONSUMER.INFO.<stream>.<consumer>` or `<prefix>.CONSUMER.INFO.<stream>.<consumer>`, where up to
+5.12.0 it named `$JS.API.CONSUMER.INFO.<stream>.<consumer>`, a subject the transport does not use then (#194). Without
+either option the warning is unchanged. Docs: "Permissions a Worker Needs" says that either option moves every
+JetStream API subject of its list, and "JetStream Domains and Leaf Nodes" gives a worker's grants on a leaf node and
+through an account import (#194).
+
 ### Fixed
 
 - **The unreadable-consumer warning names the subject under `jetstream_domain` or `jetstream_api_prefix`** (#194).
