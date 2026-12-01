@@ -13,7 +13,7 @@ namespace IDCT\NatsMessenger\Options;
  * **Consumer & Batching:** CONSUMER, BATCHING, MAX_BATCH_TIMEOUT, CONNECTION_TIMEOUT,
  *                          MAX_ACK_PENDING, INACTIVE_THRESHOLD, REPLAY_POLICY
  * **Connection:** PING_AFTER_IDLE, REQUEST_TIMEOUT, RECONNECT, MAX_RECONNECT_ATTEMPTS, RESEND_ON_RECONNECT,
- *                 JETSTREAM_DOMAIN, JETSTREAM_API_PREFIX
+ *                 JETSTREAM_DOMAIN, JETSTREAM_API_PREFIX, INBOX_PREFIX
  * **Stream Limits:** STREAM_MAX_AGE, STREAM_MAX_BYTES, STREAM_MAX_MESSAGES,
  *                    STREAM_MAX_MESSAGES_PER_SUBJECT, STREAM_MAX_MESSAGE_SIZE, STREAM_MAX_CONSUMERS,
  *                    STREAM_STORAGE, STREAM_REPLICAS
@@ -43,6 +43,7 @@ enum TransportOption: string
     case RESEND_ON_RECONNECT = 'resend_on_reconnect';
     case JETSTREAM_DOMAIN = 'jetstream_domain';
     case JETSTREAM_API_PREFIX = 'jetstream_api_prefix';
+    case INBOX_PREFIX = 'inbox_prefix';
     case MAX_ACK_PENDING = 'max_ack_pending';
     case INACTIVE_THRESHOLD = 'inactive_threshold';
     case REPLAY_POLICY = 'replay_policy';

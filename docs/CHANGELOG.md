@@ -7,8 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.12.0] - 2026-12-01
+
+A **minor** release with one new option. `inbox_prefix` puts every inbox the transport's client subscribes to, the
+request inbox and each pull's, under a prefix of its own, so that a worker's NATS user can be granted `<prefix>.>`
+instead of `_INBOX.>`, the grant that also lets it subscribe to the replies of every other client of the account
+that keeps the default prefix (#195). A user limited that way could not set up, send, pull or count before; without
+the option nothing changes. The transport now requires `idct/php-nats-jetstream-client` `^2.39.1`, the first release
+whose pull inbox follows the prefix. Tests and CI: the functional test app runs the unit tests' client release
+(#185), the Behat step that starts the signing service reads a split line (#188), a cluster example that fails says
+why (#180), and the scripted lame-duck session follows client 2.37.1 (#191).
+
+### Added
+
+- **`inbox_prefix`: a worker's user can be limited to its own inbox prefix instead of `_INBOX.>`** (#195). Every
+  connection of the transport subscribed its request inbox and its pull inboxes under the client's `_INBOX`, so its
+  NATS user needed the grant `_INBOX.>`, which also lets it subscribe to the replies of every other client of the
+  account that keeps that prefix, the messages their pulls receive included. A user whose only subscribe grant is its
+  own prefix could not use the transport: `setup()` and `send()` failed on the request inbox, every `get()` on
+  `_INBOX.JS.FETCH.<id>`, and `messenger:stats` showed 0. The new option, from the options, the DSN query or
+  `%env()%`, is handed to the client's `NatsOptions::inboxPrefix`, which puts the request inbox under
+  `<prefix>.<id>.*` and, from client 2.39.1, the pull inbox under `<prefix>.JS.FETCH.<id>`, so one grant of
+  `<prefix>.>` covers both. Without it the client keeps `_INBOX`. The builder trims the value and refuses an empty or
+  blank one and one that is not a subject of non-empty tokens without whitespace, control characters, `*` or `>`, so a
+  leading, trailing or double dot fails when the transport is built rather than at each worker's first request, where
+  the client would refuse it. `assertInboxPrefix()`.
+
+### Changed
+
+- **`idct/php-nats-jetstream-client` `^2.39.1`** (#195), in `composer.json` and in the functional test app: 2.39.1 is
+  the first release whose pull inbox follows the inbox prefix; before it, a pull of a transport with `inbox_prefix`
+  still subscribed under `_INBOX` and was refused. `composer update` installs it.
+
 ### Testing & CI
 
+- **A user limited to its own inbox prefix (#195):** the plain test server gets a user `own_inbox` whose only subscribe
+  grant is `own_inbox.>` (`tests/nats/nats.conf`). The Behat feature `nats_inbox_prefix.feature` sets up, sends,
+  consumes, acknowledges and counts as that user with `inbox_prefix: own_inbox`, and checks that its send fails naming
+  `_INBOX.>` without the option; the example `inbox-prefix.php` does the same through the transport directly, with
+  `setup()`, a pull and the count as well. `InboxPrefixTest` covers the builder's hand-over and refusals and runs the
+  real client over a scripted server, which sees every inbox under the prefix.
 - **A client release published mid-run no longer turns the 8.5 leg red (#185):** the root installs
   `idct/php-nats-jetstream-client` when the job starts, the functional test app after the mutation tests, about 15
   minutes later; a release published in between made the functional test app lock a newer client than the unit
@@ -26,7 +64,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `main` of #169's and v5.11.1's merges went red this way). It now matches `$process->getOutput()`, everything the
   process has printed so far, against the whole line (`/^listening on (\d+)\n/m`), and its exception names the
   exit code and both outputs, so the next failure of this kind says why.
-
 - **A cluster example that fails says why** (#180). The examples on the test cluster failed in CI now and then, on
   heads whose change had nothing to do with them, in three of five such runs with `exit 124` and no output: the first
   wait took up to 60 s per server, and the runner stopped an example at 60 s. Every wait of an example (`waitUntil()`) now

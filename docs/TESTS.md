@@ -131,6 +131,24 @@ alone (its two DSN-query rows).
 | **The context of a real connect** | `testTheContextOfARealConnectHasTheApiPrefixOfTheDomainOrThePrefix` (`$JS.hub.API.` for the domain `hub`, `JS.from-a.API.` for the prefix `JS.from-a.API`, each from the options and from the DSN query, and `$JS.API.` without either; the send that connected publishes on its own subject) |
 | **Every request under the domain or the prefix** | `testSetupGetAndTheMessageCountSendTheirRequestsUnderTheDomainOrThePrefix` (`setup()` creates the stream, reads and creates the consumer, `get()` pulls and the ack goes to its own subject, `getMessageCount()` asks for the consumer: all under the prefix, none under `$JS.API.`) |
 
+### Inbox Prefix (`tests/unit/InboxPrefixTest.php`)
+
+The `inbox_prefix` option (#195): the builder hands it to the client's `NatsOptions::inboxPrefix`, and the real client
+the transport built subscribes every inbox under it, over the scripted server of the subscription-limit tests with
+`answersSetup`. The double shortens only `_INBOX` subjects, so the test replaces the random part of each `acc.` inbox
+itself. The existing tests pass under each of these wrong shapes, and these tests turn red as listed: the value checked
+but never handed to `NatsOptions` (the three rows with a prefix of the hand-over, the trim test and the wire test);
+handed on from the options map alone (the DSN-query row of the hand-over); no check at all (every refusal row and the
+trim test); the check through `JetStreamApi::resolvePrefix()` (the two trailing-dot rows); the value not trimmed (the
+trim test and the blank row); the trimmed value checked but not stored back (the trim test); the client at 2.39.0 (the
+wire test, whose pull inbox stays `_INBOX.JS.FETCH`).
+
+| Feature | Tests |
+|---------|-------|
+| **Handed to the client** | `testTheBuilderHandsThePrefixToTheClient` (`acc` from the options, `acc.worker` from the DSN query, the options' value from both, and the client's own `_INBOX` from neither), `testTheBuilderTrimsThePrefix` (`' acc '` gives `acc`) |
+| **Refused when built** | `testTheBuilderRefusesAPrefixThatIsNotASubjectOfNonEmptyTokens` (empty, also in the DSN query, blank and not a string: "must be a non-empty string"; a space, a tab, `a.*`, `a.>`, `a..b`, `.a` and `a.`, also in the DSN query: not a subject of non-empty tokens, the tab's value left out of the message; whole message, nothing chained) |
+| **Every inbox under the prefix** | `testEveryInboxOfTheTransportIsUnderThePrefix` (`setup()`, `send()`, `get()` with its `ack()` and `getMessageCount()` with `inbox_prefix: acc`: the server's whole record, `SUB acc.<id>.*` for the request inbox and `SUB`/`PULL acc.JS.FETCH.<id>` for the pull, nothing under `_INBOX`) |
+
 ### Reconnect Mode (`tests/unit/ReconnectModeTest.php`)
 
 Runs the real client with reconnect on over the scripted server behind a connection that fails the way a real one does
@@ -600,6 +618,15 @@ Runs against the plain server (port 4222, `tests/nats/nats.conf`), whose user `n
 |---------|-----------|
 | **A worker whose user may not pull stops with the permission it needs (#130)** | A worker whose user may not pull stops with the permission it needs (the admin sets up the stream and the consumer `worker` and sends a message; `messenger:consume` as `nopull`, with `auto_setup` off and `max_batch_timeout` 60 s, exits nonzero saying `Cannot pull from NATS stream "stream", consumer "worker". Grant the worker permission to publish to "$JS.API.CONSUMER.MSG.NEXT.stream.worker".`; the message is still waiting, and the admin's worker consumes it. The 60 s pull outlasts the step's 30 s process timeout, so a refusal reported only when the pull expires fails the step: with client 2.30.1, and with the exception held for the pull's time, the process ran into that timeout; with the 1 s default the held exception still passed) |
 
+### Inbox Prefix (`tests/functional/features/nats_inbox_prefix.feature`)
+
+Runs against the plain server (port 4222, `tests/nats/nats.conf`), whose user `own_inbox` may publish anywhere and subscribe only under `own_inbox.>` (#195).
+
+| Feature | Scenarios |
+|---------|-----------|
+| **`inbox_prefix` for a user limited to its own prefix** | With inbox_prefix, a user who may subscribe only under its own prefix sets up, sends, consumes and counts (`messenger:setup-transports`, a send, `messenger:stats` showing 1, a worker that handles and acknowledges it, and `messenger:stats` showing 0, all as `own_inbox` with `inbox_prefix: own_inbox`; red on `main`, whose builder refuses the option as unknown) |
+| **Without the option the user cannot send** | Without inbox_prefix, the send of a user who may subscribe only under its own prefix fails naming _INBOX.> (the admin sets up the stream; the send as `own_inbox` exits nonzero saying `Grant the account subscribe permission for the reply-inbox wildcard "_INBOX.>"`) |
+
 ### Leaf Node (`tests/functional/features/nats_leaf_node.feature`)
 
 Runs against `nats-leaf` (port 4231, `tests/nats/nats-leaf.conf`), a leaf node without JetStream, connected to
@@ -724,6 +751,7 @@ CI run 46187595946 is probably that.
 | `nkey-login.php` | on the plain server, the seed alone runs the same; a seed the server does not list gets `Authorization Violation`; the public key alone and a seed next to a password are refused when the transport is built. Prints `SKIP` when `NATS_DSN` is set, as the examples then run elsewhere and the NKey user exists only on the test server |
 | `external-signer.php` | on the plain server, `nonce_signer` and the public key alone in `nkey`, with a signer that asks another process for each signature (`_signing-service.php`, which holds the seed), run the same; a signing process with another user's seed gets `Authorization Violation`; a signer with neither `nkey` nor `jwt` and a signer next to a seed are refused when the transport is built. Prints `SKIP` when `NATS_DSN` is set, as `nkey-login.php` does |
 | `token-login.php` | on the token server, the token runs the same; a wrong token gets `Authorization Violation` |
+| `inbox-prefix.php` | as the user `own_inbox` of `tests/nats/nats.conf`, who may subscribe only under `own_inbox.>`, with `auto_setup` off: with `inbox_prefix: own_inbox` the count is 1, `get()` receives the admin's message, `ack()` settles it and the count is 0; without the option `send()` throws the client's `ConnectionException` naming `"_INBOX.>"`, `setup()` a `RuntimeException` with that exception as its previous one, `get()` a `ConnectionException` on `_INBOX.JS.FETCH.<id>`, and the count reads 0. Prints `SKIP` when `NATS_DSN` is set, as the user exists only on the test server (#195) |
 | `refused-pull.php` | as the user `nopull` of `tests/nats/nats.conf`, with `auto_setup` off and `max_batch_timeout` 1 s, `get()` throws the `TransportException` naming `$JS.API.CONSUMER.MSG.NEXT.<stream>.worker`, the client's `PermissionViolationException` with that subject as its previous one; the admin then receives the waiting message. With client 2.30.1, `get()` returned nothing after 2.0 s (#130) |
 | `leaf-node.php` | on the leaf node without JetStream, once a client there reaches the hub's JetStream: without `jetstream_domain` `setup()` fails with `No JetStream responder for subject $JS.API.STREAM.INFO.<stream>`; with `jetstream_domain: hub` `setup()`, 2 sends, a count of 2, the two received in order and acknowledged, a count of 0, and a client on the hub itself, without a domain, sees the stream with its 2 messages. Prints `SKIP` when the leaf node or the hub is not running |
 | `reconnect.php` | with `reconnect: true`, `auto_setup` and a memory stream, `docker restart nats_test` during a pull: that pull and every pull until the restart is over end empty without an exception (`409 Server Shutdown`, then the client's recovery), the message sent once the server is back is stored in the recreated stream and received, and the logger the transport was given received the client's `Reconnected` |
@@ -796,9 +824,9 @@ mutation step fails.
 
 ### Surviving mutants
 
-Of the 29 mutants that survive:
+Of the 30 mutants that survive:
 
-- **23 are equivalent**: no input makes them behave differently.
+- **24 are equivalent**: no input makes them behave differently.
 - **2 make no difference with the real client**: its acknowledgement calls do not read the `sid` of the
   message `buildAckMessage()` gives them. A test could kill them only by asserting on the `sid` its client
   double receives, which would pin a detail rather than behaviour.
@@ -820,6 +848,7 @@ Of the 29 mutants that survive:
 | `warnIfNatsModeLosesWhatMaxDeliverStops()`: a stream info without a replica count read as 0 replicas instead of 1 | It only asks whether there is more than one replica, which 0 and 1 answer alike (2, the other mutant, is killed by a work-queue stream without a count on 2.12.4) |
 | `isAFailureNatsModeCannotRetry()`: its check of the mode removed, or true in symfony mode (2 mutants) | In symfony mode `reject()` TERMs every failure without a retry anyway, through `handleFailedDelivery()`, which sends the same TERM |
 | `assertNoCredentialAfterASecondQuery()`: the credential names without `preg_quote()` | The names of `TransportOption` are lowercase letters and underscores, which mean the same in a pattern |
+| `assertInboxPrefix()`: the pattern without its `D` modifier (#195) | `nonBlankStringOption()` trims the value first, so it never ends with the newline before which `$` would match without the modifier; the modifier keeps the check whole on its own |
 | `assertTheStreamKeepsDelayedMessages()`: the sample delayed subject without its UUID | A filter tells `{topic}.delayed.<uuid>` from `{topic}.delayed.` (an empty last token) only by naming that token, and NATS refuses a subject with an empty token |
 | `requiredString()`: `&&` instead of `\|\|` | `parseDsn()` already requires a host, and `parse_url()` never gives an empty one |
 | `resolveNkeySigner()`: `\Error` removed from the catch, and `\|\|` for either `&&` of the condition on the seed advice (3 mutants) | Between them `testADisabledSodiumFunctionIsRefusedWhenTheTransportIsBuiltWithoutChainingTheError` and `testAFailureInsideSodiumIsRefusedWithoutSayingWhatASeedLooksLike` fail on each, but they run in a child process, which the mutant does not reach |
