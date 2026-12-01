@@ -698,14 +698,14 @@ final class GracefulStopPullTest extends TestCase
     }
 
     /**
-     * Each diagnoseNoResponders() call, for the transport's stream and consumer, takes the next cause: a cause, or a
-     * closure that returns one.
+     * Each diagnoseNoResponders() call, for the transport's stream and consumer and without a timeout of its own (so the
+     * client's request_timeout), takes the next cause: a cause, or a closure that returns one.
      *
      * @param list<NoRespondersCause|\Closure(): NoRespondersCause> $causes
      */
     private function diagnose(JetStreamContext&MockObject $jetStream, array $causes): void
     {
-        $jetStream->expects(self::exactly(count($causes)))->method('diagnoseNoResponders')->with('orders', 'worker')->willReturnCallback(
+        $jetStream->expects(self::exactly(count($causes)))->method('diagnoseNoResponders')->with('orders', 'worker', null)->willReturnCallback(
             static function () use (&$causes): Future {
                 $cause = array_shift($causes);
                 self::assertNotNull($cause);
