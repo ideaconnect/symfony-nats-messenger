@@ -229,9 +229,9 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * {@see describeUnsupportedFeature()}: the client's own refusal of the stream setting is not among them. Weak, so a
      * refusal nobody holds any more leaves nothing behind.
      *
-     * @var \WeakMap<UnsupportedFeatureException, string>|null
+     * @var \WeakMap<UnsupportedFeatureException, string>
      */
-    private ?\WeakMap $whatRefusedSchedules = null;
+    private \WeakMap $whatRefusedSchedules;
 
     /**
      * Whether the stream was found to keep the delayed messages scheduled_messages publishes, or could not be checked
@@ -264,6 +264,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     public function __construct(#[\SensitiveParameter] string $dsn, #[\SensitiveParameter] array $options, ?SerializerInterface $serializer = null, ?LoggerInterface $logger = null, ?ContainerInterface $nonceSigners = null)
     {
         $this->logger = $logger;
+        $this->whatRefusedSchedules = new \WeakMap();
 
         if ($serializer !== null) {
             $this->serializer = $serializer;
@@ -2656,7 +2657,6 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             $version,
             sprintf('Message schedules require NATS server %s+, but %s.', self::SCHEDULES_SINCE, $whatDecided),
         );
-        $this->whatRefusedSchedules ??= new \WeakMap();
         $this->whatRefusedSchedules[$refusal] = $whatDecided;
 
         return $refusal;
