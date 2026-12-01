@@ -164,14 +164,17 @@ composer nats:stop               # Stop NATS
   Give an operation that has to succeed a budget it never uses up and only one that has to time out a short one, hold a
   recovery until the test releases it rather than for a time, and keep a bound on a duration far from what it normally
   takes. `composer test:unit:paused`, in CI, fails a test that breaks this.
-- A pull's 503 has two causes: a missing consumer, and a server that is going away, which answers 503 for a consumer it has
+- A pull's 503 has three causes: a missing consumer; a server that is going away, which answers 503 for a consumer it has
   already stopped, when it was released before nats-server 2.14.10 and 2.15.3: in the last moments of a graceful stop
   (NATS 2.15 takes about 10 ms for each durable consumer on a file stream) and for the whole grace period of lame duck
-  mode. 2.14.10 and 2.15.3 close the client connections before they stop JetStream and give no such 503. After a 503
+  mode (2.14.10 and 2.15.3 close the client connections before they stop JetStream and give no such 503); and, in a
+  cluster, a change of the consumer's leader (#201). After a 503
   the transport asks the client why
-  (`pullMetAServerGoingAway()`, the client's `diagnoseNoResponders()`, `^2.29`, #106): any answer keeps the 503's reading
-  as a missing consumer, and `ServerGoingAway` (no answer, with the connection closed, being recovered or replaced, or in
-  lame duck mode) is an empty batch. The server refuses the question of a user who may not ask for consumer info at once,
+  (`pullMetAServerGoingAwayOrALeaderChange()`, the client's `diagnoseNoResponders()`, `^2.29`, #106): a 404 or another
+  JetStream error keeps the 503's reading as a missing consumer; the consumer (`ConsumerFound`) and `ServerGoingAway` (no
+  answer, with the connection closed, being recovered or replaced, or in lame duck mode) are an empty batch; `NoAnswer`
+  is asked once more, as a question that arrives during a leader change goes unanswered, and twice keeps the 503's
+  reading. The server refuses the question of a user who may not ask for consumer info at once,
   and the client watches the connection until `request_timeout` all the same; client 2.30.1 (#131) keeps to that with
   `reconnect: true` too, which `GracefulStopPullTest` checks with the real client and a held dial. A restart or lame duck scenario on CI that fails with
   `JetStream pull request ended with status 503` is a real failure now.

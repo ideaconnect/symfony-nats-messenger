@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A change of a consumer's leader in a cluster no longer ends the worker** (#201). While the leader of a worker's
+  consumer changes, after a crash of the server that led it (nats-server 2.10.29 and 2.15.3) or a stop of it (2.15.3),
+  the cluster answers a pull with 503, the status of a missing consumer. The transport asks the client why
+  (`diagnoseNoResponders()`), and that question, asked during the change, goes unanswered: a member of the consumer's
+  group that is not its leader drops it. So the transport got `NoAnswer` after `request_timeout` (10 s by default) and
+  the 503 propagated, which ended a `reconnect: true` worker whichever server it was connected to (on loopback: every
+  crash measured, on both releases, and 7 of 8 stops on 2.15.3), where the README says such a worker polls on; the
+  example `handler-succeeding-during-failover` failed in CI with that 503. The transport now asks once more after
+  `NoAnswer`, and reads `ConsumerFound`, the answer to either question, as an empty batch, as it reads
+  `ServerGoingAway`; with `auto_setup` nothing is provisioned again. `pullMetAServerGoingAway()` is
+  `pullMetAServerGoingAwayOrALeaderChange()` now. Every other cause keeps its reading: a 404 or another JetStream error
+  keeps the 503's, and so does `NoAnswer` twice, after twice `request_timeout`, as for a user who may pull but not ask
+  for consumer info (#131), whose missing consumer's 503 now propagates after twice `request_timeout`.
+  `GracefulStopPullTest` covers each order of answers with doubles, and the real client over a scripted server that
+  leaves the first question unanswered (`SubscriptionLimitNatsServer::$unansweredConsumerInfoQuestions`).
+
 ## [5.12.0] - 2026-12-01
 
 A **minor** release with one new option. `inbox_prefix` puts every inbox the transport's client subscribes to, the
