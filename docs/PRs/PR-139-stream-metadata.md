@@ -7,7 +7,7 @@
 - **Status:** the contributor's five commits unchanged, and the changes of the
   [review](https://github.com/ideaconnect/symfony-nats-messenger/pull/139#pullrequestreview-6076647845) and of the
   [second review](https://github.com/ideaconnect/symfony-nats-messenger/pull/139#pullrequestreview-6077510930) on top of
-  them, one commit per item, on the same branch.
+  them, one commit per item, on the same branch; then `main` at 5.13.0 merged in, and released in 5.14.0.
 
 ## What the PR Proposes
 
@@ -138,3 +138,28 @@ After the second review, same PHP, PHPUnit and client:
   without the option dropped it on both (the map of that name alone was cleared); now it stays through a `setup()` without
   the option, one that sets `shard`, and one that removes `team`. A stream with the names `0` and `1` still takes a
   `setup()` without the option and one that sets `shard` on both servers.
+
+## Bringing the Branch Up to Date with `main`
+
+The third review approved `904d8c5`. By the merge `main` was 200 commits ahead, five releases on (5.11.0 to 5.13.0).
+A round of 2026-11-30 merged `main` locally but could not push it: the team's automation refuses a push that changes
+`.github/workflows/` on a contributor's branch, and the merge carried `main`'s own workflow commits. The maintainer
+then had the branch brought up to date outside that automation, and the round was redone on `main` at `fbb91b8`:
+
+| Commit | Change |
+|--------|--------|
+| `Merge main into feat/stream-metadata` | `main` at `fbb91b8` (5.13.0 and #200). Four conflicts. `docs/CHANGELOG.md`: this PR's `### Added` and `### Fixed` bullets under a new `[Unreleased]` heading above `main`'s `### Testing & CI`; nothing of `[5.13.0]` or older changed. `docs/TESTS.md`: the stream metadata row, then `main`'s newer rows for `scheduled_messages`, consumer validation and the message count. `README.md`: `main`'s sentence about the cluster examples, without a count (#169), which the new row's "on a cluster" satisfies. `tests/unit/Options/NatsTransportConfigurationBuilderTest.php`: `main`'s `jetstream_domain` tests, then this PR's `stream_metadata` tests. `.github/` is `main`'s byte for byte |
+| `docs: the upgrade notes of stream_metadata, under Upgrading from 5.13.0` | The README's rule of #148: the option and the fix, each with "up to 5.13.0", and a "Tested by" line. The changelog's Fixed title names the names `0`, `1`, ... in that order |
+| `docs: say which release the stream_metadata check reads on a leaf node` | #193 made `scheduled_messages` decide by the JetStream API level in 5.13.0, so the docblock of `metadataUnsupportedByTheServer()`, "as for message schedules", no longer held. The level cannot decide for metadata, since NATS 2.9 and 2.10 both report none, so the check keeps the connected server's version, and the docblock, the README and CLAUDE.md say what that means on a leaf node under `jetstream_domain`. No behaviour change |
+| `docs: list nats_stream_metadata.feature and stream-metadata.php` | #181's lists in `STRUCTURE.md` and `tests/functional/README.md` |
+
+Run on the merged head in a PHP 8.5.13 container, as a user other than root (the unreadable-file case of
+`CredsFileOptionTest` reads a file root can read), with client 2.42.1, Symfony Messenger 8.2.0 and PHPUnit 13.4.8:
+
+- `composer test`: PHPStan level max no errors; 1860 unit tests, 5437 assertions, OK.
+- `composer test:unit:paused`: OK, 1860 tests, paused 87 times.
+- `composer test:unit` with PCOV and `composer coverage:check`: 99.83 % (1767 of 1770).
+- Not run here: Behat and the examples (no Docker for this user), and Infection. CI runs them on every leg.
+
+Left open: on a leaf node under `jetstream_domain` the check reads the leaf node's release. A JetStream API level of 1
+or more would prove a hub of 2.11 or later, and could let a leaf node before 2.10 through.
