@@ -5979,7 +5979,7 @@ final class NatsTransportTest extends TestCase
     public function testTheFirstDelayedSendConnectsBeforeItLooksAtTheServersVersion(): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
-        self::answerTheApiLevel($jetStream, null);
+        $jetStream->method('accountInfo')->willReturnCallback(static fn (): Future => Future::error(new PermissionViolationException('refused', subject: '$JS.API.INFO')));
         $jetStream->expects(self::never())->method('publish');
         $serializer = $this->createStub(SerializerInterface::class);
         $serializer->method('encode')->willReturn(['body' => 'encoded']);
@@ -5988,7 +5988,7 @@ final class NatsTransportTest extends TestCase
         $transport->setClient($this->clientThatLearnsItsServersVersionOnConnect('2.10.29', $jetStream));
 
         $this->expectException(TransportException::class);
-        $this->expectExceptionMessage(self::refusalByTheLevel(null));
+        $this->expectExceptionMessage("The 'scheduled_messages' option requires NATS Server >= 2.12, but the connected server reports 2.10.29, and the JetStream API level could not be read (refused).");
 
         $transport->send(new Envelope(new \stdClass(), [new DelayStamp(5000)]));
     }
@@ -5999,14 +5999,14 @@ final class NatsTransportTest extends TestCase
     public function testSetupConnectsBeforeItLooksAtTheServersVersion(): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
-        self::answerTheApiLevel($jetStream, null);
+        $jetStream->method('accountInfo')->willReturnCallback(static fn (): Future => Future::error(new PermissionViolationException('refused', subject: '$JS.API.INFO')));
         $jetStream->expects(self::never())->method('addStream');
 
         $transport = new RealConnectNatsTransport(self::VALID_DSN, ['scheduled_messages' => true]);
         $transport->setClient($this->clientThatLearnsItsServersVersionOnConnect('2.10.29', $jetStream));
 
         $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage(self::refusalByTheLevel(null));
+        $this->expectExceptionMessage("The 'scheduled_messages' option requires NATS Server >= 2.12, but the connected server reports 2.10.29, and the JetStream API level could not be read (refused).");
 
         $transport->setup();
     }
