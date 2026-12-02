@@ -531,6 +531,182 @@ final class ReconnectModeTest extends TestCase
         self::assertStringContainsString('exhausted', strtolower($failure->getMessage()), $failure::class . ': ' . $failure->getMessage());
     }
 
+    /**
+     * A server in lame duck mode keeps its connections for a grace period and then closes them, and a send waiting
+     * for its PubAck at that moment loses it. The notice comes in the read of an operation, which ends on the
+     * connection it started on; the send after it leaves first, with the transport's own dial, and stays where it
+     * arrived.
+     */
+    public function testAServerInLameDuckModeIsLeftBeforeTheNextSend(): void
+    {
+        $server = self::server();
+        [$transport, $client] = self::transportOver(new FaultInjectingNatsServer($server));
+
+        try {
+            $transport->send(new Envelope(self::message('m-1')));
+            $server->announce(lameDuck: true, anotherServer: true);
+            $transport->send(new Envelope(self::message('m-2')));
+            $sessionsAfterTheNotice = $server->sessions();
+            $transport->send(new Envelope(self::message('m-3')));
+            $transport->send(new Envelope(self::message('m-4')));
+        } finally {
+            $transport->close();
+        }
+
+        self::assertSame(1, $sessionsAfterTheNotice, 'the send that read the notice ended on its connection');
+        self::assertSame(2, $server->sessions(), 'one move');
+        self::assertSame(0, $client->statistics()->reconnects, 'the transport dialled, the client recovered nothing');
+        self::assertSame(0, $client->rtts);
+        self::assertSame(['PING', 'SUB _INBOX', 'PUBLISH orders.created', 'PUBLISH orders.created'], $server->received(session: 0));
+        self::assertSame(['PING', 'SUB _INBOX', 'PUBLISH orders.created', 'PUBLISH orders.created'], $server->received(session: 1));
+    }
+
+    /**
+     * A worker leaves before its next pull. The acknowledgement of what the pull that read the notice delivered goes
+     * out on the connection the transport has, which the server still serves.
+     */
+    public function testAServerInLameDuckModeIsLeftBeforeTheNextPullAndNotBeforeAnAcknowledgement(): void
+    {
+        $server = self::server();
+        [$transport] = self::transportOver(new FaultInjectingNatsServer($server));
+
+        try {
+            $transport->send(new Envelope(self::message('m-1')));
+            $server->announce(lameDuck: true, anotherServer: true);
+            [$received] = iterator_to_array($transport->get(), false);
+            $transport->ack($received);
+            $sessionsAfterTheAck = $server->sessions();
+            $next = iterator_to_array($transport->get(), false);
+        } finally {
+            $transport->close();
+        }
+
+        self::assertSame(1, $sessionsAfterTheAck, 'the acknowledgement did not move');
+        self::assertCount(1, $server->acks());
+        self::assertSame([], $next);
+        self::assertSame(2, $server->sessions());
+        self::assertContains('PULL _INBOX.JS.FETCH', $server->received(session: 1), 'the next pull went to the new connection');
+    }
+
+    /**
+     * A recovery in flight is the client's, also when the server it lost had announced lame duck mode: the send waits
+     * for it, and the acknowledgement the client buffered meanwhile reaches the server. A dial of the transport's
+     * would end the recovery and discard that buffer.
+     */
+    public function testARecoveryInFlightFromAServerInLameDuckModeIsLeftToTheClient(): void
+    {
+        $server = self::server();
+        $faults = new FaultInjectingNatsServer($server);
+        [$transport, $client] = self::transportOver($faults);
+
+        try {
+            $transport->send(new Envelope(self::message('m-1')));
+            $server->announce(lameDuck: true, anotherServer: true);
+            [$received] = iterator_to_array($transport->get(), false);
+            $faults->holdNextDialUntilReleased();
+            $faults->dropConnection();
+            $transport->ack($received);
+            $stateAfterTheAck = $client->state();
+
+            EventLoop::delay(0.01, $faults->releaseHeldDial(...));
+            $transport->send(new Envelope(self::message('m-2')));
+        } finally {
+            $faults->releaseHeldDial();
+            $transport->close();
+        }
+
+        self::assertSame(ConnectionState::Connecting, $stateAfterTheAck, 'the acknowledgement was buffered by a client that is recovering');
+        self::assertSame(2, $faults->dialAttempts, 'the client\'s dial alone');
+        self::assertSame(1, $client->statistics()->reconnects);
+        self::assertCount(1, $server->acks(), 'the buffered acknowledgement reached the server');
+    }
+
+    /**
+     * When no server takes the move's dial, the send that started it fails with the client's exception, as a send
+     * after a lost connection does, and the next one dials again.
+     */
+    public function testAMoveWhoseDialsAreRefusedFailsTheSendAndTheNextOneDialsAgain(): void
+    {
+        $server = self::server();
+        $faults = new FaultInjectingNatsServer($server);
+        [$transport] = self::transportOver($faults);
+
+        try {
+            $transport->send(new Envelope(self::message('m-1')));
+            $server->announce(lameDuck: true, anotherServer: true);
+            $transport->send(new Envelope(self::message('m-2')));
+            $faults->refuseDials = true;
+            $failure = self::failureOf(static fn () => $transport->send(new Envelope(self::message('m-3'))));
+            $faults->refuseDials = false;
+            $transport->send(new Envelope(self::message('m-4')));
+        } finally {
+            $transport->close();
+        }
+
+        self::assertStringContainsString('exhausted', strtolower($failure->getMessage()), $failure::class . ': ' . $failure->getMessage());
+        self::assertSame(2, $server->sessions());
+        self::assertSame(['PING', 'SUB _INBOX', 'PUBLISH orders.created'], $server->received(session: 1));
+    }
+
+    /**
+     * A notice that names no other server, as a lone server's, leaves nowhere to go: the server still serves for its
+     * grace period, and it takes no new connection. And a server that names the others without a notice, as every
+     * server of a cluster does, is not leaving.
+     */
+    #[DataProvider('announcementsThatMoveNothing')]
+    public function testAServerIsKeptUnlessItsLameDuckNoticeNamesAnotherServer(bool $lameDuck, bool $anotherServer): void
+    {
+        $server = self::server();
+        [$transport] = self::transportOver(new FaultInjectingNatsServer($server));
+
+        try {
+            $transport->send(new Envelope(self::message('m-1')));
+            $server->announce($lameDuck, $anotherServer);
+            $transport->send(new Envelope(self::message('m-2')));
+            $transport->send(new Envelope(self::message('m-3')));
+        } finally {
+            $transport->close();
+        }
+
+        self::assertSame(1, $server->sessions());
+    }
+
+    /**
+     * @return iterable<string, array{bool, bool}>
+     */
+    public static function announcementsThatMoveNothing(): iterable
+    {
+        yield 'a lame duck notice that names no other server' => [true, false];
+        yield 'another server named, without a notice' => [false, true];
+    }
+
+    /**
+     * Without `reconnect` the client would dial one server once, so the transport stays on a server in lame duck mode
+     * until that server closes the connection, as before.
+     */
+    public function testWithoutReconnectAServerInLameDuckModeIsKept(): void
+    {
+        $server = self::server();
+        $transport = new ClientInjectedNatsTransport(self::DSN, ['consumer' => 'worker', 'request_timeout' => self::BUDGET_MS / 1000], new PhpSerializer());
+        $transport->setClient(new RttCountingNatsClient(new NatsOptions(
+            connectTimeoutMs: self::BUDGET_MS,
+            requestTimeoutMs: self::BUDGET_MS,
+            reconnectEnabled: false,
+            pingIntervalSeconds: 0,
+        ), $server));
+
+        try {
+            $transport->send(new Envelope(self::message('m-1')));
+            $server->announce(lameDuck: true, anotherServer: true);
+            $transport->send(new Envelope(self::message('m-2')));
+            $transport->send(new Envelope(self::message('m-3')));
+        } finally {
+            $transport->close();
+        }
+
+        self::assertSame(1, $server->sessions());
+    }
+
     private static function server(): SubscriptionLimitNatsServer
     {
         return new SubscriptionLimitNatsServer('orders', 'orders.created', 'worker');

@@ -376,6 +376,18 @@ final class SubscriptionLimitNatsServer implements TransportInterface
     }
 
     /**
+     * Sends the live session an INFO, which the client takes with its next read; the connection stays open. With
+     * $lameDuck it carries `ldm`, as the notice of a server that enters lame duck mode; with $anotherServer it names
+     * one (`connect_urls`), as a server in a cluster does, in that notice and whenever the cluster's members change. A
+     * lone server, or one with `no_advertise`, names none.
+     */
+    public function announce(bool $lameDuck, bool $anotherServer): void
+    {
+        $fields = ($lameDuck ? ',"ldm":true' : '') . ($anotherServer ? ',"connect_urls":["127.0.0.1:4333"]' : '');
+        $this->send(str_replace('"headers":true', '"headers":true' . $fields, $this->info()));
+    }
+
+    /**
      * The closing form: the next write that contains $needle is answered with the limit -ERR alone, and the server
      * closes that connection 20 ms later; a connection the client opened in the meantime stays open. One-shot.
      */

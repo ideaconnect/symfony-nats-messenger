@@ -389,6 +389,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             return $envelope;
         }
 
+        $this->dropConnectionIfLameDuck();
         $this->autoSetupIfEnabled(toSend: true);
 
         // Read before the copy gets its own id: with retry_via=nak a retry is published here for want of a token.
@@ -905,6 +906,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     public function get(/* int $fetchSize = 1 */): iterable // @phpstan-ignore parameter.notFound (declared in a comment, as ReceiverInterface declares it until Symfony 9)
     {
         $this->warnIfNakDelayHasNoEffect();
+        $this->dropConnectionIfLameDuck();
         $this->autoSetupIfEnabled();
         // A worker is the process that sends Symfony's delayed retries, so it checks before its first pull.
         $this->assertTheStreamKeepsDelayedMessages(null);
@@ -1846,6 +1848,24 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
         if ($this->jetStream === null) {
             $this->connect();
         }
+    }
+
+    private function dropConnectionIfLameDuck(): void
+    {
+        if ($this->jetStream === null || !$this->clientOwnsRecovery()) {
+            return;
+        }
+
+        $server = $this->client->serverInfo();
+        if ($server === null || !$server->lameDuckMode || $server->connectUrls === []) {
+            return;
+        }
+
+        if ($this->client->state() !== ConnectionState::Open) {
+            return;
+        }
+
+        $this->dropConnection();
     }
 
     /**

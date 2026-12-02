@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **With `reconnect: true`, a send or a pull leaves a server in lame duck mode before it starts.** Such a server
+  closes its client connections after its grace period (`lame_duck_grace_period`, 10 s by default), and a `send()`
+  waiting for its PubAck at that moment failed with a `TimeoutException` after `request_timeout`. Once the server's
+  notice names another server, the next `send()` or `get()` now dials again first; an ACK, NAK or TERM stays on the
+  connection the transport has. Nothing changes when the notice names no other server (a lone server,
+  `no_advertise`), nor without `reconnect`.
+
 ## [5.14.0] - 2026-12-02
 
 A **minor** release with one new option, `stream_metadata` (#139, by Petar Fedorovsky): `setup()` sets the entries it
