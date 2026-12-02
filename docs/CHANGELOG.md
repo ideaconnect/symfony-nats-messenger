@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`setup()` no longer fails on a stream whose metadata has only names that are decimal integers.** PHP reads a map
+- **`setup()` no longer fails on a stream whose metadata names are `0`, `1`, ... in that order.** PHP reads a map
   with the names `0`, `1`, ... as a list, and the transport sent it back to the server as a JSON list, which the server
   refuses: `Failed to setup NATS stream ...: invalid JSON` (measured on nats-server 2.10.29, with a stream another tool
   had given the entries `0` and `1`). From 2.11 on the server's own `_nats.` entries stand next to them, so the map

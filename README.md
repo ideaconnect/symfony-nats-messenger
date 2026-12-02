@@ -383,6 +383,19 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
 
 > **Tested by:** `testSetupAndADelayedSendGoOnWhenTheJetStreamHasSchedulesThoughTheConnectedServerIsOlder`, `testSetupAndADelayedSendAreRefusedWhenTheJetStreamHasNoSchedules`, `testTheApiLevelIsReadOncePerConnection`, `testARefusedReadOfTheLevelIsForgottenWithItsConnection`, `testARefusedReadOfTheLevelLeavesItToTheVersionOfAnOlderServer`, `testARefusedReadOfTheLevelLeavesItToTheVersionOfANewerServer`, `testALevelReadThatGetsNoAnswerLeavesThisCallToTheVersionAndIsAskedAgain`, `testALevelReadThatFailsOtherwisePropagates`, `testScheduledMessagesAskForTheApiLevelUnderTheDomainOrThePrefix`, the Behat scenario `A transport with scheduled messages on a leaf node older than 2.12 sets up and its delayed messages arrive through the hub` (`nats_leaf_node.feature`), the example `delayed-messages.php`.
 
+### Upgrading from 5.13.0
+
+- **`stream_metadata` is new** (#139): `setup()` sets the entries it names in the stream's metadata and removes an
+  entry given null, and every entry it does not name stays (see [Stream Metadata](#stream-metadata)). Without the
+  option nothing changes. With it, `setup()` needs NATS 2.10 or later and is refused on an older server before it
+  creates or updates the stream.
+- **`setup()` no longer fails on a stream whose metadata names are `0`, `1`, ... in that order** (#139), as another
+  tool can write them: up to 5.13.0 such a map went back to the server as a JSON list, which it refuses with
+  `invalid JSON` (measured on nats-server 2.10.29; from 2.11 on, the server's own `_nats.` entries keep the map a
+  map). There is nothing to do.
+
+> **Tested by:** `testSetupPassesStreamMetadataOnCreate`, `testSetupUpdateSetsTheConfiguredEntriesInTheLiveMetadata`, `testSetupRefusesStreamMetadataOnAServerWithoutIt`, `testSetupGoesOnWhenTheServerMayHoldStreamMetadataOrNoneIsSet`, the Behat scenarios of `nats_stream_metadata.feature`, the example `stream-metadata.php`; the data set `not set: live names that are decimal integers go back as an object` of `testSetupUpdateSetsTheConfiguredEntriesInTheLiveMetadata`.
+
 ### Logging
 
 The NATS client reports what it does with the connection through a PSR-3 logger: the connection's lifecycle
