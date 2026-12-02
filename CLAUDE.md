@@ -152,12 +152,15 @@ composer nats:stop               # stop NATS
   consumer on a file stream in about 10 ms), and for the whole grace period of lame duck mode (10 s by default), as it
   stops JetStream at once and keeps the connections; 2.14.10 and 2.15.3 close the client connections before they stop
   JetStream and give no such 503. So
-  after a 503 the transport asks the client why (`pullMetAServerGoingAway()`, the client's `diagnoseNoResponders()`,
-  `^2.29`), which asks for the consumer while it watches the connection: a server that stays answers, with the consumer
-  or 404, and the 503 keeps its reading; a server going away leaves the question unanswered (Server.Shutdown() drops
+  after a 503 the transport asks the client why (`pullMetAServerGoingAwayOrALeaderChange()`, the client's
+  `diagnoseNoResponders()`, `^2.29`), which asks for the consumer while it watches the connection: a server that stays
+  answers, and a 404 or another JetStream error keeps the 503's reading, while the consumer itself makes the pull an
+  empty batch (#201); a server going away leaves the question unanswered (Server.Shutdown() drops
   JetStream API replies before it stops the first consumer, lameDuckMode() stops JetStream before it sends the `ldm`
   INFO) and closes the connection or announces lame duck mode: `ServerGoingAway`, an empty batch, and the next
-  operation checks the connection first. `NoAnswer`, on a connection that stays (a user not allowed to ask for consumer
+  operation checks the connection first. `NoAnswer`, on a connection that stays, is asked once more: a cluster leaves a
+  question unanswered while the consumer's leader changes, and answers the next one from the new leader (#201).
+  `NoAnswer` twice (a user not allowed to ask for consumer
   info, whose question the server refuses at once and the client then watches the connection for until
   `request_timeout`), keeps the reading too, so a missing consumer is never hidden. Client 2.30.1 (#131) keeps that watch
   to `request_timeout` with `reconnect: true` as well: 2.30.0 returned only once the reconnect was over. The client, not the transport, ends the wait

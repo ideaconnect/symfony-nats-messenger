@@ -34,8 +34,10 @@ use Symfony\Component\Messenger\Transport\Serialization\PhpSerializer;
  * for each durable consumer on a file stream; lame duck mode on such a server stops JetStream at once and keeps the
  * connections for its grace period (10 s by default). A worker whose pull
  * landed there read the 503 as a missing consumer and ended, with or without `reconnect: true`. After a 503 the transport
- * asks the client why (JetStreamContext::diagnoseNoResponders(), client 2.29): ServerGoingAway is an empty batch, any
- * other cause keeps the 503's reading.
+ * asks the client why (JetStreamContext::diagnoseNoResponders(), client 2.29): ServerGoingAway is an empty batch, and
+ * so is ConsumerFound, as while the consumer's leader changes in a cluster; NoAnswer is asked once more, as a question
+ * that arrives during that change is never answered and the next one reaches the new leader (#201); any other cause
+ * keeps the 503's reading.
  *
  * The first tests double the client and its JetStream context, to drive each cause and each state of the connection; the
  * others run the real client over the scripted server (`tests/Support/SubscriptionLimitNatsServer.php`) behind a
@@ -65,6 +67,8 @@ final class GracefulStopPullTest extends TestCase
     private const PULL_503 = 'JetStream pull request ended with status 503';
 
     private const CONSUMER_NOT_FOUND = '{"type":"io.nats.jetstream.api.v1.consumer_info_response","error":{"code":404,"err_code":10014,"description":"consumer not found"}}';
+
+    private const CONSUMER_FOUND = '{"type":"io.nats.jetstream.api.v1.consumer_info_response","stream_name":"orders","name":"worker","num_pending":0,"num_ack_pending":0}';
 
     private const QUESTION = '$JS.API.CONSUMER.INFO.orders.worker';
 
@@ -152,10 +156,9 @@ final class GracefulStopPullTest extends TestCase
     }
 
     /**
-     * Any answer comes from a server that stays, and the 503 keeps its reading as a missing consumer: without
-     * auto_setup it propagates, unchanged. That holds for an answer that the consumer exists as well, which a server
-     * that is going away never gives. An answer also shows that the connection works, so the next operation does not
-     * check it first.
+     * An answer that the consumer or its stream is missing, or another JetStream error, comes from a server that stays,
+     * and the 503 keeps its reading as a missing consumer: without auto_setup it propagates, unchanged. An answer also
+     * shows that the connection works, so the next operation does not check it first.
      */
     #[DataProvider('answers')]
     public function testA503KeepsItsReadingWhenTheServerAnswers(NoRespondersCause $answer): void
@@ -183,19 +186,91 @@ final class GracefulStopPullTest extends TestCase
      */
     public static function answers(): iterable
     {
-        yield 'the consumer' => [NoRespondersCause::ConsumerFound];
         yield '404 consumer not found' => [NoRespondersCause::ConsumerNotFound];
         yield '404 stream not found' => [NoRespondersCause::StreamNotFound];
         yield 'another JetStream error' => [NoRespondersCause::JetStreamError];
     }
 
     /**
-     * No answer on a connection that stays, as for a user the server lets pull but not ask for consumer info, keeps
-     * the 503's reading too: an empty batch would hide a missing consumer behind a worker that never stops polling. The
-     * operation after it checks the connection first, as after any operation that failed on it.
+     * A question unanswered at first and then answered that way keeps the 503's reading as well: the server that
+     * answered stays, and the consumer or its stream is missing. Without auto_setup the 503 propagates, and the next
+     * operation does not check the connection, which the answer showed to work (#201).
+     */
+    #[DataProvider('answers')]
+    public function testA503KeepsItsReadingWhenTheQuestionAskedAgainIsAnsweredWithoutTheConsumer(NoRespondersCause $answer): void
+    {
+        $state = ConnectionState::Idle;
+        $client = $this->client($state);
+        $client->expects(self::never())->method('rtt');
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $client->method('jetStream')->willReturn($jetStream);
+        $pull = new JetStreamException(self::PULL_503, 503);
+        $jetStream->expects(self::exactly(2))->method('fetchBatch')->willReturnOnConsecutiveCalls(
+            Future::error($pull),
+            Future::error(new JetStreamException('JetStream pull request ended with status 408: Request Timeout', 408)),
+        );
+        $this->diagnose($jetStream, [NoRespondersCause::NoAnswer, $answer]);
+
+        $transport = $this->transport($client);
+
+        self::assertSame($pull, self::failureOf(static fn () => iterator_to_array($transport->get())));
+        self::assertSame([], iterator_to_array($transport->get()));
+    }
+
+    /**
+     * An answer with the consumer, to the first question or to the one asked again after the first went unanswered, is
+     * an empty batch (#201): the consumer exists, and nothing served its pulls for a moment, as while its leader
+     * changes in a cluster, where a question that arrives during the change is never answered and the next one reaches
+     * the new leader. With auto_setup nothing is provisioned again: the consumer is looked up, and the stream and the
+     * consumer made, for the first setup only. The answer shows that the connection works, so the next pull does not
+     * check it first. Before #201 either answer kept the 503's reading, and a crash of the server that led a worker's
+     * consumer ended the worker after request_timeout, with `reconnect: true` too.
+     *
+     * @param list<NoRespondersCause> $causes
+     */
+    #[DataProvider('questionsThatFindTheConsumer')]
+    public function testA503WhoseQuestionFindsTheConsumerIsAnEmptyBatch(array $causes, bool $autoSetup): void
+    {
+        $state = ConnectionState::Idle;
+        $client = $this->client($state);
+        $client->expects(self::never())->method('rtt');
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $client->method('jetStream')->willReturn($jetStream);
+        $jetStream->expects(self::exactly(2))->method('fetchBatch')->willReturnOnConsecutiveCalls(
+            Future::error(new JetStreamException(self::PULL_503, 503)),
+            Future::error(new JetStreamException('JetStream pull request ended with status 408: Request Timeout', 408)),
+        );
+        // Made when called, so that the data sets without auto_setup leave no failed Future nobody awaits.
+        $jetStream->expects(self::exactly($autoSetup ? 1 : 0))->method('getConsumer')->willReturnCallback(static fn (): Future => Future::error(self::consumerNotFound()));
+        $jetStream->expects(self::exactly($autoSetup ? 1 : 0))->method('addStream')->willReturn(Future::complete());
+        $jetStream->expects(self::exactly($autoSetup ? 1 : 0))->method('addConsumer')->willReturn(Future::complete(self::consumerInfo()));
+        $this->diagnose($jetStream, $causes);
+
+        $transport = $this->transport($client, ['auto_setup' => $autoSetup]);
+
+        self::assertSame([], iterator_to_array($transport->get()));
+        self::assertSame([], iterator_to_array($transport->get()));
+    }
+
+    /**
+     * @return iterable<string, array{list<NoRespondersCause>, bool}>
+     */
+    public static function questionsThatFindTheConsumer(): iterable
+    {
+        foreach (['without auto_setup' => false, 'with auto_setup' => true] as $mode => $autoSetup) {
+            yield 'the first question, ' . $mode => [[NoRespondersCause::ConsumerFound], $autoSetup];
+            yield 'the question asked again, ' . $mode => [[NoRespondersCause::NoAnswer, NoRespondersCause::ConsumerFound], $autoSetup];
+        }
+    }
+
+    /**
+     * No answer on a connection that stays, as for a user the server lets pull but not ask for consumer info, and none
+     * to the question asked once more either, keeps the 503's reading: an empty batch would hide a missing consumer
+     * behind a worker that never stops polling. The question is asked twice, not more (#201), and the operation after
+     * it checks the connection first, as after any operation that failed on it.
      */
     #[DataProvider('reconnectModes')]
-    public function testA503KeepsItsReadingWhenNothingAnswersOnAConnectionThatStays(bool $reconnect): void
+    public function testA503KeepsItsReadingWhenNothingAnswersTwiceOnAConnectionThatStays(bool $reconnect): void
     {
         $state = ConnectionState::Idle;
         $client = $this->client($state);
@@ -208,7 +283,7 @@ final class GracefulStopPullTest extends TestCase
             Future::error($pull),
             Future::error(new JetStreamException('JetStream pull request ended with status 408: Request Timeout', 408)),
         );
-        $this->diagnose($jetStream, [NoRespondersCause::NoAnswer]);
+        $this->diagnose($jetStream, [NoRespondersCause::NoAnswer, NoRespondersCause::NoAnswer]);
 
         $transport = $this->transport($client, ['reconnect' => $reconnect]);
 
@@ -285,6 +360,55 @@ final class GracefulStopPullTest extends TestCase
         $transport = $this->transport($client, ['auto_setup' => true]);
 
         self::assertSame([], iterator_to_array($transport->get()));
+    }
+
+    /**
+     * With auto_setup, the pull after provisioning again gets the same reading when its 503's question finds the
+     * consumer, the first question or the one asked again after the first went unanswered: an empty batch, as on the
+     * first pull, and nothing is provisioned a third time (#201). The answer shows that the connection works, so the next
+     * pull does not check it first. Before #201 the retry's 503 propagated.
+     *
+     * @param list<NoRespondersCause> $retryCauses
+     */
+    #[DataProvider('retryQuestionsThatFindTheConsumer')]
+    public function testA503OfThePullAfterProvisioningAgainWhoseQuestionFindsTheConsumerIsAnEmptyBatch(array $retryCauses): void
+    {
+        $state = ConnectionState::Idle;
+        $client = $this->client($state);
+        $client->expects(self::never())->method('rtt');
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $client->method('jetStream')->willReturn($jetStream);
+        $pulls = [
+            new JetStreamException(self::PULL_503, 503),
+            new JetStreamException(self::PULL_503, 503),
+            new JetStreamException('JetStream pull request ended with status 408: Request Timeout', 408),
+        ];
+        // Each failed Future made when called, so that a run that stops early leaves none that nobody awaits.
+        $jetStream->expects(self::exactly(3))->method('fetchBatch')->willReturnCallback(static function () use (&$pulls): Future {
+            $pull = array_shift($pulls);
+            self::assertNotNull($pull);
+
+            return Future::error($pull);
+        });
+        // setup() on first use, and again after the first pull's 503: the consumer is missing each time.
+        $jetStream->expects(self::exactly(2))->method('getConsumer')->willReturnCallback(static fn (): Future => Future::error(self::consumerNotFound()));
+        $jetStream->expects(self::exactly(2))->method('addStream')->willReturn(Future::complete());
+        $jetStream->expects(self::exactly(2))->method('addConsumer')->willReturn(Future::complete(self::consumerInfo()));
+        $this->diagnose($jetStream, [NoRespondersCause::ConsumerNotFound, ...$retryCauses]);
+
+        $transport = $this->transport($client, ['auto_setup' => true]);
+
+        self::assertSame([], iterator_to_array($transport->get()));
+        self::assertSame([], iterator_to_array($transport->get()));
+    }
+
+    /**
+     * @return iterable<string, array{list<NoRespondersCause>}>
+     */
+    public static function retryQuestionsThatFindTheConsumer(): iterable
+    {
+        yield 'the first question' => [[NoRespondersCause::ConsumerFound]];
+        yield 'the question asked again' => [[NoRespondersCause::NoAnswer, NoRespondersCause::ConsumerFound]];
     }
 
     /**
@@ -419,7 +543,8 @@ final class GracefulStopPullTest extends TestCase
 
     /**
      * The real client against a server that leaves the question unanswered and keeps the connection: the 503
-     * propagates once the client's request times out, and the next operation checks the connection first.
+     * propagates once the client's request, and the one asked again, have timed out, and the next operation checks the
+     * connection first.
      */
     public function testWithTheRealClientA503WhoseQuestionGoesUnansweredOnAConnectionThatStaysPropagates(): void
     {
@@ -443,6 +568,45 @@ final class GracefulStopPullTest extends TestCase
 
         self::assertSame(self::PULL_503, $failure->getMessage());
         self::assertSame(1, $client->rtts, 'the send after it checked the connection first');
+        self::assertSame(1, $server->sessions());
+    }
+
+    /**
+     * The real client against a server that leaves the first question unanswered and answers the next one with the
+     * consumer, as while the consumer's leader changes in a cluster: a question that arrives during the change is never
+     * answered, and the next one reaches the new leader (#201). The first question runs out of a short budget
+     * (SHORT_BUDGET_MS), the one asked again gets all the time it could need. The pull is an empty batch, and so is the
+     * next one, once pulls are served again. The question goes out twice, on the one session. Before #201 the 503
+     * propagated once the first question had timed out.
+     */
+    #[DataProvider('reconnectModes')]
+    public function testWithTheRealClientA503WhoseQuestionAskedAgainFindsTheConsumerIsAnEmptyBatch(bool $reconnect): void
+    {
+        $server = self::server();
+        [$transport, $client] = self::transportOver(new FaultInjectingNatsServer($server), reconnect: $reconnect);
+
+        try {
+            self::assertSame([], iterator_to_array($transport->get()));
+
+            $server->pullsFindNoResponder = true;
+            $server->consumerInfoReply = self::CONSUMER_FOUND;
+            $server->unansweredConsumerInfoQuestions = 1;
+            $client->nextRequestBudgetsMs = [self::SHORT_BUDGET_MS];
+            $start = hrtime(true);
+            $duringTheChange = iterator_to_array($transport->get());
+            $elapsed = (hrtime(true) - $start) / 1e9;
+
+            $server->pullsFindNoResponder = false;
+            $afterIt = iterator_to_array($transport->get());
+        } finally {
+            $transport->close();
+        }
+
+        self::assertSame([], $duringTheChange);
+        self::assertSame([], $afterIt);
+        self::assertLessThan(self::BUDGET_MS / 2000, $elapsed, sprintf('the pull waited %.3f s: the first question did not get the short budget', $elapsed));
+        $questions = array_filter($server->received(), static fn (string $line): bool => $line === 'PUBLISH ' . self::QUESTION);
+        self::assertCount(2, $questions, 'the question was asked once more');
         self::assertSame(1, $server->sessions());
     }
 
@@ -520,8 +684,9 @@ final class GracefulStopPullTest extends TestCase
 
     /**
      * The control of the test above: the same refused question on a connection that stays. The client watches the
-     * connection until the question's own deadline (request_timeout, DEADLINE_MS here), and the 503 then propagates,
-     * as for a missing consumer: the refusal alone does not make an empty batch. No dial is made.
+     * connection until the question's own deadline (request_timeout, DEADLINE_MS here), the transport asks once more
+     * and the client watches it until that question's deadline too (#201), and the 503 then propagates, as for a
+     * missing consumer: the refusal alone does not make an empty batch. No dial is made.
      */
     #[DataProvider('reconnectModes')]
     public function testWithTheRealClientARefusedQuestionOnAConnectionThatStaysReachesItsDeadlineAndThe503Propagates(bool $reconnect): void
@@ -543,7 +708,9 @@ final class GracefulStopPullTest extends TestCase
         self::assertInstanceOf(JetStreamException::class, $failure);
         self::assertSame(503, $failure->getCode());
         self::assertSame(self::PULL_503, $failure->getMessage());
-        self::assertGreaterThanOrEqual(self::DEADLINE_MS / 1000 * 0.9, $elapsed, sprintf('the pull ended after %.3f s, before the question\'s deadline', $elapsed));
+        self::assertGreaterThanOrEqual(2 * self::DEADLINE_MS / 1000 * 0.9, $elapsed, sprintf('the pull ended after %.3f s, before the deadline of the question asked again', $elapsed));
+        $questions = array_filter($server->received(), static fn (string $line): bool => $line === 'PUBLISH ' . self::QUESTION);
+        self::assertCount(2, $questions, 'the question was asked once more');
         self::assertSame(1, $server->sessions());
         self::assertSame(1, $faults->dialAttempts);
     }
@@ -580,14 +747,14 @@ final class GracefulStopPullTest extends TestCase
     }
 
     /**
-     * Each diagnoseNoResponders() call, for the transport's stream and consumer, takes the next cause: a cause, or a
-     * closure that returns one.
+     * Each diagnoseNoResponders() call, for the transport's stream and consumer and without a timeout of its own (so the
+     * client's request_timeout), takes the next cause: a cause, or a closure that returns one.
      *
      * @param list<NoRespondersCause|\Closure(): NoRespondersCause> $causes
      */
     private function diagnose(JetStreamContext&MockObject $jetStream, array $causes): void
     {
-        $jetStream->expects(self::exactly(count($causes)))->method('diagnoseNoResponders')->with('orders', 'worker')->willReturnCallback(
+        $jetStream->expects(self::exactly(count($causes)))->method('diagnoseNoResponders')->with('orders', 'worker', null)->willReturnCallback(
             static function () use (&$causes): Future {
                 $cause = array_shift($causes);
                 self::assertNotNull($cause);

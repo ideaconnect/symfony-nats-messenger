@@ -74,9 +74,9 @@ already stopped, when it was released before 2.14.10 and 2.15.3: in the last mom
 about 10 ms for each durable consumer on a file stream) and for the whole grace period of lame duck mode (#106). 2.14.10
 and 2.15.3 close the client connections before they stop JetStream and give no such 503; the scripted server below
 plays the older order. After a 503 the transport asks the client why
-(`pullMetAServerGoingAway()`, `JetStreamContext::diagnoseNoResponders()` of client 2.29, whose own tests cover how it
-watches the connection). The first tests double the client and its JetStream context, to drive each cause and each state
-of the connection; the others run the real client over the scripted server of
+(`pullMetAServerGoingAwayOrALeaderChange()`, `JetStreamContext::diagnoseNoResponders()` of client 2.29, whose own tests
+cover how it watches the connection). The first tests double the client and its JetStream context, to drive each cause
+and each state of the connection; the others run the real client over the scripted server of
 [Subscription Limit](#subscription-limit-testsunitsubscriptionlimitpulltestphp), whose pulls can end with status 503
 (`$pullsFindNoResponder`) and which answers a CONSUMER.INFO of the consumer with `$consumerInfoReply`, with nothing, or
 with an INFO that announces lame duck mode (`$lameDuckOnConsumerInfo`), behind `FaultInjectingNatsServer`, which closes
@@ -86,7 +86,11 @@ first commits of #108, client 2.28), the two real-client lame duck cases fail wi
 scripted server can also refuse the question (`$refuseConsumerInfo`), as nats-server refuses a user who may pull but not
 ask for consumer info, and then, on the client's next read (`$afterTheRefusal`), which is the diagnosis's watch of the
 connection (#131): close the connection, or announce lame duck mode naming another server and close the connection at
-the client's next read of that same session, as nats-server closes it at the end of its grace period (#191).
+the client's next read of that same session, as nats-server closes it at the end of its grace period (#191). And it can
+leave the first questions unanswered and answer the next one with `$consumerInfoReply`
+(`$unansweredConsumerInfoQuestions`), as a cluster leaves a question unanswered while the consumer's leader changes and
+answers the next one from the new leader (#201); `RttCountingNatsClient::$nextRequestBudgetsMs` then gives the first
+question a short budget and the next one all the time it could need.
 
 | Feature | Tests |
 |---------|-------|
@@ -94,12 +98,13 @@ the client's next read of that same session, as nats-server closes it at the end
 | **The operation after it checks the connection the client has, and leaves a recovery in flight to the client** | `testTheOperationAfterAServerGoingAwayChecksTheConnectionTheClientHas` (recovering: no check; replaced: a check of the new connection; a lame duck server's connection: a check) |
 | **With `reconnect`, the client's diagnosis ends once it is recovering or has replaced the connection, not at request_timeout** | `testWithTheRealClientAndReconnectAPullOnAStoppingServerIsAnEmptyBatchWithoutWaitingForTheRequestTimeout` |
 | **Lame duck mode: the pull is an empty batch while the connection stays open, and the next pull asks nothing** | `testWithTheRealClientAPullOnAServerInLameDuckModeIsAnEmptyBatchWhileTheConnectionStays` (reconnect off and on: an empty batch in under 2.5 s with a 5 s request_timeout, one session, one question for two pulls, one check of the connection) |
-| **Any answer keeps the 503's reading as a missing consumer, and the next operation does not check the connection** | `testA503KeepsItsReadingWhenTheServerAnswers` (the consumer, 404 consumer or stream not found, another JetStream error), `testWithTheRealClientA503FromAServerThatAnswersTheQuestionPropagates` |
-| **No answer on a connection that stays keeps the reading too, and the next operation checks the connection** | `testA503KeepsItsReadingWhenNothingAnswersOnAConnectionThatStays` (reconnect off and on), `testWithTheRealClientA503WhoseQuestionGoesUnansweredOnAConnectionThatStaysPropagates` (the question gets a 50 ms budget) |
+| **An answer without the consumer keeps the 503's reading as a missing consumer, to the first question or to the one asked again, and the next operation does not check the connection** | `testA503KeepsItsReadingWhenTheServerAnswers` (404 consumer or stream not found, another JetStream error), `testA503KeepsItsReadingWhenTheQuestionAskedAgainIsAnsweredWithoutTheConsumer` (the same three answers after a first question left unanswered; #201), `testWithTheRealClientA503FromAServerThatAnswersTheQuestionPropagates` |
+| **An answer with the consumer, to the first question or to the one asked again, is an empty batch, as while the consumer's leader changes in a cluster; with auto_setup nothing is provisioned again** (#201) | `testA503WhoseQuestionFindsTheConsumerIsAnEmptyBatch` (the first question and the question asked again, auto_setup off and on: one setup, no check of the connection before the next pull), `testWithTheRealClientA503WhoseQuestionAskedAgainFindsTheConsumerIsAnEmptyBatch` (reconnect off and on: the first question unanswered within its 50 ms budget, the next one answered with the consumer; an empty batch in under 2.5 s, then another once pulls are served again; two questions, one session) |
+| **No answer on a connection that stays, nor to the question asked once more, keeps the reading too, and the next operation checks the connection** | `testA503KeepsItsReadingWhenNothingAnswersTwiceOnAConnectionThatStays` (reconnect off and on; exactly two questions; #201), `testWithTheRealClientA503WhoseQuestionGoesUnansweredOnAConnectionThatStaysPropagates` (each question gets a 50 ms budget) |
 | **Only a 503 asks why** | `testOnlyA503AsksWhyThePullGotNoResponders` (404 no messages, 409 consumer deleted, 500; guard: passes before #106 too) |
 | **With `reconnect` and a refused question, a server going away is an empty batch while the client is still reconnecting** (#131) | `testWithTheRealClientAndReconnectARefusedQuestionOnAServerGoingAwayIsAnEmptyBatchWhileTheNextDialIsHeld` (the server closes the connection, or announces lame duck mode naming another server and then closes the connection at the client's next read of that session, as nats-server closes it at the end of its grace period, on the watch's next read; the next dial held, request_timeout 30 s: `get()` returns `[]` with the client Connecting; once the dial goes on, the next pull delivers a message, which is acknowledged; one question, two sessions, one reconnect, one `LameDuck` event in the lame duck case and none in the close case). Both fail with client 2.30.0, where `get()` returned only once the scripted connection let the held dial go after 10 s, and with a client whose watch waits for the question's deadline |
-| **A refused question on a connection that stays reaches its deadline, and the 503 propagates** | `testWithTheRealClientARefusedQuestionOnAConnectionThatStaysReachesItsDeadlineAndThe503Propagates` (reconnect off and on; request_timeout 0.3 s: the 503 after at least 0.27 s, one session, one dial; the control of the case above, passes with client 2.30.0 too) |
-| **The pull after provisioning again gets the same reading** | `testA503OfThePullAfterProvisioningAgainFromAServerGoingAwayIsAnEmptyBatch` |
+| **A refused question on a connection that stays reaches its deadline, and the 503 propagates** | `testWithTheRealClientARefusedQuestionOnAConnectionThatStaysReachesItsDeadlineAndThe503Propagates` (reconnect off and on; request_timeout 0.3 s: the question is asked twice and the 503 comes after at least 0.54 s (#201), one session, one dial; the control of the case above, passes with client 2.30.0 too) |
+| **The pull after provisioning again gets the same reading** | `testA503OfThePullAfterProvisioningAgainFromAServerGoingAwayIsAnEmptyBatch`, `testA503OfThePullAfterProvisioningAgainWhoseQuestionFindsTheConsumerIsAnEmptyBatch` (the first question and the question asked again find the consumer: an empty batch, setup twice, no check of the connection before the next pull; #201) |
 
 ### Subscription Limit (`tests/unit/SubscriptionLimitPullTest.php`)
 

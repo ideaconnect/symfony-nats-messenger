@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.12.2] - 2026-12-02
+
+A **patch** release with one fix. A change of the leader of a worker's consumer in a cluster, after a crash of the
+server that led it on any release or a stop of it on nats-server 2.15.3, no longer ends the worker (#201): when the
+question the transport asks about a pull's 503 goes unanswered, as one asked during the change is, the transport asks
+once more, and a consumer either question finds makes that `get()` an empty one, of up to `request_timeout`, where up
+to 5.12.1 the 503 propagated and `messenger:consume` stopped, with `reconnect: true` too. A user who may pull but not
+ask for consumer info (#131) now gets a missing consumer's 503 after twice `request_timeout`, where it got it after
+`request_timeout`. Docs: "Automatic Reconnect", "Losing a Server" and the note on a server that stops in "Provisioning
+the Stream & Consumer" say what a change of the consumer's leader costs a worker (#201).
+
+### Fixed
+
+- **A change of a consumer's leader in a cluster no longer ends the worker** (#201). While the leader of a worker's
+  consumer changes, after a crash of the server that led it (nats-server 2.10.29 and 2.15.3) or a stop of it (2.15.3),
+  the cluster answers a pull with 503, the status of a missing consumer. The transport asks the client why
+  (`diagnoseNoResponders()`), and that question, asked during the change, goes unanswered: a member of the consumer's
+  group that is not its leader drops it. So the transport got `NoAnswer` after `request_timeout` (10 s by default) and
+  the 503 propagated, which ended a `reconnect: true` worker whichever server it was connected to (on loopback: every
+  crash measured, on both releases, and 7 of 8 stops on 2.15.3), where the README says such a worker polls on; the
+  example `handler-succeeding-during-failover` failed in CI with that 503. The transport now asks once more after
+  `NoAnswer`, and reads `ConsumerFound`, the answer to either question, as an empty batch, as it reads
+  `ServerGoingAway`; with `auto_setup` nothing is provisioned again. `pullMetAServerGoingAway()` is
+  `pullMetAServerGoingAwayOrALeaderChange()` now. Every other cause keeps its reading: a 404 or another JetStream error
+  keeps the 503's, and so does `NoAnswer` twice, after twice `request_timeout`, as for a user who may pull but not ask
+  for consumer info (#131), whose missing consumer's 503 now propagates after twice `request_timeout`.
+  `GracefulStopPullTest` covers each order of answers with doubles, and the real client over a scripted server that
+  leaves the first question unanswered (`SubscriptionLimitNatsServer::$unansweredConsumerInfoQuestions`).
+
 ## [5.12.1] - 2026-12-01
 
 A **patch** release with one fix. With `retry_via: nak` and `jetstream_domain` or `jetstream_api_prefix` set, the

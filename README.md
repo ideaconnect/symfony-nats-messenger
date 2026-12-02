@@ -30,7 +30,7 @@ A Symfony Messenger transport integration for [NATS JetStream](https://docs.nats
   an import (see [JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes))
 - ↩️ **Retries by Symfony or by NATS** - Symfony's retry strategy carried out as a new message or as a NAK with
   Symfony's delay (`retry_via`), or NATS's own redelivery (see [Retry Handler Behavior](#retry-handler-behavior))
-- 🧪 **Thoroughly Tested** - 1713 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
+- 🧪 **Thoroughly Tested** - 1723 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
 
 ## 🚀 This project looks for funding. Love my work? Support it! 💖
 
@@ -184,7 +184,7 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   consumer info, it ends it only after `request_timeout`, as the server leaves the question unanswered; allow that
   subject to have it at once.
 
-> **Tested by:** `testA503KeepsItsReadingWhenTheServerAnswers`, `testA503KeepsItsReadingWhenNothingAnswersOnAConnectionThatStays`, `testWithTheRealClientA503FromAServerThatAnswersTheQuestionPropagates`, `testWithTheRealClientA503WhoseQuestionGoesUnansweredOnAConnectionThatStaysPropagates`
+> **Tested by:** `testA503KeepsItsReadingWhenTheServerAnswers`, `testA503KeepsItsReadingWhenNothingAnswersTwiceOnAConnectionThatStays`, `testWithTheRealClientA503FromAServerThatAnswersTheQuestionPropagates`, `testWithTheRealClientA503WhoseQuestionGoesUnansweredOnAConnectionThatStaysPropagates`
 
 ### Upgrading from 5.8.1
 
@@ -340,6 +340,22 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   in [Permissions a Worker Needs](#permissions-a-worker-needs).
 
 > **Tested by:** `testTheUnreadableConsumerWarningNamesTheSubjectJetstreamDomainOrApiPrefixQualifies`, the Behat feature `nats_retry_via_consumer_info.feature` and the example `retry-via-nak-consumer-info.php` (the warning without either option).
+
+### Upgrading from 5.12.1
+
+- **A change of the leader of a worker's consumer no longer ends the worker** (#201). In a cluster a pull gets 503
+  while its consumer's leader changes, after a crash of the server that led it or a stop of it on nats-server 2.15.3,
+  and the question the transport then asks about the consumer goes unanswered. Up to 5.12.1 the 503 propagated after
+  `request_timeout` and `messenger:consume` stopped, with `reconnect: true` too. Now the transport asks once more, and
+  a consumer that question finds makes that `get()` an empty one, of up to `request_timeout`. Nothing to change in
+  the configuration; a supervisor that restarted such workers restarts fewer.
+- **A worker whose user may pull but not ask for consumer info stops on a missing consumer after twice
+  `request_timeout`** (#201, #131), where it stopped after `request_timeout`: the server refuses the question at once,
+  the client watches the connection until `request_timeout`, and the transport now asks once more. With the grant of
+  `$JS.API.CONSUMER.INFO.<stream>.<consumer>` the server answers at once (see
+  [Permissions a Worker Needs](#permissions-a-worker-needs)).
+
+> **Tested by:** `testA503WhoseQuestionFindsTheConsumerIsAnEmptyBatch`, `testA503OfThePullAfterProvisioningAgainWhoseQuestionFindsTheConsumerIsAnEmptyBatch`, `testA503KeepsItsReadingWhenTheQuestionAskedAgainIsAnsweredWithoutTheConsumer`, `testA503KeepsItsReadingWhenNothingAnswersTwiceOnAConnectionThatStays`, `testWithTheRealClientA503WhoseQuestionAskedAgainFindsTheConsumerIsAnEmptyBatch`, `testWithTheRealClientARefusedQuestionOnAConnectionThatStaysReachesItsDeadlineAndThe503Propagates`.
 
 ### Logging
 
@@ -2004,9 +2020,11 @@ In a DSN: `?reconnect=true&max_reconnect_attempts=20`.
   status a missing consumer gives. nats-server 2.14.10 and 2.15.3 close the client connections before they stop
   JetStream, and keep JetStream running in lame duck mode until they close the connections, so a worker on them sees
   its connection close, or goes on pulling through the grace period, and gets no 503 from the stop. After a 503 the
-  client asks for the consumer once. The server going away leaves that question unanswered, and closes the connection
+  client asks for the consumer. The server going away leaves that question unanswered, and closes the connection
   or announces lame duck mode, and the pull is an empty batch; a server that stays answers it, and the 503 keeps its
-  reading as a missing consumer (see [Note on a server that stops](#provisioning-the-stream--consumer)). Up to 5.8.0 that pull
+  reading as a missing consumer unless the answer is the consumer itself, which is an empty batch as well: a question
+  asked while the consumer's leader changes in a cluster goes unanswered, so after `request_timeout` without an answer
+  the transport asks once more (#201; see [Note on a server that stops](#provisioning-the-stream--consumer)). Up to 5.8.0 that pull
   ended the worker, with `JetStream pull request ended with status 503` or, with `auto_setup`, `Failed to setup NATS
   stream` (#106). Under a supervisor the worker starts again. `max_reconnect_attempts` sizes the cycle in attempts,
   not in seconds: the client's default of 10 gives about 109 s against a server that refuses connections,
@@ -2284,7 +2302,11 @@ What a process does when the server it is connected to goes away depends on
   worker polls on. `cluster-failover.php` stops the server a worker is connected to halfway through its
   messages: the worker receives the rest through another server, without an exception. A handler that fails
   or succeeds at that moment no longer stops the worker or loses its acknowledgement, in either retry mode (see
-  [A Handler Failing During the Loss](#a-handler-failing-during-the-loss)).
+  [A Handler Failing During the Loss](#a-handler-failing-during-the-loss)). A change of the leader of the worker's
+  consumer, after a crash of the server that led it (any release) or a stop of it (nats-server 2.15.3), costs one
+  empty `get()` of up to `request_timeout` instead of ending the worker, whichever server the worker is connected to
+  (#201, measured on loopback with the release binaries of nats-server 2.10.29 and 2.15.3; see
+  [Note on a server that stops](#provisioning-the-stream--consumer)).
 
 Measured on the test cluster (nats-server 2.15.1, client 2.28.0, PHP 8.5), a stream with three replicas, the
 DSN on the server that leads it, that server stopped with `docker stop`, `request_timeout` 10 and
@@ -2747,20 +2769,25 @@ framework:
 > duck mode until they close the connections, so a pull there sees the connection close, or is answered as usual
 > through the grace period, and gets no 503 from the stop. A missing consumer gives the same 503, so after a 503 the
 > transport asks the client why (`JetStreamContext::diagnoseNoResponders()`, client 2.29), in either mode; the
-> client asks for the consumer once (CONSUMER.INFO). A server that stays answers at once, with the consumer or with
-> 404, and the 503 keeps the reading above: `auto_setup` provisions again, and without it the 503 propagates. A
+> client asks for the consumer (CONSUMER.INFO). A server that stays usually answers at once. With 404 the 503 keeps
+> the reading above: `auto_setup` provisions again, and without it the 503 propagates. With the consumer the pull is
+> an empty batch: the consumer exists, nothing served its pulls for a moment, and `auto_setup` provisions nothing. A
 > server that is going away drops the reply, and closes the connection or announces lame duck mode: that pull is an
 > empty batch, and the next operation checks the connection first. The client stops waiting once the connection is
 > closed, being recovered or replaced by a reconnect, or its server announced lame duck mode, where it would
 > otherwise keep the question waiting until `request_timeout`; once the server has announced lame duck mode it asks
-> nothing more. A question that goes unanswered on a connection that stays keeps the 503's reading, after
+> nothing more. A question asked while the consumer's leader changes in a cluster goes unanswered on a connection that
+> stays: a member of the consumer's group that is not its leader drops it, and the next question reaches the new leader.
+> So after `request_timeout` without an answer on a connection that stays, the transport asks once more (#201): when
+> that question finds the consumer, the pull is an empty batch, after up to `request_timeout`; one that arrives while
+> the change still runs goes unanswered too. A question left unanswered twice keeps the 503's reading, after twice
 > `request_timeout`: a missing consumer is not hidden behind empty pulls. So does the question of a user allowed to pull
 > but not to ask for consumer info (`$JS.API.CONSUMER.INFO.<stream>.<consumer>`): the server refuses it at once, a
 > server going away as well as one that stays, and the client then watches the connection until `request_timeout` all
 > the same, so a server going away still makes that pull an empty batch, with `reconnect: true` while the client is
 > still reconnecting (client 2.30.1, #131).
 >
-> **Tested by:** `testA503FromAServerGoingAwayIsAnEmptyBatch`, `testTheOperationAfterAServerGoingAwayChecksTheConnectionTheClientHas`, `testA503KeepsItsReadingWhenTheServerAnswers`, `testA503KeepsItsReadingWhenNothingAnswersOnAConnectionThatStays`, `testWithTheRealClientAPullOnAStoppingServerIsAnEmptyBatchAndTheNextOneDialsAgain`, `testWithTheRealClientAndReconnectAPullOnAStoppingServerIsAnEmptyBatchWithoutWaitingForTheRequestTimeout`, `testWithTheRealClientAPullOnAServerInLameDuckModeIsAnEmptyBatchWhileTheConnectionStays`, Behat scenarios `A worker keeps consuming across a server restart` and `A worker keeps consuming across a server that leaves in lame duck mode`
+> **Tested by:** `testA503FromAServerGoingAwayIsAnEmptyBatch`, `testTheOperationAfterAServerGoingAwayChecksTheConnectionTheClientHas`, `testA503KeepsItsReadingWhenTheServerAnswers`, `testA503KeepsItsReadingWhenTheQuestionAskedAgainIsAnsweredWithoutTheConsumer`, `testA503WhoseQuestionFindsTheConsumerIsAnEmptyBatch`, `testA503KeepsItsReadingWhenNothingAnswersTwiceOnAConnectionThatStays`, `testWithTheRealClientAPullOnAStoppingServerIsAnEmptyBatchAndTheNextOneDialsAgain`, `testWithTheRealClientAndReconnectAPullOnAStoppingServerIsAnEmptyBatchWithoutWaitingForTheRequestTimeout`, `testWithTheRealClientAPullOnAServerInLameDuckModeIsAnEmptyBatchWhileTheConnectionStays`, `testWithTheRealClientA503WhoseQuestionAskedAgainFindsTheConsumerIsAnEmptyBatch`, `testWithTheRealClientARefusedQuestionOnAConnectionThatStaysReachesItsDeadlineAndThe503Propagates`, Behat scenarios `A worker keeps consuming across a server restart` and `A worker keeps consuming across a server that leaves in lame duck mode`
 
 > **Note on `replay_policy`:** the replay policy of a durable consumer is fixed when the consumer is
 > created. NATS rejects an update that changes it, in both directions: once a consumer exists as

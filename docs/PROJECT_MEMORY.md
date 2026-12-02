@@ -140,12 +140,14 @@ apply only with the option on.
   attempt and one retried pull; repeated 409/503 propagate. Since 5.7.0, `409 Server Shutdown`
   (which also checks the connection next time) and `409 Leadership Change` are empty batches in
   both modes, on the first and the retried pull; other 409s keep the handling above. Since #106 a 503, on
-  either pull, is first diagnosed by the client (`pullMetAServerGoingAway()` calls `diagnoseNoResponders()`,
-  client `^2.29`, which asks one CONSUMER.INFO while it watches the connection): any answer keeps the handling
-  above; `ServerGoingAway` (no answer, with the connection closed, being recovered or replaced, or its server
-  in lame duck mode) is an empty batch and checks the connection next time; `NoAnswer`, on a connection that
-  stays, keeps the handling above too (a user allowed to pull but not to ask for consumer info must not poll a
-  missing consumer forever) and checks the connection next time. The client's own unanswered-pull
+  either pull, is first diagnosed by the client (`pullMetAServerGoingAwayOrALeaderChange()` calls
+  `diagnoseNoResponders()`, client `^2.29`, which asks one CONSUMER.INFO while it watches the connection): a 404 or
+  another JetStream error keeps the handling above; `ServerGoingAway` (no answer, with the connection closed, being
+  recovered or replaced, or its server in lame duck mode) is an empty batch and checks the connection next time;
+  `NoAnswer`, on a connection that stays, is asked once more (#201: a cluster drops a question that arrives while the
+  consumer's leader changes); the consumer (`ConsumerFound`), from either question, is an empty batch without
+  provisioning; `NoAnswer` twice keeps the handling above too (a user allowed to pull but not to ask for consumer info
+  must not poll a missing consumer forever) and checks the connection next time. The client's own unanswered-pull
   deadline is also a JetStream 408, distinguished by the prefix `No messages received within
   timeout`. It triggers a check next time. A server-answered empty pull counts as connection use.
 - **Delivery identity:** outgoing `TransportMessageIdStamp` is a UUID; incoming it holds the
@@ -787,3 +789,28 @@ These are posted recommendations; the tests and proposed issue-summary edits are
 - Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
   git did not move its entries into `[5.12.1]` without a conflict marker. Their README bullets go into a new "Upgrading
   from 5.12.1" section, and their lines that say "up to 5.12.0" about a behaviour they change say 5.12.1.
+
+## Dated snapshot: 2026-12-02
+
+- **5.12.1 is tagged on the merge commit of #196 (`783bec2`).** The cut's own PHP 8.5 leg (run 46673347853) stopped at
+  the job's 40-minute cap in "Run examples" twice (#178), the second time after 26 of 32 examples had passed and none
+  had failed; everything before that step passed. The cut adds only docs to b2075f7, whose run 46666205091 is green on
+  every job.
+- **5.12.2, a patch release,** ships #201: after a pull's 503 the transport asks the client's `diagnoseNoResponders()`
+  once more when the first question goes unanswered (`NoAnswer`), and reads `ConsumerFound`, from either question, as
+  an empty batch (`pullMetAServerGoingAwayOrALeaderChange()`), so a change of the leader of a worker's consumer in a
+  cluster no longer ends the worker. The cause and the fix were measured on loopback with three release binaries of
+  nats-server 2.10.29 and of 2.15.3 (the triage of #201 and the review of #202), not in Docker or CI: a live guard was
+  left out at triage, as the PHP 8.5 job runs close to its 40-minute cap. The changelog cut is on the branch of #202
+  (#201), and the tag is on its merge commit.
+- Its checks, on PR #202's CI (run 46807702555, head 222834e, before `main` with #196 was merged in): PHPStan clean;
+  1720 tests on PHP 8.5 with client 2.42.1 and Symfony Messenger 8.2.0, also stopped at random moments, and 1719, 8 of
+  them skipped, on PHP 8.2 with the lowest releases (client 2.39.1, Messenger 7.4.0); coverage 99.81 % (1646/1649);
+  Infection killed 2019 of 2049 mutants, the 30 survivors `docs/TESTS.md` lists; Behat 160 of 160 on both PHP jobs and
+  152 of 152 on nats-server 2.10.29; 32 of 32 examples on each, `handler-succeeding-during-failover` among them. On the
+  tree with #196 merged in, locally (PHP 8.5.13, client 2.42.1): PHPStan clean, 1723 tests, also stopped at random
+  moments.
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.12.2]` without a conflict marker. Their README bullets go into a new "Upgrading
+  from 5.12.2" section, and their lines that say "up to 5.12.1" about a behaviour they change say 5.12.2. #198 planned
+  a section "Upgrading from 5.12.1", which is now this release's: its bullets go into "Upgrading from 5.12.2".
