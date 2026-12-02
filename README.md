@@ -2553,9 +2553,11 @@ Two things are different on a leaf node, measured on nats-server 2.10.29, 2.11.1
   transport asks the hub's JetStream for its API level, under the domain, and goes by that (#193): a leaf node before
   2.12 in front of a hub of 2.12 or later sets up and sends delayed messages, and a leaf node of 2.12 or later in
   front of an older hub is refused before the setup writes anything (`but the JetStream of this account reports API
-  level 1`). Only for a user who may not ask (`$JS.<domain>.API.INFO`) does the leaf node's release decide. Nats
-  mode's warning about a stream that loses what `max_deliver` stops still reads the release of the leaf node, not
-  of the hub: for that warning, run the leaf node on the hub's release.
+  level 1`). Only for a user who may not ask (`$JS.<domain>.API.INFO`) does the leaf node's release decide, as up to
+  5.12.2: on a leaf node of 2.12 or later in front of an older hub, that user's setup fails only after it has written
+  the stream, and the delayed messages it sends are stored on the hub and never delivered. Nats mode's warning about
+  a stream that loses what `max_deliver` stops still reads the release of the leaf node, not of the hub: for that
+  warning, run the leaf node on the hub's release.
 
 > **Tested by:** `testBuildAcceptsAJetStreamDomainOrApiPrefixFromTheOptionsAndTheDsnQuery`, `testBuildRefusesAJetStreamDomainOrApiPrefixTheClientWouldRefuse`, `testTheContextOfARealConnectHasTheApiPrefixOfTheDomainOrThePrefix`, `testSetupGetAndTheMessageCountSendTheirRequestsUnderTheDomainOrThePrefix`, `testReadmeLeafNodeOptionsAreAccepted`, the Behat scenarios `A transport on the leaf node with the hub's JetStream domain sets up, sends, counts and consumes` and `A transport on the leaf node without a JetStream domain meets no JetStream responder` (`nats_leaf_node.feature`), the example `leaf-node.php` (on the test hub and leaf node, `tests/nats/nats-hub.conf` and `nats-leaf.conf`); for `scheduled_messages` on a leaf node older than its hub, `testScheduledMessagesAskForTheApiLevelUnderTheDomainOrThePrefix` and the Behat scenario `A transport with scheduled messages on a leaf node older than 2.12 sets up and its delayed messages arrive through the hub` (on a second leaf node of the test hub, pinned to NATS 2.11). The first difference on a leaf node, nats mode's warning there and the account import are measured, not tested.
 
