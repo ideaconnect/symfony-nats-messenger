@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.12.2] - 2026-12-02
+
+A **patch** release with one fix. A change of the leader of a worker's consumer in a cluster, after a crash of the
+server that led it on any release or a stop of it on nats-server 2.15.3, no longer ends the worker (#201): when the
+question the transport asks about a pull's 503 goes unanswered, as one asked during the change is, the transport asks
+once more, and a consumer either question finds makes that `get()` an empty one, of up to `request_timeout`, where up
+to 5.12.1 the 503 propagated and `messenger:consume` stopped, with `reconnect: true` too. A user who may pull but not
+ask for consumer info (#131) now gets a missing consumer's 503 after twice `request_timeout`, where it got it after
+`request_timeout`. Docs: "Automatic Reconnect", "Losing a Server" and the note on a server that stops in "Provisioning
+the Stream & Consumer" say what a change of the consumer's leader costs a worker (#201).
+
 ### Fixed
 
 - **A change of a consumer's leader in a cluster no longer ends the worker** (#201). While the leader of a worker's

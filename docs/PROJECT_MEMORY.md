@@ -789,3 +789,28 @@ These are posted recommendations; the tests and proposed issue-summary edits are
 - Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
   git did not move its entries into `[5.12.1]` without a conflict marker. Their README bullets go into a new "Upgrading
   from 5.12.1" section, and their lines that say "up to 5.12.0" about a behaviour they change say 5.12.1.
+
+## Dated snapshot: 2026-12-02
+
+- **5.12.1 is tagged on the merge commit of #196 (`783bec2`).** The cut's own PHP 8.5 leg (run 46673347853) stopped at
+  the job's 40-minute cap in "Run examples" twice (#178), the second time after 26 of 32 examples had passed and none
+  had failed; everything before that step passed. The cut adds only docs to b2075f7, whose run 46666205091 is green on
+  every job.
+- **5.12.2, a patch release,** ships #201: after a pull's 503 the transport asks the client's `diagnoseNoResponders()`
+  once more when the first question goes unanswered (`NoAnswer`), and reads `ConsumerFound`, from either question, as
+  an empty batch (`pullMetAServerGoingAwayOrALeaderChange()`), so a change of the leader of a worker's consumer in a
+  cluster no longer ends the worker. The cause and the fix were measured on loopback with three release binaries of
+  nats-server 2.10.29 and of 2.15.3 (the triage of #201 and the review of #202), not in Docker or CI: a live guard was
+  left out at triage, as the PHP 8.5 job runs close to its 40-minute cap. The changelog cut is on the branch of #202
+  (#201), and the tag is on its merge commit.
+- Its checks, on PR #202's CI (run 46807702555, head 222834e, before `main` with #196 was merged in): PHPStan clean;
+  1720 tests on PHP 8.5 with client 2.42.1 and Symfony Messenger 8.2.0, also stopped at random moments, and 1719, 8 of
+  them skipped, on PHP 8.2 with the lowest releases (client 2.39.1, Messenger 7.4.0); coverage 99.81 % (1646/1649);
+  Infection killed 2019 of 2049 mutants, the 30 survivors `docs/TESTS.md` lists; Behat 160 of 160 on both PHP jobs and
+  152 of 152 on nats-server 2.10.29; 32 of 32 examples on each, `handler-succeeding-during-failover` among them. On the
+  tree with #196 merged in, locally (PHP 8.5.13, client 2.42.1): PHPStan clean, 1723 tests, also stopped at random
+  moments.
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.12.2]` without a conflict marker. Their README bullets go into a new "Upgrading
+  from 5.12.2" section, and their lines that say "up to 5.12.1" about a behaviour they change say 5.12.2. #198 planned
+  a section "Upgrading from 5.12.1", which is now this release's: its bullets go into "Upgrading from 5.12.2".
