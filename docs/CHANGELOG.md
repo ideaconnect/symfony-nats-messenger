@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Testing & CI
+
+- **The JWT-expiry test with reconnect could see a third session under a paused process** (#199). The scripted
+  server's delayed close after the limit/expiry `-ERR` (`SubscriptionLimitNatsServer::errorAndCloseOnNextWriteContaining()`)
+  ended whichever session was live 20 ms later, not the session that got the `-ERR`; with `reconnect: true` the
+  client logs in again well inside those 20 ms, so a process paused in between let the timer close the new session
+  instead and the client dialled a third time (`CredsFileConnectTest::testAWorkerKeepsPullingThroughTheExpiryOfItsJwtWhenTheFileWasRenewed`,
+  "Failed asserting that 3 is identical to 2."). The delayed close now keys to the session it was armed for, as the
+  lame-duck close already does, and ends it only while it is still live. The test now waits for the server's close
+  (`serverClose()`) before its next `get()`, so it always sees the order a paused run saw, and its sessions
+  assertion lists what each session received. `composer test` green, `composer test:unit:paused` green, and
+  `php scripts/run-tests-with-pauses.php --filter 'CredsFileConnectTest|SubscriptionLimitPullTest'` green 10 of 10.
+
 ## [5.13.0] - 2026-12-02
 
 A **minor** release with one fix that changes what the transport asks of the server. With `scheduled_messages`,
