@@ -2574,13 +2574,13 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * account info, read through the transport's own context, so under jetstream_domain or jetstream_api_prefix.
      * NATS 2.12.0 reports level 2, 2.11 level 1, and a server before 2.11 none.
      *
-     * Up to 5.11.1 the version the connected server gave when the connection opened decided. On a leaf node that is
+     * Up to 5.12.2 the version the connected server gave when the connection opened decided. On a leaf node that is
      * the leaf node's release, not the one of the hub whose JetStream holds the stream: a leaf node before 2.12 in
      * front of a newer hub was refused, and a newer leaf node in front of a hub before 2.12 let a setup through that
      * then failed on the hub's reply, after it had written the stream without schedules, whose delayed messages
      * were stored and never delivered. In a cluster the meta leader answers the account info, with its own level.
      *
-     * The level is read once per connection. When it cannot be read, that version decides, as up to 5.11.1, and a
+     * The level is read once per connection. When it cannot be read, that version decides, as up to 5.12.2, and a
      * server that gave none, or one this cannot read, is let through, for the server to decide. As for the consumer
      * read of {@see consumersMaxDeliver()}, only a refusal stops the asking on the connection, as the permission is the
      * user's: a JetStream error, a read that fails on the connection, and one that gets no answer within

@@ -361,15 +361,15 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
 
 - **`scheduled_messages` follows the JetStream the transport uses** (#193). `setup()` and the send of a delayed
   message ask that JetStream for its API level, once per connection and under `jetstream_domain` or
-  `jetstream_api_prefix` when one is set, where up to 5.11.1 they read the release of the server they are connected
+  `jetstream_api_prefix` when one is set, where up to 5.12.2 they read the release of the server they are connected
   to. On a leaf node before 2.12 in front of a hub of 2.12 or later, `messenger:setup-transports` and delayed
   messages now work, where they were refused. On a leaf node of 2.12 or later in front of an older hub, both are now
-  refused before the setup writes anything: up to 5.11.1 the setup failed only after it had written the stream
+  refused before the setup writes anything: up to 5.12.2 the setup failed only after it had written the stream
   without message schedules, and every delayed message sent afterwards was stored on the hub and never delivered.
   Without a leaf node nothing changes (see [Delayed / Scheduled Messages](#delayed--scheduled-messages)).
 - **With `scheduled_messages`, the transport's user publishes to `$JS.API.INFO`**, or to `$JS.<domain>.API.INFO`
   with `jetstream_domain` (see [Permissions a Worker Needs](#permissions-a-worker-needs)). A user without that
-  permission gets the version check of 5.11.1, and the client logs one error line for the refused request on each
+  permission gets the version check of 5.12.2, and the client logs one error line for the refused request on each
   connection.
 - **The refusals say what decided after their first words.** `The 'scheduled_messages' option requires NATS Server
   >= 2.12, but the JetStream of this account reports API level 1, and message schedules need API level 2.`, or
@@ -1850,7 +1850,7 @@ A worker's NATS user therefore needs, besides the subscribe permission for the c
 - with `scheduled_messages`, publish to `$JS.API.INFO`, for the JetStream API level that tells whether the JetStream
   has message schedules. The setup and the first delayed send on a connection ask for it, a worker's retries with a
   delay among them. Without it, the client logs an error line for the refusal once per connection, and the release
-  of the server the worker is connected to decides instead, as up to 5.11.1 (see
+  of the server the worker is connected to decides instead, as up to 5.12.2 (see
   [Delayed / Scheduled Messages](#delayed--scheduled-messages));
 - with `scheduled_messages`, publish to `$JS.API.STREAM.INFO.<stream>`, and on a stream with interest retention to
   `$JS.API.CONSUMER.LIST.<stream>`, for the check that the stream keeps the delayed messages (see
@@ -2875,7 +2875,7 @@ The 'scheduled_messages' option requires NATS Server >= 2.12, but the JetStream 
 ```
 
 When the level cannot be read, the version the connected server gave when the connection opened decides, as up to
-5.11.1, and the message says why. A user who may not publish to `$JS.API.INFO` is refused at once: the client logs
+5.12.2, and the message says why. A user who may not publish to `$JS.API.INFO` is refused at once: the client logs
 an error line for the refusal, and the level is not asked again on that connection. A read that fails on the
 connection, gets no answer within `request_timeout` or gets a JetStream error decides that call alone, and the next
 setup or delayed send asks again. A server that gave no version, or one the transport cannot read, is then let

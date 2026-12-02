@@ -28,7 +28,7 @@ Feature: A transport on a leaf node
     Then the setup should fail saying "No JetStream responder for subject $JS.API.STREAM.INFO.stream"
 
   # The leaf node runs 2.11, which has no message schedules, and its hub a release that has them. The transport goes by
-  # the API level of the hub's JetStream, which it asks under the domain, not by the leaf node's release: up to 5.11.1
+  # the API level of the hub's JetStream, which it asks under the domain, not by the leaf node's release: up to 5.12.2
   # it refused the setup and every delayed send here. The oldest-server job skips @delayed: its hub runs 2.10.
   @leafnode @delayed
   Scenario: A transport with scheduled messages on a leaf node older than 2.12 sets up and its delayed messages arrive through the hub

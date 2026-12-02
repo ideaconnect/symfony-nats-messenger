@@ -12,14 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`scheduled_messages` follows the JetStream the transport uses, not the release of the server it is connected to**
   (#193). `setup()` and the send of a delayed message ask that JetStream for its API level (ADR-44), from the account
   info, through the transport's own context, so under `jetstream_domain` or `jetstream_api_prefix`, once per
-  connection: level 2 or more (NATS 2.12 and later) has message schedules, 0, 1 or none does not. Up to 5.11.1 they
+  connection: level 2 or more (NATS 2.12 and later) has message schedules, 0, 1 or none does not. Up to 5.12.2 they
   went by the version in the connected server's INFO, which on a leaf node is the leaf node's release. A leaf node
   before 2.12 in front of a hub of 2.12 or later refused the setup and every delayed send, Symfony's delayed retries
   with `retry_via: copy` among them, although the hub schedules and delivers them; it now sets up and sends. A leaf
   node of 2.12 or later in front of an older hub let the setup write the stream before the client saw the hub ignore
   `allow_msg_schedules`, and then every delayed send, which the hub stored and never delivered; both are now refused
   before anything is written. A read the server refuses (a user without `$JS.API.INFO`) leaves the decision to the
-  INFO version for the rest of the connection, as up to 5.11.1; a JetStream error, a failure on the connection or a
+  INFO version for the rest of the connection, as up to 5.12.2; a JetStream error, a failure on the connection or a
   timeout leave it to the version for that call, and the next one asks again; any other exception propagates. The
   refusals keep their first words and then say what decided: `but the JetStream of this account reports API level
   1, and message schedules need API level 2` (`reports no API level` before 2.11), or `but the connected server

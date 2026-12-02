@@ -5593,7 +5593,7 @@ final class NatsTransportTest extends TestCase
      * The JetStream API level decides, not the version the connected server gave: a leaf node whose INFO reports
      * 2.11.17, older than message schedules, in front of a hub whose JetStream has them (2.12.0 reports level 2, 2.12.15
      * level 3, 2.14.10 level 4) sets up with allow_msg_schedules and sends a delayed message with its schedule. Up to
-     * 5.11.1 both were refused there, although the hub schedules and delivers those messages.
+     * 5.12.2 both were refused there, although the hub schedules and delivers those messages.
      */
     #[DataProvider('levelsWithSchedules')]
     public function testSetupAndADelayedSendGoOnWhenTheJetStreamHasSchedulesThoughTheConnectedServerIsOlder(int $level): void
@@ -5631,7 +5631,7 @@ final class NatsTransportTest extends TestCase
      * A JetStream that reports API level 0 or 1, or none, has no message schedules, whatever version the connected
      * server gave: the setup is refused before it looks for or writes the stream, and a delayed send before it publishes.
      * The last row is the reverse of a leaf node older than its hub: a leaf node of 2.14.10 in front of a hub of 2.11.
-     * Up to 5.11.1 its version let both through: the setup failed only on the hub's reply, after it had written the
+     * Up to 5.12.2 its version let both through: the setup failed only on the hub's reply, after it had written the
      * stream without allow_msg_schedules, and every delayed send was stored there and never delivered.
      */
     #[DataProvider('levelsWithoutSchedules')]
@@ -5736,7 +5736,7 @@ final class NatsTransportTest extends TestCase
 
     /**
      * A user who may not ask for the account info ($JS.API.INFO, or its form under the domain or prefix) gets the
-     * request refused at once: the version the connected server gave decides, as up to 5.11.1, and the level is not
+     * request refused at once: the version the connected server gave decides, as up to 5.12.2, and the level is not
      * asked again on that connection, as the permission is the user's. A server before 2.12 is refused, and the
      * message says that the level could not be read, and why.
      */
