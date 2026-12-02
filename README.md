@@ -2356,7 +2356,11 @@ dsn: 'nats-jetstream://localhost:4222/my-stream/my-topic?stream_metadata[group]=
   The entries of an existing stream are sent back as they are, whatever their names.
 - **NATS before 2.10 has no stream metadata** and drops the field without a word. `messenger:setup-transports`,
   and with `auto_setup` the first send or get, fail there with `The 'stream_metadata' option requires NATS Server
-  >= 2.10, ...` instead of setting up a stream without the entries.
+  >= 2.10, ...` instead of setting up a stream without the entries. The check reads the release of the server the
+  transport is connected to, as `scheduled_messages` did up to 5.12.2. On a leaf node with `jetstream_domain` that
+  is the leaf node's release, not the one of the hub that holds the stream: a leaf node before 2.10 is refused in
+  front of a newer hub, and a hub before 2.10 drops the entries behind a newer leaf node. The JetStream API level
+  that `scheduled_messages` asks for cannot tell the two apart, as neither 2.9 nor 2.10 reports one.
 - On a cluster the metadata belongs to the stream, so every replica reports it. Changing it moves nothing.
 
 > **Tested by:** `testBuildAcceptsStreamMetadata`, `testBuildAcceptsStreamMetadataEntriesToRemove`, `testBuildWithInvalidStreamMetadataThrowsException`, `testBuildRefusesStreamMetadataWhoseNamesAreExactlyZeroOneInOrder`, `testBuildRefusesAStreamMetadataNameNatsKeepsForItself`, `testBuildRefusesToRemoveAStreamMetadataNameNatsKeepsForItself`, `testBuildRefusesStreamMetadataLargerThanTheServerAllows`, `testStreamMetadataAccessorReadsTheMapAndTreatsAnythingElseAsUnset`, `testStreamMetadataRemovalsAccessorReadsTheNamesGivenNull`, `testStringMapValue`, `testSetupPassesStreamMetadataOnCreate`, `testSetupUpdateSetsTheConfiguredEntriesInTheLiveMetadata`, `testSetupRefusesStreamMetadataOnAServerWithoutIt`, `testSetupRefusesAStreamMetadataRemovalOnAServerWithoutStreamMetadata`, `testSetupGoesOnWhenTheServerMayHoldStreamMetadataOrNoneIsSet`, `testSetupConnectsToReadTheVersionBeforeItRefusesStreamMetadata`, the Behat scenarios of `nats_stream_metadata.feature`, and `examples/stream-metadata.php` (the test server and a stream with three replicas on the test cluster)

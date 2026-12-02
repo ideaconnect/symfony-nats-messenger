@@ -2645,8 +2645,11 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      *
      * NATS before 2.10 has no `metadata` on a stream, and says nothing about it: it drops the field, so setup()
      * would succeed there and leave a stream without the entries stream_metadata names (measured on nats-server
-     * 2.9.25). As for message schedules ({@see schedulesUnsupportedByTheServer()}), the transport reads the
-     * version the server gave when the connection opened, and lets a version it cannot read through.
+     * 2.9.25). The transport reads the version the server gave when the connection opened, as it did for message
+     * schedules up to 5.12.2, and lets a version it cannot read through. The JetStream API level that
+     * {@see schedulesUnsupportedByTheServer()} asks for cannot decide here: NATS 2.9 and 2.10 both report none. So on
+     * a leaf node under jetstream_domain the leaf node's release decides, not the release of the hub that holds the
+     * stream.
      */
     private function metadataUnsupportedByTheServer(): ?UnsupportedFeatureException
     {

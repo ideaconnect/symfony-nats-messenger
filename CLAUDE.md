@@ -187,10 +187,11 @@ composer nats:stop               # stop NATS
   (#195, `nats_inbox_prefix.feature`).
 - **`setup()` create-then-update.** On a stream conflict it reads the live config, **merges** subjects,
   preserves server fields, and updates - it never blindly overwrites an existing stream. `stream_metadata`
-  follows the placement options: each entry it names is set in the live `metadata` map, or removed from it when its value is null (which the
-  placement options cannot do, and a DSN cannot say), every other entry stays (the server's `_nats.` ones included,
-  which the builder refuses to set or remove), and the map goes out as a JSON object.
-  NATS before 2.10 drops the field, so `setup()` refuses the option there (`metadataUnsupportedByTheServer()`).
+  follows the placement options: each entry it names is set in the live `metadata` map, or removed from it when its
+  value is null (which the placement options cannot do, and a DSN cannot say), every other entry stays (the server's
+  `_nats.` ones included, which the builder refuses to set or remove), and a live map that PHP holds as a list goes
+  out as a JSON object. NATS before 2.10 drops the field, so `setup()` refuses the option there
+  (`metadataUnsupportedByTheServer()`), by the connected server's version: 2.9 and 2.10 report no API level.
 - **Retry strategy:** `retry_handler=symfony` (default) → TERM (Symfony's failure transport retries);
   `retry_handler=nats` → NAK (NATS redelivers), and `send()` skips the copy Symfony's retry sends (a received
   envelope with a retry count), so Symfony's `max_retries` has no effect in nats mode. Nats mode TERMs what can
