@@ -2,7 +2,7 @@
 
 [![PHP Version](https://img.shields.io/badge/PHP-^8.2-787CB5?logo=php&logoColor=white)](https://php.net)
 [![Symfony Version](https://img.shields.io/badge/Symfony-^7.3%20%7C%20^8.0-000000?logo=symfony&logoColor=white)](https://symfony.com)
-[![Unit Tests Coverage](https://img.shields.io/badge/Coverage-99.79%25-brightgreen)](https://github.com/ideaconnect/symfony-nats-messenger/actions)
+[![Unit Tests Coverage](https://img.shields.io/badge/Coverage-99.82%25-brightgreen)](https://github.com/ideaconnect/symfony-nats-messenger/actions)
 [![Mutation MSI](https://img.shields.io/badge/Mutation%20MSI-98.6%25-brightgreen)](https://infection.github.io/)
 [![Functional Tests](https://img.shields.io/badge/Functional%20Tests-Behat-blue)](tests/functional)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
@@ -17,7 +17,8 @@ A Symfony Messenger transport integration for [NATS JetStream](https://docs.nats
 - 📦 **Symfony Integration** - Implements Messenger's `TransportInterface`, `MessageCountAwareInterface`, `SetupableTransportInterface`, `KeepaliveReceiverInterface`, and `CloseableTransportInterface`
 - ⚙️ **Configurable Consumers** - Support for multiple consumer strategies
 - 🔄 **Flexible Batching** - Adjustable message batch sizes and timeouts
-- 🔐 **Authentication Support** - User and password, token, NKey and JWT logins (see [NKey Authentication](#nkey-authentication))
+- 🔐 **Authentication Support** - User and password, token, NKey and JWT logins (see [NKey Authentication](#nkey-authentication)),
+  also with a signer that keeps the seed out of PHP (see [External Signer](#external-signer-nonce_signer))
 - 📊 **Stream Configuration** - Configurable retention policies and replication
 - 📍 **Stream Placement** - Pin a stream to a JetStream cluster and to tagged servers; an option you set
   changes only its own half of an existing placement (see [Stream Placement](#stream-placement))
@@ -27,9 +28,11 @@ A Symfony Messenger transport integration for [NATS JetStream](https://docs.nats
   polls through an outage instead of exiting (see [Automatic Reconnect](#automatic-reconnect))
 - 🌐 **NATS Clusters** - One server in the DSN, the others learned from the cluster; failover, replicated streams
   and TLS on a cluster (see [Using a NATS Cluster](#using-a-nats-cluster))
+- 🍃 **Leaf Nodes and Account Imports** - The JetStream of a hub through a leaf node, or of another account through
+  an import (see [JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes))
 - ↩️ **Retries by Symfony or by NATS** - Symfony's retry strategy carried out as a new message or as a NAK with
   Symfony's delay (`retry_via`), or NATS's own redelivery (see [Retry Handler Behavior](#retry-handler-behavior))
-- 🧪 **Thoroughly Tested** - 1379 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
+- 🧪 **Thoroughly Tested** - 1753 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
 
 ## 🚀 This project looks for funding. Love my work? Support it! 💖
 
@@ -75,6 +78,9 @@ services:
     IDCT\NatsMessenger\NatsTransportFactory:
         tags: [messenger.transport_factory]
 ```
+
+A transport that names a signer in `nonce_signer` needs the factory's second argument as well, and an entry of your own
+replaces the bundle's, so it needs it next to the bundle too: see [External Signer](#external-signer-nonce_signer).
 
 > **Tested by:** `transportFactoryIsRegisteredAndTaggedForMessengerDiscovery`, `withoutTheBundleNoTransportFactorySupportsANatsDsn`, `theReadmesIgbinaryExampleGivesTheTransportTheIgbinarySerializer`, `theReadmesSetupWithoutTheBundleGivesAWorkingTransport` - the functional Behat suite also runs entirely on the bundle's service registration.
 
@@ -163,7 +169,7 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   went away before it answered is sent again on the recovered connection (see
   [Automatic Reconnect](#automatic-reconnect)).
 
-> **Tested by:** `testNatsModeWarnsOnceThatSymfonysRetryStrategyIsOn`, `testAckNaksADeliveryWhoseRetryCopyNatsModeLeftOut`, `testSettlingAFailedDeliveryChecksTheConnectionFirst`, `testSetupAsksForTheConsumerAgainWhileTheClusterIsTemporarilyUnavailable`, `testTheAckOfAHandledMessageReachesTheServerOnTheRecoveredConnectionWithNoCheckFirst`, `testSymfonysRetryCopyAfterTheServerClosedTheConnectionDuringTheHandlerGoesOutOnTheRecoveredConnection`, `testBuildWithResendOnReconnectPropagatesToNatsOptions`, the examples `nats-retry.php`, `handler-failing-during-failover.php` and `handler-succeeding-during-failover.php`, `testBuildRejectsAnNkeyWithoutASeed`, `testBuildRejectsAJwtWithoutASeed`, `testBuildRejectsAMaxReconnectAttemptsThatDoesNotSurviveTheCastToAnInt`, `testBuildRejectsAMaxReconnectAttemptsInTheDsnThatDoesNotSurviveTheCastToAnInt`, `testBuildPassesALargeMaxReconnectAttemptsToTheClient`, `testACredentialTypedAfterASecondQuestionMarkOrASemicolonIsRefusedWithoutRepeatingIt`, `testAValueThatOnlyLooksLikeACredentialInAQueryIsAccepted`, Behat scenario `Credentials that need or exclude a seed are refused when the transport is built, on every command` (`messenger:setup-transports`, `messenger:stats` and a worker on that transport alone). `messenger:stats` naming a transport, and a worker on several transports, were measured by hand.
+> **Tested by:** `testNatsModeWarnsOnceThatSymfonysRetryStrategyIsOn`, `testAckNaksADeliveryWhoseRetryCopyNatsModeLeftOut`, `testSettlingAFailedDeliveryChecksTheConnectionFirst`, `testSetupAsksForTheConsumerAgainWhileTheClusterIsTemporarilyUnavailable`, `testTheAckOfAHandledMessageReachesTheServerOnTheRecoveredConnectionWithNoCheckFirst`, `testSymfonysRetryCopyAfterTheServerClosedTheConnectionDuringTheHandlerGoesOutOnTheRecoveredConnection`, `testBuildWithResendOnReconnectPropagatesToNatsOptions`, the examples `nats-retry.php`, `handler-failing-during-failover.php` and `handler-succeeding-during-failover.php`, `testBuildRejectsAnNkeyWithoutASigner`, `testBuildRejectsAJwtWithoutASigner`, `testBuildRejectsAMaxReconnectAttemptsThatDoesNotSurviveTheCastToAnInt`, `testBuildRejectsAMaxReconnectAttemptsInTheDsnThatDoesNotSurviveTheCastToAnInt`, `testBuildPassesALargeMaxReconnectAttemptsToTheClient`, `testACredentialTypedAfterASecondQuestionMarkOrASemicolonIsRefusedWithoutRepeatingIt`, `testAValueThatOnlyLooksLikeACredentialInAQueryIsAccepted`, Behat scenario `Credentials that need or exclude a signer are refused when the transport is built, on every command` (`messenger:setup-transports`, `messenger:stats` and a worker on that transport alone). `messenger:stats` naming a transport, and a worker on several transports, were measured by hand.
 
 ### Upgrading from 5.8.0
 
@@ -171,14 +177,16 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   installs. Its `diagnoseNoResponders()` tells a pull's 503 from a server that is going away apart from a missing
   consumer, and its JetStream API calls report a request nothing answers as `JetStreamException` code 503.
 - **A pull that gets 503 costs one round trip more:** the client asks for the consumer
-  (`$JS.API.CONSUMER.INFO.<stream>.<consumer>`), so that a pull in the last moments of a graceful stop of the server,
-  or during lame duck mode, which gets that 503 for a consumer the server has already stopped, is an empty batch
-  instead of the end of the worker (#106, see [Note on a server that stops](#provisioning-the-stream--consumer)). A
+  (`$JS.API.CONSUMER.INFO.<stream>.<consumer>`), so that a pull in the last moments of a graceful stop of a server
+  released before nats-server 2.14.10 and 2.15.3, or during lame duck mode on such a server, which gets that 503 for a
+  consumer the server has already stopped, is an empty batch instead of the end of the worker (#106, see
+  [Note on a server that stops](#provisioning-the-stream--consumer)). Those two releases close the client connections
+  first and give no 503 from a stop. A
   missing consumer still ends a worker without `auto_setup`, as before. For a user allowed to pull but not to ask for
   consumer info, it ends it only after `request_timeout`, as the server leaves the question unanswered; allow that
   subject to have it at once.
 
-> **Tested by:** `testA503KeepsItsReadingWhenTheServerAnswers`, `testA503KeepsItsReadingWhenNothingAnswersOnAConnectionThatStays`, `testWithTheRealClientA503FromAServerThatAnswersTheQuestionPropagates`, `testWithTheRealClientA503WhoseQuestionGoesUnansweredOnAConnectionThatStaysPropagates`
+> **Tested by:** `testA503KeepsItsReadingWhenTheServerAnswers`, `testA503KeepsItsReadingWhenNothingAnswersTwiceOnAConnectionThatStays`, `testWithTheRealClientA503FromAServerThatAnswersTheQuestionPropagates`, `testWithTheRealClientA503WhoseQuestionGoesUnansweredOnAConnectionThatStaysPropagates`
 
 ### Upgrading from 5.8.1
 
@@ -218,9 +226,11 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   as Symfony's own transports hand it on. In symfony mode Symfony's retry strategy and failure transport now see it, so
   a failure transport receives a copy of it; in nats mode it is TERMed. Before 8.1 nothing changes.
 - **Only a `MessageDecodingFailedException` of the serializer is a decode failure.** Any other exception propagates
-  and leaves the message for redelivery, where 5.9.x TERMed it. A custom serializer should throw a
-  `MessageDecodingFailedException` for a payload it cannot decode; `AbstractEnveloperSerializer` does so for every
-  failure of its decoder (see [Creating Custom Serializers](#creating-custom-serializers)).
+  and leaves the message for redelivery, where 5.9.x TERMed it; through FrameworkBundle, Messenger 8.1 and later
+  turn that exception into one too, whenever a message type requires a signature (see
+  ["What `decode()` must throw"](#creating-custom-serializers) under Creating Custom Serializers). A custom
+  serializer should throw a `MessageDecodingFailedException` for a payload it cannot decode;
+  `AbstractEnveloperSerializer` does so for every failure of its decoder.
 - **Nats mode TERMs a failure Symfony marks as unrecoverable,** which ran on every delivery `max_deliver` allowed.
 - **New warnings,** through the transport's logger: a retry published without its delay, and at setup a nats-mode
   stream from which NATS deletes a message stopped at `max_deliver` (see [Logging](#logging)). A log alert on warnings
@@ -236,8 +246,10 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   decoded, and it was TERMed without its handler running. A warning of the decoder itself is still a decode failure
   (see [Creating Custom Serializers](#creating-custom-serializers)).
 - **An exception the application's error handler throws for such an error propagates from the transport,** with the
-  message left for redelivery after `ack_wait`, as for any exception of a serializer other than a decode failure.
-  Symfony's error handler throws a warning or notice that is not suppressed as an `ErrorException` in debug mode.
+  message left for redelivery after `ack_wait`, as for any exception of a serializer other than a decode failure
+  (see ["What `decode()` must throw"](#creating-custom-serializers) under Creating Custom Serializers for what that
+  costs, and how Messenger 8.1 and later narrow it through FrameworkBundle). Symfony's error handler throws a
+  warning or notice that is not suppressed as an `ErrorException` in debug mode.
 - **Client 2.30.1 or later.** The transport requires `idct/php-nats-jetstream-client` `^2.30.1`, which
   `composer update` installs (#131). With `reconnect: true` and a user allowed to pull but not to ask for consumer
   info, a pull's 503 from a server going away was an empty batch only once the client's reconnect was over: client
@@ -246,6 +258,130 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   reconnecting.
 
 > **Tested by:** `decode_OfAMessageWhoseRestoreRaisesAnError_DecodesAndPassesTheErrorOn`, `testAMessageWhoseWakeupRaisesASuppressedWarningIsHandledAndAcknowledgedOnce`, `testAnExceptionOfTheApplicationsErrorHandlerPropagatesFromGetWithTheMessageUnsettled`, the Behat scenarios `A message whose __wakeup raises a suppressed warning is handled and acknowledged in nats mode` and `A message whose __wakeup raises a suppressed warning is handled and acknowledged in symfony mode`; `testWithTheRealClientAndReconnectARefusedQuestionOnAServerGoingAwayIsAnEmptyBatchWhileTheNextDialIsHeld`, `testWithTheRealClientARefusedQuestionOnAConnectionThatStaysReachesItsDeadlineAndThe503Propagates`.
+
+### Upgrading from 5.10.1
+
+- **Nats mode with several handlers goes by every handler's failure, in either order** (#125): a mix of an
+  unrecoverable failure and an ordinary one is NAKed, whichever handler ran first, and the delivery is TERMed only
+  once every handler that failed has failed for good. An application without the bundle, or a worker built by
+  hand, registers `AddUnrecoverableFailureStampListener` itself (see
+  [Retry Handler Behavior](#retry-handler-behavior)). With the bundle there is nothing to do.
+- **`setup()` keeps the metadata and the description of a durable consumer that exists** (#145): up to 5.10.1
+  every `setup()` cleared both fields; there is nothing to do (see
+  [Note on the consumer's metadata and description](#provisioning-the-stream--consumer)).
+- **`get()` declares Messenger's fetch size** (#150): a parameter in a comment, as `ReceiverInterface` declares
+  it until Symfony 9, so Symfony's `DebugClassLoader` (the dev environment) no longer reports that `get()` will
+  require it. The fetch size (`--fetch-size`, and `--concurrency` on Messenger 8.2) was never read and still is
+  not: `batching` decides a pull's size (see [Batching Explained](#batching-explained)); there is nothing to do.
+- **`nonce_signer` is new** (#105): an NKey or JWT login can take its signature from a service of the application, so
+  the seed stays out of PHP (see [External Signer](#external-signer-nonce_signer)). Without the option nothing
+  changes; an entry of your own for `NatsTransportFactory` needs its new argument `$nonceSigners` only for it.
+- **`jwt` or `nkey` without a signer is refused in other words:** "The jwt option needs a signer, from nkey_seed or
+  nonce_signer" and "The nkey option needs a signer, from nkey_seed or nonce_signer", where they said "needs nkey_seed".
+  A log alert or a test that matches the old words needs the new ones.
+- **The bundle autoconfigures the client's `IDCT\NATS\Auth\NonceSignerInterface`** with the tag
+  `idct_nats_messenger.nonce_signer`. An application that autoconfigures the interface itself, in its kernel's
+  `build()`, keeps its own tag, and its signers get the bundle's as well. Another bundle that autoconfigures the
+  interface in its extension makes the container fail to build, as Symfony refuses to merge the autoconfiguration of
+  one interface twice: `"IDCT\NATS\Auth\NonceSignerInterface" has already been autoconfigured and merge() does not
+  support merging autoconfiguration for the same class/interface.` Until that bundle does it in its `build()`, leave
+  this bundle out and register the factory yourself (see [Installation](#installation)).
+- **`composer.json` requires `psr/container`** (`^1.1 || ^2.0`), which an application with Symfony's
+  DependencyInjection has installed already.
+- **A positive `nak_delay` with `retry_handler: symfony` now logs a warning once per worker and at
+  `messenger:setup-transports`** (#117): the option only applies to nats mode's NAKs, and in symfony mode the
+  transport TERMs a failed message while Symfony's own retry strategy times the retry, so it had no effect there.
+  Nothing else changes: remove `nak_delay`, or use `retry_handler: nats`.
+- **`jetstream_domain` and `jetstream_api_prefix` are new** (#173): a transport on a leaf node without JetStream of its
+  own uses the JetStream of its hub, and one in an account that imports another account's JetStream API uses that one
+  (see [JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes)). Without them nothing changes.
+- **Client 2.34.0 or later.** The transport requires `idct/php-nats-jetstream-client` `^2.34.0`, which
+  `composer update` installs: 2.34.0 is the first release whose JetStream context takes a domain or an API prefix.
+
+> **Tested by:** `testNatsModeSettlesAFailureOfTwoHandlersByEveryExceptionThroughTheWorker`, `theListenerOfHandlerFailuresIsRegisteredOnceAfterSymfonysCopies`, the Behat scenario `With two handlers, a mix of an unrecoverable failure and an ordinary one is NAKed in either order, and TERMed once the unrecoverable one is left` (`nats_nak.feature`), the example `nats-retry-several-handlers.php`, `testSetupSendsTheLiveConsumerMetadataBackWithTheServersEntries`, `testSetupSendsTheLiveConsumerDescriptionBack`, the Behat scenario `Setup again keeps the consumer metadata and the consumer description another client wrote` (`nats_consumer.feature`), `testGetsFetchSizeParameterSilencesSymfonysDebugClassLoaderDeprecation`, `testGetDeclaresNoRealParameterSoASubclassThatOverridesItStillLoads`; `testBuildPassesTheNonceSignerServiceAndTheConfiguredNkeyToTheClient`, `anAutoconfiguredNonceSignerServiceReachesTheClient`, `theServiceEntriesUsedBeforeTheBundleKeepWorking`, `anApplicationsOwnFactoryEntryWithoutTheNonceSignersRefusesATransportThatNamesOne`, `theReadmesFactoryEntryWithNonceSignersGivesTheClientTheService`, `testBuildRejectsAnNkeyWithoutASigner`, `testBuildRejectsAJwtWithoutASigner`, `anApplicationThatAutoconfiguresTheNonceSignerInterfaceItselfKeepsItsTagAndGetsTheBundles`, `anotherBundlesExtensionThatAutoconfiguresTheNonceSignerInterfaceIsRefusedWhenTheContainerIsBuilt`; `testGetWarnsOnceAboutANakDelayThatHasNoEffect`, `testSetupAloneWarnsOnceAboutANakDelayThatHasNoEffect`, `testSendNeverWarnsAboutANakDelayThatHasNoEffect`, `testNoNakDelayWarningFromGetSetupOrSend`, `testNakDelayWarningGoesNowhereWithoutALoggerAndGetSetupAndSendStillRun`; `testBuildAcceptsAJetStreamDomainOrApiPrefixFromTheOptionsAndTheDsnQuery`, `testBuildRefusesAJetStreamDomainOrApiPrefixTheClientWouldRefuse`, `testTheContextOfARealConnectHasTheApiPrefixOfTheDomainOrThePrefix`, `testSetupGetAndTheMessageCountSendTheirRequestsUnderTheDomainOrThePrefix`, the Behat feature `nats_leaf_node.feature`, the example `leaf-node.php`.
+
+### Upgrading from 5.11.0
+
+- **A worker whose user may not pull now stops with an error naming the subject to grant** (#130). `get()` throws
+  Symfony's `TransportException`, `Cannot pull from NATS stream "<stream>", consumer "<consumer>". Grant the worker
+  permission to publish to "$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>".`, so `messenger:consume` exits nonzero,
+  where up to 5.11.0 each refused pull ended as an empty one: the worker idled without an error, a time limit ended
+  it with 0, and the messages waited. A worker that may pull sees no change; one that may not needs that grant (see
+  [Permissions a Worker Needs](#permissions-a-worker-needs), which also names the refusals the client does not see).
+- **With `retry_via: nak`, a read of the consumer that fails on the connection or gets no answer within
+  `request_timeout` no longer stops the worker** (#127): the value read before, or the `max_deliver` option, decides
+  that retry with one warning, as for a JetStream error, and the next retry asks again. Up to 5.11.0 the read's
+  exception left the send of the retry and stopped `messenger:consume`, which lost the last delivery `max_deliver`
+  allows. An alert that watches for a stopped worker sees that warning instead; there is nothing else to do (see
+  [Retrying through a NAK](#retrying-through-a-nak-retry_via-nak)).
+- **Client 2.36.1 or later.** The transport requires `idct/php-nats-jetstream-client` `^2.36.1`, which
+  `composer update` installs: 2.36.1 is the first release that fails a pull refused for lack of permission instead of
+  ending it as an empty one.
+
+> **Tested by:** `testPullRefusedForLackOfPermissionFailsWithATransportExceptionAndLeavesTheUsualIdleCheck`, `testAutoSetupPullRefusedForLackOfPermissionFailsWithATransportException`, the Behat scenario `A worker whose user may not pull stops with the permission it needs` (`nats_pull_permission.feature`), the example `refused-pull.php`; `testAConsumerReadThatFailsOnTheConnectionOrTimesOutLeavesTheOptionForThisRetryAndIsAskedAgain`, `testAConsumerReadThatFailsOnTheConnectionOrTimesOutLaterLeavesTheValueReadBefore`, `testAConsumerReadThatFailsOtherwisePropagatesFromTheSendOfTheRetry`, the Behat feature `nats_retry_via_consumer_info.feature`, the example `retry-via-nak-consumer-info.php`.
+
+### Upgrading from 5.11.1
+
+- **`inbox_prefix` is new** (#195): the prefix of every inbox the transport's client subscribes to, so that a worker's
+  user can be granted `<prefix>.>` instead of `_INBOX.>` (see
+  [A User Limited to Its Own Inbox Prefix](#a-user-limited-to-its-own-inbox-prefix)). Without it nothing changes.
+- **Client 2.39.1 or later.** The transport requires `idct/php-nats-jetstream-client` `^2.39.1`, which
+  `composer update` installs: 2.39.1 is the first release whose pull inbox follows the inbox prefix.
+
+> **Tested by:** `testTheBuilderHandsThePrefixToTheClient`, `testTheBuilderRefusesAPrefixThatIsNotASubjectOfNonEmptyTokens`, `testEveryInboxOfTheTransportIsUnderThePrefix`, the Behat feature `nats_inbox_prefix.feature`, the example `inbox-prefix.php`.
+
+### Upgrading from 5.12.0
+
+- **With `jetstream_domain` or `jetstream_api_prefix`, the warning about a consumer the user may not read names the
+  subject to grant** (#194). With `retry_via: nak`, a worker whose user may not ask for consumer info logs a warning
+  that ends with `Let this user ask for consumer info (<subject>).` The subject is now the one the server refused:
+  `$JS.<domain>.API.CONSUMER.INFO.<stream>.<consumer>` with `jetstream_domain`, and
+  `<prefix>.CONSUMER.INFO.<stream>.<consumer>` with `jetstream_api_prefix`. Up to 5.12.0 it was
+  `$JS.API.CONSUMER.INFO.<stream>.<consumer>` with either option, a subject the transport does not use then. Without
+  either option the warning is unchanged. A log alert that matches the old subject needs the new one; the grants are
+  in [Permissions a Worker Needs](#permissions-a-worker-needs).
+
+> **Tested by:** `testTheUnreadableConsumerWarningNamesTheSubjectJetstreamDomainOrApiPrefixQualifies`, the Behat feature `nats_retry_via_consumer_info.feature` and the example `retry-via-nak-consumer-info.php` (the warning without either option).
+
+### Upgrading from 5.12.1
+
+- **A change of the leader of a worker's consumer no longer ends the worker** (#201). In a cluster a pull gets 503
+  while its consumer's leader changes, after a crash of the server that led it or a stop of it on nats-server 2.15.3,
+  and the question the transport then asks about the consumer goes unanswered. Up to 5.12.1 the 503 propagated after
+  `request_timeout` and `messenger:consume` stopped, with `reconnect: true` too. Now the transport asks once more, and
+  a consumer that question finds makes that `get()` an empty one, of up to `request_timeout`. Nothing to change in
+  the configuration; a supervisor that restarted such workers restarts fewer.
+- **A worker whose user may pull but not ask for consumer info stops on a missing consumer after twice
+  `request_timeout`** (#201, #131), where it stopped after `request_timeout`: the server refuses the question at once,
+  the client watches the connection until `request_timeout`, and the transport now asks once more. With the grant of
+  `$JS.API.CONSUMER.INFO.<stream>.<consumer>` the server answers at once (see
+  [Permissions a Worker Needs](#permissions-a-worker-needs)).
+
+> **Tested by:** `testA503WhoseQuestionFindsTheConsumerIsAnEmptyBatch`, `testA503OfThePullAfterProvisioningAgainWhoseQuestionFindsTheConsumerIsAnEmptyBatch`, `testA503KeepsItsReadingWhenTheQuestionAskedAgainIsAnsweredWithoutTheConsumer`, `testA503KeepsItsReadingWhenNothingAnswersTwiceOnAConnectionThatStays`, `testWithTheRealClientA503WhoseQuestionAskedAgainFindsTheConsumerIsAnEmptyBatch`, `testWithTheRealClientARefusedQuestionOnAConnectionThatStaysReachesItsDeadlineAndThe503Propagates`.
+
+### Upgrading from 5.12.2
+
+- **`scheduled_messages` follows the JetStream the transport uses** (#193). `setup()` and the send of a delayed
+  message ask that JetStream for its API level, once per connection and under `jetstream_domain` or
+  `jetstream_api_prefix` when one is set, where up to 5.12.2 they read the release of the server they are connected
+  to. On a leaf node before 2.12 in front of a hub of 2.12 or later, `messenger:setup-transports` and delayed
+  messages now work, where they were refused. On a leaf node of 2.12 or later in front of an older hub, both are now
+  refused before the setup writes anything: up to 5.12.2 the setup failed only after it had written the stream
+  without message schedules, and every delayed message sent afterwards was stored on the hub and never delivered.
+  Without a leaf node nothing changes (see [Delayed / Scheduled Messages](#delayed--scheduled-messages)).
+- **With `scheduled_messages`, the transport's user publishes to `$JS.API.INFO`**, or to `$JS.<domain>.API.INFO`
+  with `jetstream_domain` (see [Permissions a Worker Needs](#permissions-a-worker-needs)). A user without that
+  permission gets the version check of 5.12.2, and the client logs one error line for the refused request on each
+  connection.
+- **The refusals say what decided after their first words.** `The 'scheduled_messages' option requires NATS Server
+  >= 2.12, but the JetStream of this account reports API level 1, and message schedules need API level 2.`, or
+  `reports no API level` for a server before 2.11, and for a level that could not be read the connected server's
+  version and the client's reason. The refusal of a delayed send ends with `The delayed message was not sent: a
+  JetStream without message schedules would store it and never deliver it.`, where it said "this server would store
+  it". A log alert that matches `The 'scheduled_messages' option requires NATS Server >= 2.12` or `The delayed
+  message was not sent` still matches.
+
+> **Tested by:** `testSetupAndADelayedSendGoOnWhenTheJetStreamHasSchedulesThoughTheConnectedServerIsOlder`, `testSetupAndADelayedSendAreRefusedWhenTheJetStreamHasNoSchedules`, `testTheApiLevelIsReadOncePerConnection`, `testARefusedReadOfTheLevelIsForgottenWithItsConnection`, `testARefusedReadOfTheLevelLeavesItToTheVersionOfAnOlderServer`, `testARefusedReadOfTheLevelLeavesItToTheVersionOfANewerServer`, `testALevelReadThatGetsNoAnswerLeavesThisCallToTheVersionAndIsAskedAgain`, `testALevelReadThatFailsOtherwisePropagates`, `testScheduledMessagesAskForTheApiLevelUnderTheDomainOrThePrefix`, the Behat scenario `A transport with scheduled messages on a leaf node older than 2.12 sets up and its delayed messages arrive through the hub` (`nats_leaf_node.feature`), the example `delayed-messages.php`.
 
 ### Logging
 
@@ -266,12 +402,17 @@ The transport writes lines of its own to the same logger, each warning once per 
 - a warning from `setup()` in nats mode on a stream from which NATS deletes a message that reached
   `max_deliver`, though not from the setup `auto_setup` runs for a send, which a PHP-FPM process runs once per
   request; and with `scheduled_messages` a warning when the stream and its consumers could not be read;
+- a warning when a positive `nak_delay` has no effect, with `retry_handler: symfony`, where the transport TERMs a
+  failed message and Symfony's own retry strategy times the retry (#117); from `get()` and from `setup()` run
+  directly (`messenger:setup-transports`), not from the setup a send's `auto_setup` runs, for the same reason as
+  above (see [Retry Handler Behavior](#retry-handler-behavior));
 
 With the bundle, the application's `logger` service is handed to the factory, tagged for Monolog's
 `messenger` channel, so the client's lines land next to the worker's. Without that service, or without the
 bundle, the client gets no logger, as before 5.7.0. To wire one yourself, give it to the factory, which hands
 it to every transport it creates, or to a transport constructed directly, as the fourth constructor
-argument: `new NatsTransport($dsn, $options, $serializer, $logger)`.
+argument: `new NatsTransport($dsn, $options, $serializer, $logger)`. The fifth is the services `nonce_signer` can
+name (see [External Signer](#external-signer-nonce_signer)).
 
 ```yaml
 # config/services.yaml (without the bundle, with a logger)
@@ -281,7 +422,9 @@ services:
         tags: [messenger.transport_factory]
 ```
 
-> **Tested by:** `testBuildPassesTheLoggerToTheClientAndNoneByDefault`, `createTransport_HandsTheFactorysLoggerToTheClient`, `theBundleHandsTheApplicationsLoggerToTheFactory`, `theFactoryIsTaggedForMonologsMessengerChannel`, `testAReconnectThatGivesUpWithABufferedAcknowledgementIsReportedToTheLoggerAndTheNextOperationFails`, `testNatsModeWarnsOnceThatSymfonysRetryStrategyIsOn`, the examples `reconnect.php` and `cluster-failover.php`
+With signers as well, name the arguments, as the entry in [External Signer](#external-signer-nonce_signer) does.
+
+> **Tested by:** `testBuildPassesTheLoggerToTheClientAndNoneByDefault`, `createTransport_HandsTheFactorysLoggerToTheClient`, `theBundleHandsTheApplicationsLoggerToTheFactory`, `theFactoryIsTaggedForMonologsMessengerChannel`, `testAReconnectThatGivesUpWithABufferedAcknowledgementIsReportedToTheLoggerAndTheNextOperationFails`, `testNatsModeWarnsOnceThatSymfonysRetryStrategyIsOn`, `testGetWarnsOnceAboutANakDelayThatHasNoEffect`, `testSetupAloneWarnsOnceAboutANakDelayThatHasNoEffect`, `testSendNeverWarnsAboutANakDelayThatHasNoEffect`, `testNoNakDelayWarningFromGetSetupOrSend`, `testNakDelayWarningGoesNowhereWithoutALoggerAndGetSetupAndSendStillRun`, `testASendThatIsNoRetryLeavesTheDelayWarningForTheFirstRetry`, `testAConsumerUnreadableForTwoReasonsIsLoggedOnce`, `testAConsumersLimitThatChangesIsLoggedOnce`, the examples `reconnect.php` and `cluster-failover.php`
 
 ### Development Setup
 
@@ -404,6 +547,49 @@ class MyCustomSerializer extends AbstractEnveloperSerializer
 
 > **Tested by:** `readmeCustomSerializerExample_EncodeDecode_RoundTrips`, `readmeCustomSerializerExample_DecodeInvalidBody_ThrowsException` - the exact code above is compiled and exercised via `ReadmeExampleSerializer` in the unit tests.
 
+**What `decode()` must throw.** What decides is the serializer the transport gets, not only what `decode()` throws.
+Through FrameworkBundle, Symfony Messenger 8.1 and later put a `SigningSerializer` around every transport
+serializer whenever a message type requires a signature, as Symfony's own handlers of `RedispatchMessage`,
+`RunCommandMessage` and `RunProcessMessage` do
+([wiring in `MessengerBundle`](https://github.com/symfony/messenger/blob/v8.2.0/MessengerBundle.php#L677-L682),
+removed only when no message type requires one
+([`MessengerPass`](https://github.com/symfony/messenger/blob/v8.2.0/DependencyInjection/MessengerPass.php#L263-L271));
+on 8.1.12 [`MessengerPass`](https://github.com/symfony/messenger/blob/v8.1.12/DependencyInjection/MessengerPass.php#L200-L211)
+decorates every transport serializer). That wrapper turns any exception of `decode()` into a
+`MessageDecodingFailedException`
+([thrown from 8.1.11 on](https://github.com/symfony/messenger/blob/v8.1.11/Transport/Serialization/SigningSerializer.php#L129-L131),
+[returned as the decoding failure before that, by reading](https://github.com/symfony/messenger/blob/v8.1.9/Transport/Serialization/SigningSerializer.php#L127-L128),
+for 8.1.0 to 8.1.10, neither measured here), so the serializer it wraps never meets any other exception: the
+message is one that cannot be decoded (see
+[what makes a message one that cannot be decoded](#retry-handler-behavior) below), and the worker runs on. A fault
+that passes (a schema registry or a key service that is away) costs the message unless a failure transport keeps
+it, measured without one on Messenger 8.1.12 and 8.2.0.
+
+Before Symfony Messenger 8.1
+([which only catches a signature failure](https://github.com/symfony/messenger/blob/v7.4.24/Transport/Serialization/SigningSerializer.php#L109-L111)),
+and for a transport built without the bundle, as `serializer-exception.php` builds it, what `decode()` throws
+decides: a `MessageDecodingFailedException` makes it one that cannot be decoded; any other exception leaves `get()`
+as it is thrown. With any other exception, nothing settles the message: `messenger:consume` stops with the
+exception, NATS delivers the message again after `ack_wait` to whichever worker pulls next, and that worker stops
+too, for ever without `max_deliver`. From Symfony Messenger 8.1.12 on, with `batching` above 1 and no bundle
+wrapper in the way, the other messages of that pull are not handled either and come back too. Messenger 8.2's
+`cooldown_strategy` does not catch it either way, since it takes only a `TransportException` of `get()`.
+
+On every release, throw a `MessageDecodingFailedException` for a payload the serializer cannot read: this is what
+Symfony's Doctrine, Redis and AMQP transports do with their own decoders, and it lets a fault that passes leave a
+good message for later. A serializer that extends `AbstractEnveloperSerializer` gets a `MessageDecodingFailedException`
+for every exception `deserialize()` throws, with that exception as its previous one, so a fault that passes is a decode
+failure there too, as it is in Symfony's own serializers. A serializer that has to tell the two apart implements
+Symfony's `SerializerInterface` itself: it throws a `MessageDecodingFailedException` for a payload it cannot read,
+and lets an exception about its own services through. `max_deliver` bounds the redeliveries: after that many
+deliveries NATS stops delivering the message and publishes
+`$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.<stream>.<consumer>`, whose payload names the stream sequence
+(`stream_seq`) and the deliveries. Whether the message stays in the stream depends on the stream (see
+[what the stream keeps after `max_deliver`](#retry-handler-behavior) below). With `retry_via: nak`, keep
+`max_deliver` above `max_retries + 1` (see [`retry_via: nak`'s own `max_deliver`](#retry-handler-behavior) below).
+
+> **Tested by:** `testAnErrorOfTheSerializerOtherThanADecodingFailurePropagatesWithTheMessageUnsettled`, `testTheWorkerReadingTheWholePullFirstLeavesNoMessageHandledWhenTheSecondsDecodeFails`, `decode_WhoseDeserializeThrows_ThrowsMessageDecodingFailedWithTheCause`, the Behat scenarios `An exception of the serializer other than a decoding failure is handled as this Symfony Messenger release handles it` and `An exception of the serializer other than a decoding failure is handled as this Symfony Messenger release handles it, with max_deliver: 1` (`nats_term.feature`), the example `serializer-exception.php`.
+
 **Which warnings make a message one that cannot be decoded.** `decode()` turns into a `MessageDecodingFailedException`
 an exception `deserialize()` throws, and a warning or notice the decoder raises itself, whatever the application's
 error handler does with warnings: one the outermost `igbinary_unserialize()` or `unserialize()` call raises (igbinary
@@ -420,8 +606,10 @@ that is an object of its own, which `deserialize()` calls, counts as the applica
 PHP gives the error handler there was back without the error levels it was set for, so it is called for every level: a
 handler set with `set_error_handler($handler, E_WARNING)` is called for an `E_USER_NOTICE` too, and should check the
 type it gets. An exception it throws propagates from `decode()` as it is, not as a decode failure, so the transport
-leaves the message for redelivery after `ack_wait`, as for any other exception of a serializer, and the worker stops.
-Symfony's error handler throws a warning or notice that is not suppressed as an `ErrorException` in debug mode.
+leaves the message for redelivery after `ack_wait`, as for any other exception of a serializer, and the worker stops
+(see ["What `decode()` must throw"](#creating-custom-serializers) above for what that costs, and how Messenger 8.1
+and later narrow it through FrameworkBundle). Symfony's error handler throws a warning or notice that is not
+suppressed as an `ErrorException` in debug mode.
 
 > **Tested by:** `readmeCustomSerializerExample_OfAMessageWhoseRestoreRaisesAnError_DecodesAndPassesTheErrorOn`, `readmeCustomSerializerExample_OfAMessageWhoseClassAnAutoloaderLoadsWithAWarning_DecodesAndPassesTheWarningOn`, `decode_OfAPayloadWithATrailingByte_ThrowsMessageDecodingFailedWhereverUnserializeIsCalled`, `decode_OfAPayloadCutShort_ThrowsMessageDecodingFailedWhereverUnserializeIsCalled`, `decode_OfAMessageWhoseClassAClosureOfDeserializeLoads_DecodesAndPassesTheWarningOn`, `decode_WhoseInheritedDeserializeRaisesANotice_ThrowsMessageDecodingFailed`, `decode_WhoseCodecHelperRaisesAWarningItself_PassesItOnAndDecodes`, `decode_WhoseErrorHandlerThereWasThrows_PropagatesItsExceptionAsItIs`, `decode_WhoseErrorHandlerThereWasLeavesTheErrorToPhp_DecodesAndPhpRecordsIt`, `decode_OfAPayloadIgbinaryCannotRead_ThrowsMessageDecodingFailedWithItsWarning`, `testAMessageWhoseWakeupRaisesASuppressedWarningIsHandledAndAcknowledgedOnce`, `testAnExceptionOfTheApplicationsErrorHandlerPropagatesFromGetWithTheMessageUnsettled`, the Behat scenarios `A message whose __wakeup raises a suppressed warning is handled and acknowledged in nats mode` and `A message whose __wakeup raises a suppressed warning is handled and acknowledged in symfony mode`.
 
@@ -485,19 +673,28 @@ the test server and print `OK` when what they show held:
 | `duplicate-protection.php` | `DeduplicationIdStamp` and `deduplicate: true`: a message sent again is stored once |
 | `nats-retry.php` | `retry_handler: nats` with Symfony's default retry strategy: NATS redelivers a message whose handler failed, and the transport warns that the strategy is on; a message that cannot be decoded is TERMed, and stops a worker only before Symfony Messenger 8.1; an unrecoverable failure runs once |
 | `nats-retry-several-handlers.php` | `retry_handler: nats` with two handlers of one message, one failing for good and the other once: the first delivery is NAKed in either order of the handlers, with `max_retries` 0 and 3, and the second is TERMed once the unrecoverable failure is left alone; two handlers failing for good are TERMed at once |
+| `serializer-exception.php` | a serializer whose `decode()` throws something other than a `MessageDecodingFailedException`: without `max_deliver`, two `get()` calls an `ack_wait` apart both throw it, with the delivery still pending acknowledgement; with `max_deliver: 2`, `get()` throws it twice and then returns nothing, with `MAX_DELIVERIES` published for the delivery and nothing pending |
 | `retry-via-nak.php` | `retry_via: nak`: Symfony's retry strategy decides, and NATS redelivers the failed message after a NAK with Symfony's delay; a message Symfony gives up on is TERMed, with one copy in the failure transport |
 | `retry-via-nak-edge-cases.php` | `retry_via: nak` at its edges: a delivery nobody settled, a message that cannot be decoded, the `reject()` of older Symfony Messenger releases, a message published with a retry count, what the builder refuses, and a consumer whose `max_deliver` the option does not say |
 | `retry-via-nak-past-max-deliver.php` | `retry_via: nak` with a low `max_deliver`: the retry of the last delivery it allows goes out as a copy, so Symfony's strategy runs to its end |
+| `retry-via-nak-consumer-info.php` | `retry_via: nak` with a consumer that cannot be read: a read of its `max_deliver` that gets no answer, or that the server refuses, leaves the option to decide with one warning, and the worker carries on, a batch included |
 | `retry-via-nak-server-behaviour.php` | what the server does with a NAK retry it holds: a delay too long for it, a retry longer than `stream_max_age`, and a consumer with a `backoff` |
 | `retry-via-nak-across-a-restart.php` | a NAK retry that waits while the server restarts is still redelivered, once |
 | `retry-via-copy-or-nak.php` | the same failure under `retry_via: copy` and `nak`: a second consumer on the subject, `max_ack_pending: 1`, and a 0.3 s retry |
+| `retry-via-copy.php` | `retry_via: copy`, the default: a message that keeps failing is retried through copies that run at once, then TERMed with one failure copy; one given up on without a failure transport stays on a limits stream and leaves a work-queue or interest one; an unrecoverable failure runs once; a recoverable one is retried past `max_retries`; a message that cannot be decoded |
+| `nats-retry-backoff.php` | `retry_handler: nats` with a `backoff`: it spaces out the NAKs that carry `nak_delay` and the deliveries nobody settled, and not a plain NAK |
 | `delayed-messages.php` | `scheduled_messages`: a delayed message arrives when its time has come, on NATS 2.12 and later; an older server is refused, at `setup()` and at the send, and so is an interest stream nothing has interest in the delayed subjects of |
 | `request-timeout.php` | `request_timeout`, and sending again, with the same deduplication id, a message whose send timed out |
 | `keepalive.php` | `keepalive()` from a SIGALRM handler, as `messenger:consume --keepalive` calls it |
 | `connection-checks.php` | `ping_after_idle`, and a new dial once the connection is gone |
 | `jwt-login.php` | `jwt` with `nkey_seed`: a user of a server in operator mode logs in; its JWT with another user's seed and an expired JWT are refused by the server, and the JWT alone when the transport is built |
+| `creds-login.php` | `creds_file`: a user logs in from its `.creds` file, then as another user once that user's file replaced it, and is refused by the server once an expired user's file is in its place; `creds_file` next to a `jwt` and a missing file are refused when the transport is built |
 | `nkey-login.php` | `nkey_seed`: a user the server knows by its public key logs in; a seed it does not know is refused by the server, and the public key alone or a seed next to a password when the transport is built |
+| `external-signer.php` | `nonce_signer` with `nkey`: a signer that asks another process, which holds the seed, logs in; a signing process with another user's seed is refused by the server, and a signer with neither `nkey` nor `jwt` or next to a seed when the transport is built |
 | `token-login.php` | `token`: a client logs in with the server's token, and a wrong one is refused |
+| `refused-pull.php` | a worker whose user may not pull: `get()` fails at once with the `TransportException` naming the subject to grant, and a worker that may pull then receives the waiting message |
+| `inbox-prefix.php` | `inbox_prefix`: a user who may subscribe only under its own prefix counts, receives and acknowledges with the option; without it `send()` and `setup()` fail naming `_INBOX.>`, a pull fails on `_INBOX.JS.FETCH.<id>`, and the count reads 0 |
+| `leaf-node.php` | `jetstream_domain`: a transport on a leaf node without JetStream sets up, sends, counts, receives and acknowledges through the hub's JetStream, and without the option `setup()` meets no JetStream responder |
 | `reconnect.php` | `reconnect: true`: a worker polls through a restart of its server, and `auto_setup` recreates the memory stream the restart lost |
 | `cluster-failover.php` | `reconnect: true` on a cluster: a worker carries on through another server when the one it is connected to stops |
 | `handler-failing-during-failover.php` | both retry modes on a cluster: a handler fails while the worker's server stops, and the worker carries on through another server; the message comes back at once as Symfony's retry copy, or `nak_delay` later in nats mode |
@@ -506,7 +703,8 @@ the test server and print `OK` when what they show held:
 | `stream-placement.php` | `stream_placement_tags` and `stream_placement_cluster` on a cluster, and staging a move with a replica change |
 | `stream-metadata.php` | `stream_metadata`: entries set in a stream's metadata next to the ones another tool wrote, and one removed, on the test server and on a cluster |
 
-`composer nats:start` runs a three-server JetStream cluster for the last six next to the single test servers;
+`composer nats:start` runs a three-server JetStream cluster, next to the single test servers, for the examples
+whose row says "on a cluster";
 [`examples/README.md`](examples/README.md#the-test-cluster) describes it, and
 [Using a NATS Cluster](#using-a-nats-cluster) what they mean for an application.
 
@@ -583,6 +781,14 @@ framework:
                                             # a DeduplicationIdStamp) whose server went away before it
                                             # answered goes out again on the recovered connection
                                             # (default: false; see Automatic Reconnect)
+          jetstream_domain: null            # The hub's JetStream domain, for a transport on a leaf node
+                                            # without JetStream of its own (null = this account's JetStream)
+          jetstream_api_prefix: null        # The prefix of another account's imported JetStream API, such as
+                                            # 'JS.from-a.API'; not with jetstream_domain (see "JetStream
+                                            # Domains and Leaf Nodes")
+          inbox_prefix: null                # The prefix of the client's inboxes, for a user who may subscribe
+                                            # only under its own, such as 'worker-a' (null = _INBOX; see
+                                            # "Permissions a Worker Needs")
 
           # Consumer Flow Control & Lifecycle
           max_ack_pending: 1000             # Max delivered-but-unacked messages outstanding
@@ -669,7 +875,9 @@ framework:
           # NATS-native Redelivery Tuning (mainly relevant with retry_handler: nats)
           nak_delay: 0                      # Seconds to wait before NATS redelivers a NAK'd
                                             # message (default: 0 = immediate). Use to back off
-                                            # instead of hot-looping a failing message.
+                                            # instead of hot-looping a failing message. Only with
+                                            # retry_handler: nats; with retry_handler: symfony it
+                                            # has no effect, and a positive value logs a warning.
           ack_wait: null                    # Seconds JetStream waits for an ACK before redelivering
                                             # (default: null = server default, ~30s). Raise it for
                                             # slow handlers to avoid premature redelivery.
@@ -716,9 +924,13 @@ framework:
           token: null                       # NATS token authentication
           username: null                    # Overrides DSN username if provided
           password: null                    # Overrides DSN password if provided
-          jwt: null                         # User JWT; needs nkey_seed, see NKey Authentication
-          nkey: null                        # Leave unset: the public key is derived from nkey_seed
+          jwt: null                         # User JWT; needs a signer: nkey_seed or nonce_signer
+          nkey: null                        # Leave unset next to nkey_seed: the public key is derived from it.
+                                            # Next to nonce_signer, the user's public key (U...)
           nkey_seed: null                   # NKey seed (SU...) that signs the server's nonce; see NKey Authentication
+          creds_file: null                  # Path of a user's .creds file, read on every connect; see JWT Users
+          nonce_signer: null                # Id of a service that signs the nonce, the seed kept elsewhere;
+                                            # see External Signer
 ```
 
 **An option the transport does not know is refused** (5.10.0), in the `options` and in the DSN query, with the
@@ -778,8 +990,9 @@ authorization {
   the login, as there is nothing to sign, though the password alone would have worked.
 - For a user the server knows by its NKey, the seed is all the transport needs: the public key it sends is derived from
   it, so leave the `nkey` option unset. It may repeat the derived key, but a different one is refused when the transport
-  is built, not on its first connect. So is `nkey` without a seed, which could never log in: the client needs a signer
-  for the nonce, and the seed is where the transport gets one.
+  is built, not on its first connect. So is `nkey` without a signer, which could never log in: the client needs one
+  for the nonce, and the transport gets it from the seed or from `nonce_signer` (see
+  [External Signer](#external-signer-nonce_signer)).
 - A seed needs a server that has NKey users or runs in operator mode, and in a cluster every server must list the user,
   as the client can fail over to any of them. A server with NKey users refuses a seed it does not list with a bare
   `Authorization Violation`. Any other server, a password, token or open one, sends no nonce, so the client refuses the
@@ -802,13 +1015,55 @@ authorization {
   A credential typed after a second `?` or a `;` in the query is refused when the transport is built, without repeating
   it, as it would be read as a part of the option before it: separate the options with `&`.
 
-> **Tested by:** `testBuildWithNkeySeedPassesASignerAndTheSeedsPublicKey`, `testBuildReadsTheNkeySeedFromTheDsnQuery`, `testWithoutTheSodiumExtensionASeedIsRefusedWhenTheTransportIsBuilt`, `testADisabledSodiumFunctionIsRefusedWhenTheTransportIsBuiltWithoutChainingTheError`, `testAFailureInsideSodiumIsRefusedWithoutSayingWhatASeedLooksLike`, `testBuildAcceptsAnNkeyThatIsTheSeedsPublicKey`, `testBuildRejectsAnNkeyThatIsNotTheSeedsPublicKey`, `testBuildRejectsAnNkeyWithoutASeed`, `testBuildRejectsASeedNextToAUsernamePasswordOrToken`, `testTheNkeyOptionIsNotDeprecated`, `testBuildRejectsAnInvalidNkeySeedWithoutRepeatingIt`, `testBuildSaysWhatASeedLooksLikeForAValueThatIsNotOne`, `testAMistypedSeedStaysOutOfTheFailure`, `testAContradictingNkeyLeavesTheSeedAndTheSignerOutOfTheFailure`, `testNoFrameOfAFailedBuildHoldsASecret`, `testNoFrameOfAFailedTransportCreationHoldsASecret`, `testEveryParameterThatCanHoldASecretIsMarkedSensitive`, `testASeedTypedIntoTheDsnPathStaysOutOfTheError`, `testTheConfigurationDoesNotKeepTheTextOfTheSeed`, `testBuildRejectsASeedThatIsNotAUserSeed`, `testBuildRejectsAnNkeySeedThatIsNotANonEmptyString`, `testBuildRejectsANkeySeedInTheDsnQueryThatIsNotANonEmptyString`, `testBuildWithANullNkeySeedHasNoSigner`, `testAnExplicitNullNkeySeedOptionHidesASeedInTheDsnQuery`, `theReadmesOptionalSeedFormMeansNoSeedForAnUnsetOrEmptyVariable`, `theReadmesOptionalSeedFormGivesASignerWhenTheVariableHasASeed`, `theReadmesRequiredSeedFormGivesASignerWhenTheVariableHasASeed`, `theReadmesSeedFileFormGivesASignerWhenTheFileHasASeed`, `theReadmesRequiredSeedFormIsRefusedForAnEmptyVariable`, `theReadmesSeedFileFormIsRefusedForAnEmptyFile`, `testASeedTypedIntoAnOptionsValueStaysOutOfTheError`, `testACredentialTypedAfterASecondQuestionMarkOrASemicolonIsRefusedWithoutRepeatingIt`, `testAValueThatOnlyLooksLikeACredentialInAQueryIsAccepted`, `testTheReadmeNamesNoUsableNkey`, `testCredentialsAreRefusedWhenBuiltOrReachTheServerInTheConnect`, `testASeedOnAServerThatSendsNoNonceCannotLogIn`, the Behat scenarios of `nats_nkey.feature` (real logins, in each form of the configuration above, also over TLS and mTLS and across a server restart, and the refusals through the console), the example `nkey-login.php`. Not in the suite: a cluster failover with a seed, and the 43 seconds on a server that sends no nonce, which were measured by hand.
+> **Tested by:** `testBuildWithNkeySeedPassesASignerAndTheSeedsPublicKey`, `testBuildReadsTheNkeySeedFromTheDsnQuery`, `testWithoutTheSodiumExtensionASeedIsRefusedWhenTheTransportIsBuilt`, `testADisabledSodiumFunctionIsRefusedWhenTheTransportIsBuiltWithoutChainingTheError`, `testAFailureInsideSodiumIsRefusedWithoutSayingWhatASeedLooksLike`, `testBuildAcceptsAnNkeyThatIsTheSeedsPublicKey`, `testBuildRejectsAnNkeyThatIsNotTheSeedsPublicKey`, `testBuildRejectsAnNkeyWithoutASigner`, `testBuildRejectsASeedNextToAUsernamePasswordOrToken`, `testTheNkeyOptionIsNotDeprecated`, `testBuildRejectsAnInvalidNkeySeedWithoutRepeatingIt`, `testBuildSaysWhatASeedLooksLikeForAValueThatIsNotOne`, `testAMistypedSeedStaysOutOfTheFailure`, `testAContradictingNkeyLeavesTheSeedAndTheSignerOutOfTheFailure`, `testNoFrameOfAFailedBuildHoldsASecret`, `testNoFrameOfAFailedTransportCreationHoldsASecret`, `testEveryParameterThatCanHoldASecretIsMarkedSensitive`, `testASeedTypedIntoTheDsnPathStaysOutOfTheError`, `testTheConfigurationDoesNotKeepTheTextOfTheSeed`, `testBuildRejectsASeedThatIsNotAUserSeed`, `testBuildRejectsAnNkeySeedThatIsNotANonEmptyString`, `testBuildRejectsANkeySeedInTheDsnQueryThatIsNotANonEmptyString`, `testBuildWithANullNkeySeedHasNoSigner`, `testAnExplicitNullNkeySeedOptionHidesASeedInTheDsnQuery`, `theReadmesOptionalSeedFormMeansNoSeedForAnUnsetOrEmptyVariable`, `theReadmesOptionalSeedFormGivesASignerWhenTheVariableHasASeed`, `theReadmesRequiredSeedFormGivesASignerWhenTheVariableHasASeed`, `theReadmesSeedFileFormGivesASignerWhenTheFileHasASeed`, `theReadmesRequiredSeedFormIsRefusedForAnEmptyVariable`, `theReadmesSeedFileFormIsRefusedForAnEmptyFile`, `testASeedTypedIntoAnOptionsValueStaysOutOfTheError`, `testACredentialTypedAfterASecondQuestionMarkOrASemicolonIsRefusedWithoutRepeatingIt`, `testAValueThatOnlyLooksLikeACredentialInAQueryIsAccepted`, `testTheReadmeNamesNoUsableNkey`, `testCredentialsAreRefusedWhenBuiltOrReachTheServerInTheConnect`, `testASeedOnAServerThatSendsNoNonceCannotLogIn`, the Behat scenarios of `nats_nkey.feature` (real logins, in each form of the configuration above, also over TLS and mTLS and across a server restart, and the refusals through the console), the example `nkey-login.php`. Not in the suite: a cluster failover with a seed, and the 43 seconds on a server that sends no nonce, which were measured by hand.
 
 #### JWT Users (Operator Mode)
 
-On a server in operator mode a user has a JWT as well as an NKey. Give the transport both: `jwt` is the user's JWT, and
-`nkey_seed` is that user's seed. Both values are in the user's `.creds` file, under its `BEGIN NATS USER JWT` and
-`BEGIN USER NKEY SEED` lines. The transport does not read the file itself, so pass the two values:
+On a server in operator mode a user has a JWT as well as an NKey, and `nsc generate creds` writes both into the user's
+`.creds` file. Give the transport the path of that file in `creds_file`, with no other credential:
+
+```yaml
+framework:
+    messenger:
+        transports:
+            orders:
+                dsn: 'nats-jetstream://nats.example.com:4222/orders/orders.created'
+                options:
+                    creds_file: '%env(NATS_CREDS_FILE)%'
+                    reconnect: true             # for a worker that keeps running through a rotation, see below
+                    # Optional: %env(default::NATS_CREDS_FILE)% is null, so no file, when the variable is unset
+                    # creds_file: '%env(default::NATS_CREDS_FILE)%'
+```
+
+- The transport reads the file on every connect, the first one and every one after a lost connection, with or without
+  `reconnect`, not when it is built. To rotate a short-lived JWT, write the new file next to the old one and rename it
+  over the old one (`mv user.creds.new user.creds`), so that a connect never reads half a file: the next connection
+  logs in with the new JWT, without a restart or a redeploy.
+- Each connect takes the JWT and the seed that signs the server's nonce from one read of the file, so a file replaced in
+  between cannot pair one user's JWT with another user's seed. The transport holds on to that seed only until that
+  signature, or, when the connect fails before it signs (a server that sends no nonce), until a later connect reads the
+  file. It does not fall back on an earlier read: a file that is missing or cannot be used at a connect fails that
+  connection, with an error that names `creds_file` and the path, never the file's text. This says what the transport
+  keeps, not what PHP's memory holds: the process can read the file, so treat it as holding the seed.
+- At the JWT's expiry the server sends `User Authentication Expired` and closes the connection. A running worker then
+  goes on while the file holds a JWT that has not expired (no `exp` claim, or one later than now): the pull the expiry
+  ended reads as an empty batch, the next operation checks the connection first, and the next connection logs in with
+  the JWT in the file. While the file still holds the expired JWT, the worker stops with the server's
+  `User Authentication Expired`, which names the cause, rather than one pull later with a bare `Authorization Violation`.
+  Use `reconnect: true` for a worker that keeps running through a rotation: with reconnect off the expiry can also reach
+  the worker as a lost connection with no mention of it (the next write failed before the server's error was read),
+  and a lost connection ends a worker in that mode, as it always has. `Account Authentication Expired` is not read
+  this way, as a new user JWT cannot cure it.
+- The file is checked when the transport is built: a path that is not a readable file, a file without both blocks,
+  a JWT block without a JWT and a seed that is not a user's are refused then, and nothing of the file is kept. Only
+  `null` means no file: an empty or blank value is refused, as for `nkey_seed`. A path is no secret, so it also works in
+  the DSN query (`?creds_file=/run/secrets/orders.creds`).
+- `creds_file` is refused next to `jwt`, `nkey`, `nkey_seed`, `nonce_signer`, a username, a password or a token, from
+  the DSN or the options: the file holds the whole login.
+- It needs the `sodium` extension, as for `nkey_seed`: the signature is made in the process.
+
+The transport also takes the two values themselves: `jwt` is the user's JWT, and `nkey_seed` is that user's seed, from
+the file's `BEGIN NATS USER JWT` and `BEGIN USER NKEY SEED` lines:
 
 ```bash
 export NATS_USER_JWT=$(awk '/BEGIN NATS USER JWT/ { getline; print }' user.creds)
@@ -826,8 +1081,8 @@ framework:
                     nkey_seed: '%env(NATS_NKEY_SEED)%'
 ```
 
-- `jwt` without `nkey_seed` is refused when the transport is built: the client needs a signer for the server's nonce and
-  cannot connect without one, and the seed is where the transport gets one. For a bearer JWT (`nsc add user --bearer`) the server does not check that
+- `jwt` without a signer is refused when the transport is built: the client needs one for the server's nonce and
+  cannot connect without it, and the transport gets it from the seed or from `nonce_signer`. For a bearer JWT (`nsc add user --bearer`) the server does not check that
   signature, so there the seed is only what the client asks for, but it is required all the same.
 - `jwt` must be the JWT alone, which has three parts separated by dots. A seed or the whole text of a `.creds` file there
   is refused when the transport is built, without repeating it, as the CONNECT would carry it to the server, in clear
@@ -841,12 +1096,109 @@ framework:
   needs one as well, so add `jetstream {}` next to it, as `tests/nats/nats-jwt.conf` does: without it setup fails with
   `No responders for subject $JS.API.STREAM.CREATE.orders`. `tests/nats/auth/generate.sh` has the `nsc` commands for a whole
   test setup.
-- The transport keeps the JWT it was built with and never fetches a new one. At the JWT's expiry the server sends
-  `User Authentication Expired` and closes the connection, which ends a running worker with that message. After that
+- With `jwt` the transport keeps the JWT it was built with and never fetches a new one. At the JWT's expiry the server
+  sends `User Authentication Expired` and closes the connection, which ends a running worker with that message. After that
   each new connection with the same JWT is refused with `Authorization Violation`, which does not mention the expiry.
-  A new JWT needs a new transport, so restart the workers with the new value.
+  A new JWT needs a new transport, so restart the workers with the new value, or use `creds_file`, above, which reads
+  the new JWT at the next connection.
 
-> **Tested by:** `testBuildPassesAJwtWithItsSeedToTheClient`, `theReadmesJwtFormGivesTheClientTheJwtAndASigner`, `testBuildRejectsAJwtWithoutASeed`, `testBuildRejectsAJwtOptionThatIsNotAJwtWithoutRepeatingIt`, `testBuildAcceptsAJwtWithSpaceAroundItAndBase64UrlCharacters`, `testCredentialsAreRefusedWhenBuiltOrReachTheServerInTheConnect`, the Behat scenarios of `nats_jwt.feature` (real logins on a server in operator mode, with a user's JWT and seed as in the configuration above and with a bearer JWT, across a server restart, and what is refused: a value that is not a JWT when the transport is built, and by the server another user's seed, a seed with no JWT, an expired JWT, an account without JetStream), the example `jwt-login.php`. Not in the suite: a JWT that expires under a running worker, which was measured by hand on NATS 2.9.25 and 2.15.1.
+> **Tested by:** `testBuildPassesAJwtWithItsSeedToTheClient`, `theReadmesJwtFormGivesTheClientTheJwtAndASigner`, `testBuildRejectsAJwtWithoutASigner`, `testBuildRejectsAJwtOptionThatIsNotAJwtWithoutRepeatingIt`, `testBuildAcceptsAJwtWithSpaceAroundItAndBase64UrlCharacters`, `testCredentialsAreRefusedWhenBuiltOrReachTheServerInTheConnect`, the Behat scenarios of `nats_jwt.feature` (real logins on a server in operator mode, with a user's JWT and seed as in the configuration above and with a bearer JWT, across a server restart, and what is refused: a value that is not a JWT when the transport is built, and by the server another user's seed, a seed with no JWT, an expired JWT, an account without JetStream), the example `jwt-login.php`. For `creds_file`: `theReadmesCredsFileFormGivesTheClientAProviderAndASignerAndNoStaticJwt`, `testTheClientGetsAProviderAndASignerFromTheFileAndNoStaticJwt`, `testTheDsnQueryTakesThePath`, `testNullMeansNoFile`, `testTheConfigurationKeepsNoSeed`, `testAValueThatIsNoPathIsRefused`, `testAnotherCredentialNextToTheFileIsRefused`, `testAnUnusableFileIsRefusedWhenBuiltWithoutItsSeed`, `testADisabledSodiumFunctionIsRefusedWhenBuiltWithoutChainingTheError`, `testTheSignatureIsMadeWithTheSeedOfTheReadThatGaveTheJwt`, `testTheNextConnectReadsTheReplacedFile`, `testNoSeedIsKeptAfterTheSignatureOrTheCheck`, `testAFileDeletedAfterTheBuildFailsTheConnectNamingTheOptionAndThePath`, `testAFileThatIsNoLongerACredsFileFailsTheConnectWithoutItsText`, `testAMistypedSeedFailsTheSignatureWithoutTheSeed`, the expiry tests of `CredentialsFileTest`, `testTheConnectionAfterALostOneLogsInWithTheReplacedFile`, `testAWorkerKeepsPullingThroughTheExpiryOfItsJwtWhenTheFileWasRenewed`, `testAWorkerStopsWithTheServersReasonWhenTheFileStillHoldsTheExpiredJwt`, `testAnExpiryIsAnEmptyBatchWhileTheFileHoldsAJwtThatHasNotExpired`, `testOtherConnectionFailuresAndAnExpiryNoFileCuresStillEndTheWorker`, the `creds_file` cases of `testCredentialsAreRefusedWhenBuiltOrReachTheServerInTheConnect`, the `@creds` scenarios of `nats_jwt.feature` (a login from nsc's own file, a worker across a server restart that logs in again with another user's file and stops with an expired user's, and the refusals through the console), the example `creds-login.php`. The expiry under a running worker is held by the unit tests over a scripted server, with the server's `-ERR 'User Authentication Expired'`; a live run through an expiry needs a key that can sign users, which `generate.sh` keeps out of the repository (#9), so it is not in the suite: it was measured by hand on NATS 2.10.29 to 2.15.3.
+
+#### External Signer (`nonce_signer`)
+
+An NKey or JWT login needs a signature of the server's nonce. With `nkey_seed` the transport makes it itself, so the
+seed sits in the PHP process, in its environment and usually in a file. To keep the seed in a KMS, an HSM, Vault or a
+sidecar, give the transport a signer instead: a service of your application that implements the client's
+`IDCT\NATS\Auth\NonceSignerInterface`, named by its service id in `nonce_signer`, next to `nkey`, the user's public key,
+or `jwt`, the user's JWT:
+
+```yaml
+framework:
+    messenger:
+        transports:
+            orders:
+                dsn: 'nats-jetstream://nats.example.com:4222/orders/orders.created'
+                options:
+                    nonce_signer: App\Nats\KeyServiceNonceSigner
+                    nkey: '%env(NATS_NKEY)%'   # the user's public key, U...
+                    # on a server in operator mode, the user's JWT, with or without nkey:
+                    # jwt: '%env(NATS_USER_JWT)%'
+```
+
+```php
+namespace App\Nats;
+
+use IDCT\NATS\Auth\NonceSignerInterface;
+
+final class KeyServiceNonceSigner implements NonceSignerInterface
+{
+    public function __construct(private readonly KeyService $keys)
+    {
+    }
+
+    public function sign(string $nonce): string
+    {
+        // The Ed25519 signature of the nonce, made where the user's key is kept, as base64url text.
+        return rtrim(strtr(base64_encode($this->keys->sign('nats-orders-user', $nonce)), '+/', '-_'), '=');
+    }
+}
+```
+
+- With the bundle, a service that implements the interface gets the tag `idct_nats_messenger.nonce_signer` when it is
+  autoconfigured, as the services of `config/services.yaml` are by default, and the transport finds it by its id: for a
+  service registered from `src/`, its class name. Give a service that is not autoconfigured the tag yourself. An
+  application that autoconfigures the interface itself, with a tag of its own, keeps it, and the service gets both. The name
+  can come from the DSN query (`?nonce_signer=...`) or from `%env()%` too, so each transport can name a signer of its
+  own and log in as a user of its own. One signer for a whole factory could not: the second user's key would get
+  `Authorization Violation`.
+- The name is looked up when the transport is built, and the client gets the service itself. A name no tagged service
+  has, a service that does not implement the interface, and a transport built without the services (an entry of your
+  own for the factory without its second argument, below) are refused then, with the id and the tag or the interface
+  in the message. A value that may be more than an id, such as a seed put there by mistake, is not repeated.
+- `nkey` is the public key of the user whose key signs (`U...`). The signer cannot tell the transport which key it
+  holds, so the CONNECT carries `nkey` as it is: any other value, a seed or the key of an account included, is refused
+  when the transport is built, without repeating it. On a server in operator mode the `jwt` is what counts, and `nkey`
+  may be left out.
+- A signer with neither `nkey` nor `jwt` is refused when the transport is built: the client signs only for one of those
+  two logins, so it would send no credentials, and the connection would log in as the server's `no_auth_user` or
+  anonymously.
+- A signer next to `nkey_seed`, `creds_file`, a username, a password or a token, from the DSN or the options, is refused
+  when the transport is built, as a seed next to them is; next to `creds_file` with `creds_file`'s own message, as the file
+  holds the whole login. Only null, or leaving the option out, means no signer: an empty value is refused, so for an
+  optional one use `%env(default::NATS_NONCE_SIGNER)%`.
+- An entry of your own for the factory replaces the bundle's, next to the bundle as without it, so give it the signers
+  too. Without the bundle nothing gives a signer the tag, so tag it by hand:
+
+```yaml
+# config/services.yaml (your own factory entry, with nonce signers)
+services:
+    IDCT\NatsMessenger\NatsTransportFactory:
+        arguments:
+            $logger: '@?logger'
+            $nonceSigners: !tagged_locator idct_nats_messenger.nonce_signer
+        tags: [messenger.transport_factory]
+```
+
+Outside the framework a transport takes the signers as its fifth argument, a PSR-11 container keyed by the name
+`nonce_signer` holds, such as `new ServiceLocator(['app.signer' => fn () => $signer])`: `examples/external-signer.php`
+does that, with the seed in a second process.
+
+What a signer has to live with (measured with client 2.35.0 on NATS 2.10 and 2.15, the TLS figures and the reconnect with
+client 2.28.0):
+
+- It must answer within the server's authorization timeout, 2 seconds by default (`authorization { timeout }` in the
+  server's configuration), and a TLS connection leaves it a little more. A signer that took 1.5 seconds passed and one that
+  took 2.5 seconds failed the login, with an error from the client that does not mention the timeout.
+- `connection_timeout` does not limit `sign()`, and a `sign()` that blocks holds up the whole process while it waits,
+  other connections included.
+- It is called once for each connection, when the server's `INFO` arrives, and again on every reconnect: a setup, a
+  send, a get and an ack on one connection made one call.
+- What it throws ends the login with its own message, as in `Failed to setup NATS stream '...': the signing service is
+  down`, and with `reconnect: true` the client tries again until `Reconnect attempts exhausted`.
+- It returns the signature as base64url text, as the client's own seed signer does. Raw bytes fail with an unrelated
+  JSON error, `Malformed UTF-8 characters, possibly incorrectly encoded`; the transport does not check what it returns.
+
+> **Tested by:** `testBuildPassesTheNonceSignerServiceAndTheConfiguredNkeyToTheClient`, `testBuildReadsTheNonceSignerFromTheDsnQuery`, `testBuildPassesAJwtWithTheNonceSignerAndNoNkeyToTheClient`, `testBuildPassesAJwtAndAnNkeyWithTheNonceSignerToTheClient`, `testBuildRejectsANonceSignerWithNeitherNkeyNorJwt`, `testBuildRejectsANonceSignerNextToASeedUsernamePasswordOrToken`, `testAnotherCredentialNextToTheFileIsRefused` (next to `creds_file`), `testBuildRejectsAnNkeyNextToANonceSignerThatIsNotAUsersPublicKey`, `testBuildRejectsANonceSignerTheLocatorDoesNotHave`, `testBuildRejectsANonceSignerWithoutNonceSigners`, `testBuildRejectsANonceSignerServiceThatIsNotASigner`, `testTheErrorNamesTheServiceIdOfTheNonceSigner`, `testANonceSignerValueThatIsNotAServiceIdIsNotRepeated`, `testBuildRejectsANonceSignerThatIsNotANonEmptyString`, `testBuildRejectsANonceSignerInTheDsnQueryThatIsNotANonEmptyString`, `testASeedIsTheSignerWhenNoNonceSignerIsNamed`, `testBuildRejectsAnNkeyWithoutASigner`, `testBuildRejectsAJwtWithoutASigner`, `testCredentialsAreRefusedWhenBuiltOrReachTheServerInTheConnect` (the 128 combinations of a user, token, `jwt`, `nkey`, seed, signer and `creds_file`), `testANonceSignerOnAServerThatSendsNoNonceCannotLogIn`, `anAutoconfiguredNonceSignerServiceReachesTheClient`, `aNonceSignerServiceTaggedByHandReachesTheClient`, `aNonceSignerServiceWithoutTheTagIsRefused`, `anApplicationThatAutoconfiguresTheNonceSignerInterfaceItselfKeepsItsTagAndGetsTheBundles`, `anotherBundlesExtensionThatAutoconfiguresTheNonceSignerInterfaceIsRefusedWhenTheContainerIsBuilt`, `theNonceSignerNamedByAnEnvironmentVariableReachesTheClient`, `theNonceSignerNamedInTheDsnQueryReachesTheClient`, `twoTransportsWithTwoNonceSignerServicesGetEachTheirOwn`, `anApplicationsOwnFactoryEntryWithoutTheNonceSignersRefusesATransportThatNamesOne`, `theReadmesFactoryEntryWithNonceSignersGivesTheClientTheService`, the Behat scenarios of `nats_nkey.feature` and `nats_jwt.feature` with a signing process that holds the seed (real logins on the NKey server and on the server in operator mode, a signing process with another user's seed refused by the server, and the refusals through the console), the example `external-signer.php`. Not in the suite: the timings above, a reconnect and a signer that throws, which were measured by hand.
 
 ### Retry Handler Behavior
 
@@ -945,11 +1297,14 @@ application's error handler instead, and the message decodes (see
   it fails as a missing handler and goes through the retry strategy.
 - **Before 8.1** the transport TERMs it, since a redelivery cannot decode it either, and throws the decode error,
   which stops the worker that pulled it, as Symfony's own transports do. The next worker does not get it.
-- **Any other exception of the serializer** propagates, and the message is left for redelivery after `ack_wait` (5.10.0):
-  a serializer whose store or service failed for a moment may decode it then. Up to 5.9.x the transport took any
-  exception for a decode failure and TERMed the message. From Symfony Messenger 8.1.12 on, with `batching` above 1,
-  the messages of the same pull decoded before the failing one are not handled either, and are left for redelivery
-  the same way (see [Batching Explained](#batching-explained)).
+- **Any other exception of the serializer** propagates, and the message is left for redelivery after `ack_wait` (5.10.0),
+  before Symfony Messenger 8.1 and for a transport built without FrameworkBundle: a serializer whose store or
+  service failed for a moment may decode it then. Up to 5.9.x the transport took any exception for a decode
+  failure and TERMed the message. From Symfony Messenger 8.1.12 on, with `batching` above 1, the messages of the
+  same pull decoded before the failing one are not handled either, and are left for redelivery the same way (see
+  [Batching Explained](#batching-explained)). What to throw a custom serializer's own exception as, and what it
+  costs until `max_deliver` stops it, is "What `decode()` must throw" under
+  [Creating Custom Serializers](#creating-custom-serializers) above.
 
 In symfony mode, `retry_via` chooses how a retry Symfony decides on reaches NATS: as a copy (the default) or as a
 NAK with Symfony's delay (see [Retrying through a NAK](#retrying-through-a-nak-retry_via-nak)).
@@ -1025,6 +1380,18 @@ subscriber can add Symfony's `SentToFailureTransportStamp` to every earlier fail
 itself. Symfony Messenger 7.4.6 to 7.4.8 and 8.0.6 to 8.0.8 ignore that stamp, and send every failed delivery. No
 such subscriber exists yet.
 
+**Nor is a `DispatchOnFailureStamp`** (Symfony Messenger 8.2). The stamp names a message to dispatch when the
+stamped one fails for good, in place of a failure transport, and Symfony dispatches it each time it treats a
+failure as final, as it sends a message to a failure transport. With `max_retries: 0` the failure message is
+therefore dispatched at every failed delivery, up to `max_deliver` times, while NATS redelivers the message. With
+retries left on it is dispatched for an unrecoverable failure only: a message that keeps failing never has it
+dispatched, also not when NATS stops redelivering it. To have it dispatched once, when the retries are used up,
+use [`retry_via: nak`](#retrying-through-a-nak-retry_via-nak): Symfony's retry strategy decides, NATS redelivers
+the original, and the failure message is dispatched at the delivery Symfony gives up on.
+
+> **Tested by:** `testDispatchOnFailureStampIsDispatchedOnlyWhenSymfonyGivesUpThroughTheWorker`, through
+> Symfony's Worker; skipped before Symfony Messenger 8.2.
+
 NATS's handling keeps the message in the stream after its last delivery only on some streams. NATS keeps it on a
 stream with limits retention, and on a work-queue stream with one replica, or with three on NATS 2.12.5 and later.
 It deletes it from a stream with interest retention inside a cluster, within seconds to about two minutes, and from
@@ -1061,7 +1428,7 @@ framework:
           max_retries: 0
 ```
 
-> **Tested by:** `testRejectUsesTermByDefault`, `testRejectUsesNakWhenRetryHandlerIsNats`, `testBeforeMessenger81AMessageThatCannotBeDecodedIsTermedAndItsErrorThrown`, `testBeforeMessenger81ATermThatFailsLeavesTheDecodeErrorThrown`, `testAnErrorOfTheSerializerOtherThanADecodingFailurePropagatesWithTheMessageUnsettled`, `testTheWorkerReadingTheWholePullFirstLeavesNoMessageHandledWhenTheSecondsDecodeFails`, `testFromMessenger81AMessageThatCannotBeDecodedGoesOnAsTheDecodingFailure`, `testNatsModeTermsAMessageThatCouldNotBeDecodedWhenTheWorkerSettlesIt`, `testSymfonyModeLeavesAMessageThatCouldNotBeDecodedToSymfonysRetryStrategy`, `testNatsModeTermsAnUnrecoverableFailureAndNaksTheRest`, `testNatsModeRunsAnUnrecoverableFailureOnceThroughTheWorker`, the Behat scenarios `A message that cannot be decoded is TERMed in nats mode, so no worker gets it again`, `A message that cannot be decoded is settled in symfony mode` and `An unrecoverable failure runs once in nats mode`, `testHandleFailedDeliveryUsesNakWithDelayWhenConfigured`, `testSetupAppliesConsumerRetryTuning`, `testBuildAcceptsNatsRetryTuningOptions`, `testBuildUsesRetryHandlerFromQuery`, `testNatsModeDoesNotPublishTheCopySymfonysRetrySends`, `testWorkerRetryInNatsModeNaksTheOriginalWithoutPublishingACopy`, `testWorkerInNatsModeNaksOnlyTheDeliveryItSentForRetry`, `testAckNaksADeliveryWhoseRetryCopyNatsModeLeftOut`, `testSymfonyModeAcksADeliveryItPublishedTheRetryCopyOf`, `testNatsModeWarnsOnceThatSymfonysRetryStrategyIsOn`, `testNatsModeWithoutSymfonysRetriesLogsNoWarning`, `testNoWarningWhenSendLeavesOutNoRetryCopy`, `testEachTransportWarnsOnceAboutItsOwnStreamAndSubject`, Behat scenarios `nats_nak.feature` (with `A message that fails once is redelivered with Symfony's default retry strategy`), `nats_term.feature` and `Symfony's retry strategy is ignored with the NATS retry handler`, the example `nats-retry.php`
+> **Tested by:** `testRejectUsesTermByDefault`, `testRejectUsesNakWhenRetryHandlerIsNats`, `testBeforeMessenger81AMessageThatCannotBeDecodedIsTermedAndItsErrorThrown`, `testBeforeMessenger81ATermThatFailsLeavesTheDecodeErrorThrown`, `testAnErrorOfTheSerializerOtherThanADecodingFailurePropagatesWithTheMessageUnsettled`, `testTheWorkerReadingTheWholePullFirstLeavesNoMessageHandledWhenTheSecondsDecodeFails`, `testFromMessenger81AMessageThatCannotBeDecodedGoesOnAsTheDecodingFailure`, `testNatsModeTermsAMessageThatCouldNotBeDecodedWhenTheWorkerSettlesIt`, `testSymfonyModeLeavesAMessageThatCouldNotBeDecodedToSymfonysRetryStrategy`, `testNatsModeTermsAnUnrecoverableFailureAndNaksTheRest`, `testNatsModeRunsAnUnrecoverableFailureOnceThroughTheWorker`, the Behat scenarios `A message that cannot be decoded is TERMed in nats mode, so no worker gets it again`, `A message that cannot be decoded is settled in symfony mode` and `An unrecoverable failure runs once in nats mode`, `testHandleFailedDeliveryUsesNakWithDelayWhenConfigured`, `testSetupAppliesConsumerRetryTuning`, `testBuildAcceptsNatsRetryTuningOptions`, `testBuildUsesRetryHandlerFromQuery`, `testNatsModeDoesNotPublishTheCopySymfonysRetrySends`, `testWorkerRetryInNatsModeNaksTheOriginalWithoutPublishingACopy`, `testWorkerInNatsModeNaksOnlyTheDeliveryItSentForRetry`, `testAckNaksADeliveryWhoseRetryCopyNatsModeLeftOut`, `testSymfonyModeAcksADeliveryItPublishedTheRetryCopyOf`, `testNatsModeWarnsOnceThatSymfonysRetryStrategyIsOn`, `testNatsModeWithoutSymfonysRetriesLogsNoWarning`, `testNoWarningWhenSendLeavesOutNoRetryCopy`, `testEachTransportWarnsOnceAboutItsOwnStreamAndSubject`, Behat scenarios `nats_nak.feature` (with `A message that fails once is redelivered with Symfony's default retry strategy`), `nats_term.feature` and `Symfony's retry strategy is ignored with the NATS retry handler`, the example `nats-retry.php`; the Behat feature `nats_retry_copy.feature` (symfony mode with `retry_via: copy`), the scenarios `A message stopped at max_deliver on a <retention> stream, across a restart of the server`, `A backoff spaces out the redeliveries of nats mode when the NAKs carry nak_delay <nak_delay>` and `A worker whose handler fails while its server goes away carries on through another server, in <mode> mode`, and the examples `retry-via-copy.php` and `nats-retry-backoff.php`
 
 #### Retrying through a NAK (`retry_via: nak`)
 
@@ -1088,7 +1455,7 @@ framework:
 | `willRetry()` and the retry count | right | right, from the delivery count | false and 0, with `max_retries: 0` |
 | Given up on | a TERM, one failure-transport copy | a TERM, one failure-transport copy | NATS redelivers nothing after `max_deliver` and publishes `MAX_DELIVERIES`; the message stays on some streams only |
 | An unrecoverable failure | 1 run, a TERM, one failure-transport copy | 1 run, a TERM, one failure-transport copy | 1 run, a TERM (5.10.0; up to `max_deliver` runs before) |
-| A message that cannot be decoded | Symfony's retry strategy and failure transport on Messenger 8.1 and later; before, a TERM and an error logged | the same | a TERM |
+| A message that cannot be decoded | Symfony's retry strategy and failure transport on Messenger 8.1 and later; before, a TERM, and the decode error stops the worker | the same | a TERM; before Messenger 8.1 the decode error also stops the worker |
 | Failure transport | keeps what Symfony gives up on | keeps what Symfony gives up on | not for this mode |
 | Other consumers on the subject | handle each retry copy as well | see nothing extra | see nothing extra |
 | While a retry waits | holds nothing | holds one of the consumer's `max_ack_pending` slots | holds a slot for `nak_delay` |
@@ -1120,8 +1487,12 @@ it below `stream_max_age`: a message that expires while it waits leaves the stre
   is unset, is followed and logged once as a warning. A user who may not ask for consumer info
   (`$JS.API.CONSUMER.INFO.<stream>.<consumer>`), whom the server refuses at once, leaves the option to decide, as up
   to 5.9.0, with one warning, and is not asked again on that connection. A JetStream error, such as a consumer that
-  does not exist, leaves the option to decide for that retry only. A read that fails on the connection, as during a
-  server restart, makes the send of the retry fail: the delivery comes back after `ack_wait` instead of a guess.
+  does not exist, a read that fails on the connection, as during a server restart, and one that gets no answer within
+  `request_timeout` leave the value read before, or the option when nothing was read, to decide for that retry only,
+  with one warning, and the next retry asks again. Up to 5.11.0 a read that failed on the connection or timed out made
+  the send of the retry fail and stopped the worker: NATS redelivers nothing after the last delivery `max_deliver`
+  allows, so that delivery was lost with no failure-transport copy, and with `batching` above 1 each stop also cost
+  the messages behind it in the batch a delivery without a handler run (measured on nats-server 2.15.3 and 2.10.29).
   Up to 5.9.0 the option always decided, and such a consumer lost the retry of its last delivery: with the option
   unset or at 5 on a consumer limited to 3, the message ran 3 times and was gone, with no failure-transport copy.
 - The builder refuses `retry_via` with `retry_handler: nats`, and with `nak` a positive `nak_delay` (the NAK
@@ -1143,7 +1514,7 @@ it below `stream_max_age`: a message that expires while it waits leaves the stre
 [docs/symfony_retry_via.md](docs/symfony_retry_via.md) is the reference: the terms, the three setups delivery by
 delivery, what the server does with a NAK, and what was measured.
 
-> **Tested by:** `testRetryViaIsCopyUnlessSetToNak`, `testBuildWithInvalidRetryViaThrowsException`, `testBuildRefusesRetryViaInNatsMode`, `testBuildRefusesAPositiveNakDelayWithNakRetries`, `testBuildRefusesBackoffWithNakRetries`, `testRetryViaCopyStillAcceptsNakDelayAndBackoff`, `testNakRetryNaksWithTheDelaySymfonyComputed`, `testNakRetryNaksPlainlyForADelayOfZero`, `testNakRetryNaksWithTheDelayOfARecoverableException`, `testNakRetryCutsADelayThatWouldOverflow`, `testNakRetryFollowsSymfonysRetryStrategyThroughTheWorker`, `testNakRetryTermsADeliverySymfonyDoesNotRetry`, `testNakRetryTermsAnUnrecoverableFailure`, `testFromMessenger81TheDecodingFailureOfARedeliveryCarriesItsRetryCount`, `testNakRetryPublishesTheCopyOfTheLastDeliveryMaxDeliverAllows`, `testNakRetryNaksADeliveryThatIsNotKnownToBeTheLast`, `testNakRetryRunsSymfonysStrategyToItsEndPastMaxDeliver`, `testNakRetryPublishesTheCopyOfTheConsumersLastDeliveryWhateverTheOptionSays`, `testNakRetryNaksADeliveryTheConsumerStillRedelivers`, `testTheConsumersMaxDeliverIsReadAgainOnceItIsAMinuteOld`, `testAConsumerThatCannotBeReadLeavesTheOptionAndIsNotAskedAgainOnThatConnection`, `testAConsumerUnreadableLaterLeavesTheValueReadBefore`, `testARetryAfterSetupAsksForTheConsumersLimitAgain`, `testGetGivesARedeliveredMessageItsEarlierDeliveriesAsRetryCount`, `testGetAddsTheEarlierDeliveriesToTheRetryCountTheMessageCarries`, the Behat feature `nats_retry_via.feature`, and the examples `retry-via-nak.php`, `retry-via-nak-edge-cases.php`, `retry-via-nak-past-max-deliver.php`, `retry-via-nak-server-behaviour.php`, `retry-via-nak-across-a-restart.php` and `retry-via-copy-or-nak.php`. CI's lowest leg runs them on a Symfony Messenger that rejects a retried message (7.4.0 in the unit tests, 7.4.21 in the functional test app), the PHP 8.5 leg on one that acknowledges it.
+> **Tested by:** `testRetryViaIsCopyUnlessSetToNak`, `testBuildWithInvalidRetryViaThrowsException`, `testBuildRefusesRetryViaInNatsMode`, `testBuildRefusesAPositiveNakDelayWithNakRetries`, `testBuildRefusesBackoffWithNakRetries`, `testRetryViaCopyStillAcceptsNakDelayAndBackoff`, `testNakRetryNaksWithTheDelaySymfonyComputed`, `testNakRetryNaksPlainlyForADelayOfZero`, `testNakRetryNaksWithTheDelayOfARecoverableException`, `testNakRetryCutsADelayThatWouldOverflow`, `testNakRetryFollowsSymfonysRetryStrategyThroughTheWorker`, `testNakRetryTermsADeliverySymfonyDoesNotRetry`, `testNakRetryTermsAnUnrecoverableFailure`, `testFromMessenger81TheDecodingFailureOfARedeliveryCarriesItsRetryCount`, `testNakRetryPublishesTheCopyOfTheLastDeliveryMaxDeliverAllows`, `testNakRetryNaksADeliveryThatIsNotKnownToBeTheLast`, `testNakRetryRunsSymfonysStrategyToItsEndPastMaxDeliver`, `testNakRetryPublishesTheCopyOfTheConsumersLastDeliveryWhateverTheOptionSays`, `testNakRetryNaksADeliveryTheConsumerStillRedelivers`, `testTheConsumersMaxDeliverIsReadAgainOnceItIsAMinuteOld`, `testAConsumerThatCannotBeReadLeavesTheOptionAndIsNotAskedAgainOnThatConnection`, `testTheUnreadableConsumerWarningNamesTheSubjectJetstreamDomainOrApiPrefixQualifies`, `testAConsumerUnreadableLaterLeavesTheValueReadBefore`, `testARetryAfterSetupAsksForTheConsumersLimitAgain`, `testAConsumerReadThatFailsOnTheConnectionOrTimesOutLeavesTheOptionForThisRetryAndIsAskedAgain`, `testAConsumerReadThatFailsOnTheConnectionOrTimesOutLaterLeavesTheValueReadBefore`, `testAConsumerReadThatFailsOtherwisePropagatesFromTheSendOfTheRetry`, `testGetGivesARedeliveredMessageItsEarlierDeliveriesAsRetryCount`, `testGetAddsTheEarlierDeliveriesToTheRetryCountTheMessageCarries`, the Behat features `nats_retry_via.feature` and `nats_retry_via_consumer_info.feature`, and the examples `retry-via-nak.php`, `retry-via-nak-edge-cases.php`, `retry-via-nak-past-max-deliver.php`, `retry-via-nak-consumer-info.php`, `retry-via-nak-server-behaviour.php`, `retry-via-nak-across-a-restart.php` and `retry-via-copy-or-nak.php`, and, with `nak`, the outline `A message given up on without a failure transport stays on a limits stream and leaves a <retention> one, with retry_via <via>` of `nats_retry_copy.feature` and the second case of the example `retry-via-copy.php`. CI's lowest leg runs them on a Symfony Messenger that rejects a retried message (7.4.0 in the unit tests, 7.4.21 in the functional test app), the PHP 8.5 leg on one that acknowledges it.
 
 ### Long-Running Handlers (`--keepalive`)
 
@@ -1151,6 +1522,12 @@ NATS redelivers a message that is not acknowledged within the consumer's `ack_wa
 possibly to another worker, even while a handler is still working on it. `messenger:consume --keepalive`
 prevents that: every few seconds (5 by default, `--keepalive=N` to change it) Symfony has the transport tell
 NATS that the message is still in progress, which restarts its `ack_wait`.
+
+From Symfony Messenger 8.1.12 on (8.2 included), each alarm covers the message being handled and the messages
+of the same pull that still wait for their turn: the Worker reads the whole pull before it handles the first
+message (see [Batching Explained](#batching-explained)) and keeps everything it already pulled alive. On every
+earlier release (7.4, 8.0, and 8.1.0 to 8.1.11), it covers only the message being handled. So before 8.1.12,
+with `batching` above 1, set an `ack_wait` longer than a whole pull takes, or use `batching: 1`.
 
 ```bash
 symfony console messenger:consume nats_transport --keepalive=10
@@ -1165,12 +1542,13 @@ the event loop runs:
   a message to a NATS transport, or amphp-based I/O - lets it out at once, so the keepalive works as intended.
 - **A handler that only blocks** - plain PHP work, or blocking calls such as PDO queries or curl requests -
   lets it out only once it returns, too late to restart the timer. For such a handler, set `ack_wait` longer
-  than its longest run instead.
+  than its longest run instead; with `batching` above 1, make it cover a whole pull too, the setting that is
+  safe on every release.
 
 Keep the keepalive interval well below `ack_wait`, so a keepalive that goes out a little late still arrives in
 time.
 
-> **Tested by:** `testKeepaliveSendsInProgressForReplyToken`, `testKeepaliveFromASignalHandlerQueuesTheAcknowledgementInsteadOfWaiting`, `testKeepaliveDoesNotWaitForTheAcknowledgement`, `testKeepaliveWithoutAConnectionSendsNothingAndDoesNotDial`, `testKeepaliveWhoseAcknowledgementFailsRaisesNoUnhandledError`, Behat scenario `A message handled for longer than ack_wait is not redelivered while keepalive runs`
+> **Tested by:** `testKeepaliveSendsInProgressForReplyToken`, `testKeepaliveFromASignalHandlerQueuesTheAcknowledgementInsteadOfWaiting`, `testKeepaliveDoesNotWaitForTheAcknowledgement`, `testKeepaliveWithoutAConnectionSendsNothingAndDoesNotDial`, `testKeepaliveWhoseAcknowledgementFailsRaisesNoUnhandledError`, `testKeepaliveThroughTheWorkerCoversTheWholePullFromMessenger8112On`, Behat scenario `A message handled for longer than ack_wait is not redelivered while keepalive runs`
 
 ## Important: Consumer Strategies
 
@@ -1251,7 +1629,27 @@ transports:
 - **Optimal batching**: Depends on message size and processing time
 
 From Symfony Messenger 8.1.12 on, the Worker reads the whole pull before it handles the first message (see
-[Retry Handler Behavior](#retry-handler-behavior) for what that means when a message of the pull cannot be decoded).
+[Retry Handler Behavior](#retry-handler-behavior) for what that means when the serializer throws another exception
+while a message of the pull is decoded).
+
+- A pull's messages are delivered together, and `ack_wait` counts from then for each one, so a message waits
+  for the handlers of those before it. Unless `--keepalive` covers it (see "Long-Running Handlers" above),
+  NATS redelivers it after `ack_wait`, possibly to another worker, while the first worker still holds it and
+  handles it later. Without `--keepalive` this holds on every release. See
+  [Ack responses and redelivery](https://docs.nats.io/learn/jetstream/acknowledgment): "If a delivery is not
+  ack'd, nak'd, or kept alive with in-progress before AckWait runs out, the server treats it as a silent
+  failure and redelivers".
+- A worker that stops inside a pull (`--limit`, a stop signal) handles the message in hand and settles
+  nothing for the rest. Each of the rest comes back after `ack_wait` with one more delivery counted against
+  `max_deliver`, which counts as a retry with `retry_via: nak` (see [Retry Handler Behavior](#retry-handler-behavior)).
+  What to set: `batching: 1` for workers that stop often or that have a low `max_deliver`.
+
+From Messenger 8.1 on, the Worker passes its `fetch_size` (the `messenger:consume --fetch-size` option) to
+`get()`, which does not use it: `batching` alone decides how many messages a pull asks for, because a larger
+pull waits up to [`max_batch_timeout`](#batch-timeout) for its messages. To take more per call, set `batching`.
+On Messenger 8.2, `--concurrency` sets the fetch size to the same value unless `--fetch-size` is given
+([`ConsumeMessagesCommand.php`](https://github.com/symfony/messenger/blob/v8.2.0/Command/ConsumeMessagesCommand.php#L388)
+at `v8.2.0`); read there, not tested.
 
 ```yaml
 options:
@@ -1260,7 +1658,7 @@ options:
   batching: 20       # Fetch 20 messages (high throughput)
 ```
 
-> **Tested by:** `testReadmeBatchingExamplesAreAccepted` - values 1, 5, 10, 20, 50 are all verified; `testTheWorkerReadingTheWholePullFirstLeavesNoMessageHandledWhenTheSecondsDecodeFails`.
+> **Tested by:** `testReadmeBatchingExamplesAreAccepted` - values 1, 5, 10, 20, 50 are all verified; `testTheWorkerReadingTheWholePullFirstLeavesNoMessageHandledWhenTheSecondsDecodeFails`, `testGetCalledDirectlyPullsBatchingWhateverFetchSizeItIsGiven`, `testTheWorkersFetchSizeReachesGetButBatchingDecidesThePullSize`, `testKeepaliveThroughTheWorkerCoversTheWholePullFromMessenger8112On`, `testTheWorkerStoppingInsideAPullSettlesNothingForTheRestOfIt`.
 
 ### Batch Timeout
 
@@ -1413,7 +1811,7 @@ options:
   ping_after_idle: 30   # seconds; 0 turns the check off
 ```
 
-> **Tested by:** `testOperationAfterTheClientClosedDialsAgain`, `testAutoSetupVerifiesTheNewConnectionBeforeTheSameCallPublishes`, `testFailedDialAfterTheClientClosedSurfacesAsTheConnectionErrorAndIsRetried`, `testIdleConnectionIsCheckedWithAPingAndKeptWhenTheServerAnswers`, `testIdleConnectionThatDoesNotAnswerThePingIsReplacedBeforeTheOperation`, `testPingUnansweredWithinTheConnectionTimeoutReplacesTheConnection`, `testRecentlyUsedConnectionIsNotPinged`, `testPingAfterIdleZeroTurnsTheCheckOff`, `testKeepaliveNeitherPingsNorDials`, `testOperationThatFailedOnTheConnectionMakesTheNextOneCheckItFirst`, `testJetStreamReplyDoesNotMakeTheNextOperationCheckTheConnection`, `testPullTheServerDidNotAnswerMakesTheNextOperationCheckTheConnection`, `testOnlyAPullTheServerDidNotAnswerMakesTheNextOneCheckTheConnection`, `testIdleTimeCountsFromTheEndOfAnEmptyPull`, `testSettlingAFailedDeliveryChecksTheConnectionFirst`, `testPingAfterIdleZeroTurnsTheCheckBeforeSettlingAFailedDeliveryOff`, `testBuildWithInvalidPingAfterIdleThrowsException`, `testTheWorkerClosesTheTransportWhenItStopsOnTheMessengerReleasesThatDoSo`, Behat scenarios `A message sent after the server dropped the idle connection goes out` and `Without the check the message sent after the server dropped the connection fails`
+> **Tested by:** `testOperationAfterTheClientClosedDialsAgain`, `testAutoSetupVerifiesTheNewConnectionBeforeTheSameCallPublishes`, `testFailedDialAfterTheClientClosedSurfacesAsTheConnectionErrorAndIsRetried`, `testIdleConnectionIsCheckedWithAPingAndKeptWhenTheServerAnswers`, `testIdleConnectionThatDoesNotAnswerThePingIsReplacedBeforeTheOperation`, `testPingUnansweredWithinTheConnectionTimeoutReplacesTheConnection`, `testRecentlyUsedConnectionIsNotPinged`, `testPingAfterIdleZeroTurnsTheCheckOff`, `testKeepaliveNeitherPingsNorDials`, `testOperationThatFailedOnTheConnectionMakesTheNextOneCheckItFirst`, `testJetStreamReplyDoesNotMakeTheNextOperationCheckTheConnection`, `testPullTheServerDidNotAnswerMakesTheNextOperationCheckTheConnection`, `testOnlyAPullTheServerDidNotAnswerMakesTheNextOneCheckTheConnection`, `testIdleTimeCountsFromTheEndOfAnEmptyPull`, `testSettlingAFailedDeliveryChecksTheConnectionFirst`, `testPingAfterIdleZeroTurnsTheCheckBeforeSettlingAFailedDeliveryOff`, `testBuildWithInvalidPingAfterIdleThrowsException`, `testTheWorkerClosesTheTransportWhenItStopsOnTheMessengerReleasesThatDoSo`, `testTheWorkerReadingTheWholePullFirstLeavesNoMessageHandledWhenTheSecondsDecodeFails`, Behat scenarios `A message sent after the server dropped the idle connection goes out` and `Without the check the message sent after the server dropped the connection fails`
 
 ### Subscription Limits
 
@@ -1434,6 +1832,167 @@ failure checks the connection first, as after any other failure on it (see
 below what the connection holds, and closes the connection right behind it.
 
 > **Tested by:** `testAtALimitOfOneThePullFailsWithATransportExceptionNamingTheLimit`, `testAtALimitOfOneAPullWhoseRefusalTheHeartbeatReadsFailsTheSameWay`, `testAtALimitOfTwoPullsDeliverAndAcknowledge`, `testALimitErrorTheServerClosesTheConnectionBehindKeepsTheCheckBeforeTheNextOperation`, `testALimitErrorTheServerClosesTheConnectionBehindLeavesAClosedClientThatIsReplacedWithoutACheck`, `testPullRefusedAtTheSubscriptionLimitFailsWithATransportExceptionAndTheNextOperationChecksTheConnection`, `testAutoSetupRetriedPullRefusedAtTheSubscriptionLimitFailsWithATransportException`, `testPullThatFailedOnTheConnectionOtherwisePropagatesAsItIs`
+
+### Permissions a Worker Needs
+
+A pull is a publish to `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`, with a reply inbox the worker subscribes to.
+A worker's NATS user therefore needs, besides the subscribe permission for the client's reply inboxes (`_INBOX.>`, or
+`<inbox_prefix>.>` with `inbox_prefix`; see [A User Limited to Its Own Inbox Prefix](#a-user-limited-to-its-own-inbox-prefix)):
+
+- **publish to `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`**, to pull;
+- publish to the reply subjects of the deliveries, to acknowledge, NAK or TERM them:
+  - `$JS.ACK.<stream>.<consumer>.>`, the v1 form NATS uses by default;
+  - `$JS.ACK.<domain>.<account-hash>.<stream>.<consumer>.>`, the v2 form, on a server with the feature flag
+    `js_ack_fc_v2` (`feature_flags { js_ack_fc_v2: true }`, NATS 2.14 and later, off by default). `<domain>` is the
+    JetStream domain, `_` when none is set, and `<account-hash>` the 8 characters the server derives from the
+    account's name: the third and fourth tokens of a delivery's reply subject. `$JS.ACK.*.*.<stream>.<consumer>.>`
+    grants it without naming them. A user with only the v1 form receives the deliveries of such a server but cannot
+    settle them: the delivery stays pending. With `ack_sync` the acknowledgement fails with the client's
+    `PermissionViolationException`; without it `ack()` returns as if it had worked;
+- publish to `<topic>`, for the copies Symfony's retries publish with `retry_via: copy` (the default), and with
+  `scheduled_messages` to `<topic>.delayed.>`, where a retry with a delay goes. `retry_via: nak` needs the same for
+  the retries it still publishes as a copy (see [Retrying through a NAK](#retrying-through-a-nak-retry_via-nak)).
+  Without it, the retry's publish after the handler's failure fails with `PermissionViolationException` on that
+  subject;
+- publish to `$JS.API.CONSUMER.INFO.<stream>.<consumer>`, for `messenger:stats`, the diagnosis of a pull's 503 and the
+  consumer's `max_deliver` with `retry_via: nak`;
+- with `scheduled_messages`, publish to `$JS.API.INFO`, for the JetStream API level that tells whether the JetStream
+  has message schedules. The setup and the first delayed send on a connection ask for it, a worker's retries with a
+  delay among them. Without it, the client logs an error line for the refusal once per connection, and the release
+  of the server the worker is connected to decides instead, as up to 5.12.2 (see
+  [Delayed / Scheduled Messages](#delayed--scheduled-messages));
+- with `scheduled_messages`, publish to `$JS.API.STREAM.INFO.<stream>`, and on a stream with interest retention to
+  `$JS.API.CONSUMER.LIST.<stream>`, for the check that the stream keeps the delayed messages (see
+  [Delayed / Scheduled Messages](#delayed--scheduled-messages)). A worker makes it before its first pull, in the setup
+  when `auto_setup` is on (next item). Without `auto_setup`, either read refused costs an error line from the client
+  and a warning that the stream could not be checked, once per worker process, and the pulls follow;
+- with `auto_setup`, what `messenger:setup-transports` needs: the stream and consumer management API under
+  `$JS.API.STREAM.` and `$JS.API.CONSUMER.`. With `scheduled_messages` too, the setup makes the same check before it
+  writes the stream, and `$JS.API.STREAM.INFO.<stream>` is then required: refused, it fails the setup, and with it the
+  `get()` or `send()` that ran it, before the first pull or publish (`Failed to setup NATS stream '<stream>': ...`, the
+  client's `PermissionViolationException` as the previous exception). A refused `$JS.API.CONSUMER.LIST.<stream>` is
+  let through with the warning there too, and the pulls follow.
+
+With `jetstream_domain` or `jetstream_api_prefix` set, every `$JS.API.` subject above goes out under
+`$JS.<domain>.API.` or under the prefix instead: with `jetstream_domain: hub`, a pull publishes to
+`$JS.hub.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`, not `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`. The server
+checks the subject the transport publishes to, so a grant of the `$JS.API.` form allows none of these calls: grant
+the subject the transport actually uses. The acknowledgement subjects (`$JS.ACK.`), `<topic>` and the reply inboxes
+(`_INBOX.>`, or `<inbox_prefix>.>` with `inbox_prefix`) keep their own names either way. The same applies to every
+other `$JS.API.` subject named elsewhere in this README. See
+[JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes) for the grants this makes on a leaf node and
+through an account import.
+
+When the failure transport is a NATS transport too, the worker's process sends the messages Symfony gives up on
+through it, with the credentials of that transport's DSN. They need both of these:
+
+- **publish to the failure transport's topic**, for the copy;
+- **subscribe to the client's reply inboxes (`_INBOX.>`, or `<inbox_prefix>.>` with the failure transport's own
+  `inbox_prefix`)**, where JetStream's acknowledgement of that publish arrives. The failure transport is a transport
+  of its own, with its own client and options: the worker's `inbox_prefix` does not reach it.
+
+Without the second, the send fails, and the worker stops before it settles the original, which stays pending. Which
+exception reaches the worker depends on `auto_setup` on the failure transport:
+
+- without it (the default), the client's `IDCT\NATS\Exception\ConnectionException`, as the publish threw it
+  (`request/reply is unavailable on this connection: the shared reply-inbox subscription "_INBOX.<inbox>.*" was
+  rejected by the server (permissions violation). ...`);
+- with it, a plain `\RuntimeException` from the failure transport's setup, which its first `send()` runs and whose
+  first request fails the same way before anything is published (`Failed to setup NATS stream '<stream>':
+  request/reply is unavailable ...`), with that `ConnectionException` as its `getPrevious()`.
+
+Both are `\RuntimeException`s (the client's `ConnectionException` extends its `NatsException`, a `\RuntimeException`).
+A `catch (ConnectionException $e)` takes only the first: to take both, catch `\RuntimeException` and check the
+exception or its `getPrevious()` for a `ConnectionException`.
+
+Without `auto_setup`, JetStream may already have stored the copy when the send fails, and redelivery can then produce
+another copy. Measured on nats-server 2.15.2, after two worker runs: two copies by default; one with
+`deduplicate: true` on the transport in the process that published the original, whose send gives the message the id
+the copy keeps, so that JetStream drops the copy sent again within the failure stream's duplicate window (see
+[Duplicate Protection](#duplicate-protection)); two again with `deduplicate: true` only in the worker's configuration
+of that transport, since the message then carries no id; none with `auto_setup` on the failure transport, whose setup
+failed before the first copy. With `auto_setup` the failure transport's credentials need what its setup needs as
+well.
+
+> **Tested by:** Behat scenario `A failure transport whose own user may publish to its topic and receive its replies takes one copy and the original is settled` (`nats_term.feature`), `testWithoutAutoSetupAFailureCopyWhoseReplyInboxIsRefusedThrowsTheClientsConnectionException`, `testWithAutoSetupTheFirstFailureCopyWhoseReplyInboxIsRefusedThrowsTheSetupsRuntimeException`, `testAStreamThatCannotBeReadIsLetThroughWithOneWarning`, `testWithAutoSetupAStreamThatCannotBeReadFailsTheSetupBeforeThePull`, `testWithAutoSetupTheFirstSendFailsTheSetupOnAStreamThatCannotBeRead`, `testWithAutoSetupAConsumerListThatCannotBeReadIsLetThroughWithOneWarning`
+
+The server refuses a pull the user may not publish with `-ERR 'Permissions Violation for Publish to "..."'` and keeps
+the connection open. Client 2.36.1 and later fail such a pull as soon as they read the refusal, with their
+`PermissionViolationException`, and `get()` throws Symfony's `TransportException` with it as the previous exception,
+naming the subject to grant:
+
+```text
+Cannot pull from NATS stream "orders", consumer "worker". Grant the worker permission to publish to "$JS.API.CONSUMER.MSG.NEXT.orders.worker".
+```
+
+Like any exception from `get()`, it ends a worker's run, so `messenger:consume` exits nonzero and a supervisor or health
+check sees it. Before, each refused pull waited `max_batch_timeout` plus a second and ended as an empty one: the worker
+ran on, reported nothing, and the messages waited for ever (#130). The refusal is no failure of the connection: the
+server answered and keeps it open, so a refused pull leaves the next operation subject to the usual `ping_after_idle`
+check, counted from the refused pull. With `auto_setup` the pull retried after re-provisioning gets the same treatment.
+
+What client 2.36.1 does not fail (its release notes):
+
+- **A pull that has received a message.** The message shows that the pull's own publish got through, so the client
+  takes a refusal of its subject for the answer to another publish, and the pull goes on to its usual end: its batch,
+  its expiry (`max_batch_timeout`) or a terminal status. `get()` returns what that pull received, and the worker's next
+  pull is the one that fails. A heartbeat does not count as a message.
+- **A refusal whose subject the client cannot match to the pull's**: a subject the account maps to another one, or a
+  stream or consumer name the server writes with `\u` escapes (ideaconnect/php-nats-jetstream-client#259). Such a
+  pull ends as an empty one once it expires, and the worker idles as before 2.36.1.
+
+> **Tested by:** `testPullRefusedForLackOfPermissionFailsWithATransportExceptionAndLeavesTheUsualIdleCheck`, `testAutoSetupPullRefusedForLackOfPermissionFailsWithATransportException`, Behat scenario `A worker whose user may not pull stops with the permission it needs`, the example `refused-pull.php`
+
+#### A User Limited to Its Own Inbox Prefix
+
+A grant of `_INBOX.>` lets a user subscribe to the replies of every client of the account that keeps the default
+prefix: their request replies and, with JetStream, the messages their pulls receive. NATS deployments that keep users
+apart give each one an inbox prefix of its own and grant only that. `inbox_prefix` (#195) sets the prefix of every inbox
+the transport's client subscribes to:
+
+- the request inbox, `<prefix>.<id>.*`, where the replies of `setup()`, the acknowledgement of `send()`, the message
+  count and an `ack_sync` acknowledgement arrive;
+- the pull inbox, `<prefix>.JS.FETCH.<id>`, one per pull, where the pulled messages arrive. It follows the prefix from
+  client 2.39.1, the lowest release the transport allows; before it, it stayed under `_INBOX`.
+
+```yaml
+framework:
+  messenger:
+    transports:
+      orders:
+        dsn: 'nats-jetstream://worker-a:%env(NATS_PASSWORD)%@nats.internal:4222/orders/orders.created'
+        options:
+          inbox_prefix: 'worker-a'
+```
+
+```text
+# The worker's user: publish as listed above, subscribe only under its own prefix.
+{ user: worker-a, password: "...", permissions: { publish: [...], subscribe: ["worker-a.>"] } }
+```
+
+- **One grant covers both inboxes: `<prefix>.>`.** A grant of `<prefix>.*.*` covers only the request inbox, since the
+  pull inbox has three tokens after the prefix and the request inbox's replies two.
+- **A prefix is a subject of non-empty tokens** without whitespace, control characters, `*` or `>`, such as `worker-a`
+  or `acc.w1`. An empty or blank value, a leading, trailing or double dot and a wildcard are refused when the transport
+  is built; the client would refuse them only at the first request of each connection.
+- **Give each user a prefix of its own.** Every user granted `<prefix>.>` can subscribe to the replies under it, the
+  pulled messages included.
+- **A NATS failure transport** has its own client and options: give it its own `inbox_prefix` when its user is limited
+  the same way.
+
+Without `inbox_prefix`, such a user cannot use the transport. Measured with client 2.42.0 on nats-server 2.15.3, as a
+user whose only subscribe grant is its own prefix:
+
+- `send()` fails with the client's `IDCT\NATS\Exception\ConnectionException`, `request/reply is unavailable on this
+  connection: the shared reply-inbox subscription "_INBOX.<inbox>.*" was rejected by the server (permissions
+  violation). Grant the account subscribe permission for the reply-inbox wildcard "_INBOX.>" to use
+  request()/requestMany().`, and `setup()` with a `\RuntimeException`, `Failed to setup NATS stream '<stream>': `
+  followed by the same message, that `ConnectionException` as its previous exception;
+- each `get()` fails with the same exception class, `JetStream pull fetch failed: the server rejected its reply-inbox
+  subscription "_INBOX.JS.FETCH.<id>": 'Permissions Violation for Subscription to "_INBOX.JS.FETCH.<id>"'`;
+- `messenger:stats` shows 0, as the count reads as 0 on any error.
+
+> **Tested by:** `testTheBuilderHandsThePrefixToTheClient`, `testTheBuilderTrimsThePrefix`, `testTheBuilderRefusesAPrefixThatIsNotASubjectOfNonEmptyTokens`, `testEveryInboxOfTheTransportIsUnderThePrefix`, the Behat feature `nats_inbox_prefix.feature`, the example `inbox-prefix.php`
 
 ### Automatic Reconnect
 
@@ -1491,14 +2050,19 @@ In a DSN: `?reconnect=true&max_reconnect_attempts=20`.
   empty queue, so a worker ends and its supervisor restarts it. The same loop runs for a failed first dial, so
   `messenger:setup-transports` against a server that is down fails only after it.
 - What a worker gets: it polls through an outage shorter than one recovery cycle without exiting, every pull
-  ending empty after `max_batch_timeout` plus a second. That includes the last moments of a graceful stop, which on
-  NATS 2.15 leave the connection open while the server stops each durable consumer on a file stream, in about 10 ms
-  each, and lame duck mode (`nats-server --signal ldm`, SIGUSR2), in which the server stops JetStream at once and
-  keeps the connections for its grace period (`lame_duck_grace_period`, 10 s by default) before it closes them and
-  exits: a pull written then gets 503, the same status a missing consumer gives. After a 503 the client asks for the
-  consumer once. The server going away leaves that question unanswered, and closes the connection or announces lame
-  duck mode, and the pull is an empty batch; a server that stays answers it, and the 503 keeps its reading as a
-  missing consumer (see [Note on a server that stops](#provisioning-the-stream--consumer)). Up to 5.8.0 that pull
+  ending empty after `max_batch_timeout` plus a second. On a server released before nats-server 2.14.10 and 2.15.3,
+  that includes the last moments of a graceful stop, which on NATS 2.15 leave the connection open while the server
+  stops each durable consumer on a file stream, in about 10 ms each, and lame duck mode (`nats-server --signal ldm`,
+  SIGUSR2), in which such a server stops JetStream at once and keeps the connections for its grace period
+  (`lame_duck_grace_period`, 10 s by default) before it closes them and exits: a pull written then gets 503, the same
+  status a missing consumer gives. nats-server 2.14.10 and 2.15.3 close the client connections before they stop
+  JetStream, and keep JetStream running in lame duck mode until they close the connections, so a worker on them sees
+  its connection close, or goes on pulling through the grace period, and gets no 503 from the stop. After a 503 the
+  client asks for the consumer. The server going away leaves that question unanswered, and closes the connection
+  or announces lame duck mode, and the pull is an empty batch; a server that stays answers it, and the 503 keeps its
+  reading as a missing consumer unless the answer is the consumer itself, which is an empty batch as well: a question
+  asked while the consumer's leader changes in a cluster goes unanswered, so after `request_timeout` without an answer
+  the transport asks once more (#201; see [Note on a server that stops](#provisioning-the-stream--consumer)). Up to 5.8.0 that pull
   ended the worker, with `JetStream pull request ended with status 503` or, with `auto_setup`, `Failed to setup NATS
   stream` (#106). Under a supervisor the worker starts again. `max_reconnect_attempts` sizes the cycle in attempts,
   not in seconds: the client's default of 10 gives about 109 s against a server that refuses connections,
@@ -1840,7 +2404,11 @@ What a process does when the server it is connected to goes away depends on
   worker polls on. `cluster-failover.php` stops the server a worker is connected to halfway through its
   messages: the worker receives the rest through another server, without an exception. A handler that fails
   or succeeds at that moment no longer stops the worker or loses its acknowledgement, in either retry mode (see
-  [A Handler Failing During the Loss](#a-handler-failing-during-the-loss)).
+  [A Handler Failing During the Loss](#a-handler-failing-during-the-loss)). A change of the leader of the worker's
+  consumer, after a crash of the server that led it (any release) or a stop of it (nats-server 2.15.3), costs one
+  empty `get()` of up to `request_timeout` instead of ending the worker, whichever server the worker is connected to
+  (#201, measured on loopback with the release binaries of nats-server 2.10.29 and 2.15.3; see
+  [Note on a server that stops](#provisioning-the-stream--consumer)).
 
 Measured on the test cluster (nats-server 2.15.1, client 2.28.0, PHP 8.5), a stream with three replicas, the
 DSN on the server that leads it, that server stopped with `docker stop`, `request_timeout` 10 and
@@ -1952,6 +2520,120 @@ those names, or set `tls_peer_name` to a name every server's certificate carries
 > `tls_required: true` the next dial reached it. A server advertising a name its certificate does not carry was
 > refused (`Peer certificate CN=... did not match expected CN=...`) until `tls_peer_name` named one it carries.
 
+## JetStream Domains and Leaf Nodes
+
+A NATS leaf node takes a hub's subjects to a site, a store or an edge service. When the hub runs JetStream under a
+domain and the leaf node has no JetStream of its own, the hub's JetStream answers a client on the leaf node only under
+`$JS.<domain>.API.>`. By default the transport sends its JetStream API requests to `$JS.API.`, where nothing answers on
+such a leaf node. With `jetstream_domain` set to the hub's domain every JetStream API request of the transport (the
+stream and consumer requests of `messenger:setup-transports` and `messenger:stats`, and a worker's pulls) goes to
+`$JS.<domain>.API.`, which the leaf node forwards to the hub. The stream and its consumer live on the hub.
+Publishes and acknowledgements keep their own subjects either way.
+
+The hub names its domain, and the leaf node connects to the hub's leaf node port and has no `jetstream` block:
+
+```text
+# The hub
+jetstream {
+    domain: hub
+}
+leafnodes {
+    port: 7422
+}
+
+# The leaf node
+leafnodes {
+    remotes: [
+        { url: "nats-leaf://hub.internal:7422" }
+    ]
+}
+```
+
+```yaml
+framework:
+  messenger:
+    transports:
+      orders:
+        # The leaf node of this site, with the hub's JetStream.
+        dsn: 'nats-jetstream://leaf.store.internal:4222/orders/orders.created'
+        options:
+          jetstream_domain: 'hub'
+      invoices:
+        # An account that imports another account's JetStream API under JS.from-a.API.
+        dsn: 'nats-jetstream://nats.internal:4222/invoices/invoices.created'
+        options:
+          jetstream_api_prefix: 'JS.from-a.API'
+```
+
+- **`jetstream_domain`** is the `domain` of the hub's `jetstream` block, one subject token. A domain with a `.`, `*`,
+  `>` or whitespace is refused when the transport is built, as the NATS client would refuse it at the first request.
+- **`jetstream_api_prefix`** is the prefix an account imports another account's JetStream API under (an import of
+  `$JS.API.>` with `to: "JS.from-a.API.>"`), with or without its trailing dot. A prefix with an empty token, a
+  wildcard or whitespace is refused. The prefix alone is not enough for that account: it needs what the client's
+  README lists under [Account imports](https://github.com/ideaconnect/php-nats-jetstream-client#account-imports),
+  among it the export of `$JS.API.>` with `response: stream`, an import of `$JS.ACK.>`, without which
+  acknowledgements, NAKs and TERMs reach nobody, and the subjects of the stream the transport publishes to, under
+  their own names. The transport needs no stream export of its inboxes through the import, with or without
+  `inbox_prefix`: the replies of its requests and its pulls come back as responses of the `$JS.API.>` import, and the
+  client's `_INBOX.*` stream exports are for calls the transport does not make.
+- **One or the other:** a domain stands for the prefix `$JS.<domain>.API.`, so the two options together are refused.
+- **Without the option**, on a leaf node without JetStream, `messenger:setup-transports` fails with
+  `No JetStream responder for subject $JS.API.STREAM.INFO.<stream>`, a worker's first pull fails with
+  `JetStream pull request ended with status 503`, and `messenger:stats` shows 0 while the hub's stream holds the
+  messages, as it does for a server it cannot ask. Only `send()` works, and only to a stream that exists already,
+  because a publish goes out on its own subject, which the leaf node forwards like any other.
+
+A worker's user on the leaf node needs the subjects of
+[Permissions a Worker Needs](#permissions-a-worker-needs) under `$JS.<domain>.API.` instead of `$JS.API.`, as here
+for the stream `orders` and its consumer `worker` with `jetstream_domain: hub`:
+
+```text
+# The leaf node: a worker's user for the stream "orders" and its consumer "worker" (jetstream_domain: hub)
+authorization {
+    users: [
+        { user: worker, password: "change-me", permissions: {
+            publish: { allow: [
+                "$JS.hub.API.CONSUMER.MSG.NEXT.orders.worker",
+                "$JS.hub.API.CONSUMER.INFO.orders.worker",
+                "$JS.ACK.orders.worker.>",
+                "orders.created"
+            ] }
+            subscribe: { allow: ["_INBOX.>"] }
+        } }
+    ]
+}
+```
+
+With `jetstream_api_prefix`, the same list with the prefix (`JS.from-a.API.`) in place of `$JS.hub.API.`, besides
+the imports the client's [Account imports](https://github.com/ideaconnect/php-nats-jetstream-client#account-imports)
+lists. These grants, on a leaf node and through an import, were measured end to end on nats-server 2.10.29, 2.11.17,
+2.12.15, 2.14.10 and 2.15.3. `scheduled_messages` and `auto_setup` need what
+[Permissions a Worker Needs](#permissions-a-worker-needs) lists for them, under the same domain or prefix. With
+`inbox_prefix`, the subscribe grant is `<inbox_prefix>.>` in place of `_INBOX.>` (see
+[A User Limited to Its Own Inbox Prefix](#a-user-limited-to-its-own-inbox-prefix)).
+
+Two things are different on a leaf node, measured on nats-server 2.10.29, 2.11.17, 2.12.15, 2.14.10 and 2.15.3:
+
+- **A missing consumer does not fail a pull.** On the hub a pull for a consumer that does not exist ends at once with
+  status 503: `get()` throws, or with `auto_setup` the transport creates the consumer and pulls again. Through a leaf
+  node the hub drops such a pull, which ends at the client's own deadline, `max_batch_timeout` plus a second, as an
+  empty batch: a worker whose consumer is missing gets empty pulls and no error. Create the stream and the consumer
+  before the workers start, with `messenger:setup-transports` or with `auto_setup` (which creates them at the first
+  use), and run `messenger:setup-transports` again after a consumer was deleted: with `auto_setup` a consumer deleted
+  while a worker runs is not created again. Through an account import the 503 comes as on the hub, and `auto_setup`
+  creates the consumer again.
+- **`scheduled_messages` follows the hub, nats mode's warning the leaf node.** With `scheduled_messages` the
+  transport asks the hub's JetStream for its API level, under the domain, and goes by that (#193): a leaf node before
+  2.12 in front of a hub of 2.12 or later sets up and sends delayed messages, and a leaf node of 2.12 or later in
+  front of an older hub is refused before the setup writes anything (`but the JetStream of this account reports API
+  level 1`). Only for a user who may not ask (`$JS.<domain>.API.INFO`) does the leaf node's release decide, as up to
+  5.12.2: on a leaf node of 2.12 or later in front of an older hub, that user's setup fails only after it has written
+  the stream, and the delayed messages it sends are stored on the hub and never delivered. Nats mode's warning about
+  a stream that loses what `max_deliver` stops still reads the release of the leaf node, not of the hub: for that
+  warning, run the leaf node on the hub's release.
+
+> **Tested by:** `testBuildAcceptsAJetStreamDomainOrApiPrefixFromTheOptionsAndTheDsnQuery`, `testBuildRefusesAJetStreamDomainOrApiPrefixTheClientWouldRefuse`, `testTheContextOfARealConnectHasTheApiPrefixOfTheDomainOrThePrefix`, `testSetupGetAndTheMessageCountSendTheirRequestsUnderTheDomainOrThePrefix`, `testReadmeLeafNodeOptionsAreAccepted`, the Behat scenarios `A transport on the leaf node with the hub's JetStream domain sets up, sends, counts and consumes` and `A transport on the leaf node without a JetStream domain meets no JetStream responder` (`nats_leaf_node.feature`), the example `leaf-node.php` (on the test hub and leaf node, `tests/nats/nats-hub.conf` and `nats-leaf.conf`); for `scheduled_messages` on a leaf node older than its hub, `testScheduledMessagesAskForTheApiLevelUnderTheDomainOrThePrefix` and the Behat scenario `A transport with scheduled messages on a leaf node older than 2.12 sets up and its delayed messages arrive through the hub` (on a second leaf node of the test hub, pinned to NATS 2.11). The first difference on a leaf node, nats mode's warning there and the account import are measured, not tested.
+
 ## Testing
 
 ### Unit Tests
@@ -2000,10 +2682,10 @@ composer test:mutation:check-log  # no mutant may be killed by the test harness 
 ```
 
 Configuration lives in `infection.json5`. It enforces a minimum MSI of 90% and a minimum covered MSI of
-95%; the suite scores 98.6% (1768 of 1793 mutants killed, with 100% mutation code coverage).
-[docs/TESTS.md](docs/TESTS.md#surviving-mutants) lists the 25 mutants that survive, with the reason for each:
-20 are equivalent, two make no difference with the real client, and three are caught by tests in a child process,
-which a mutant does not reach. CI runs all three commands on the PHP 8.5 job and
+95%. [docs/TESTS.md](docs/TESTS.md#mutation-testing) gives the score of the run it names, and lists the mutants
+that survive with the reason for each: most are equivalent, the others make no difference with the real client or
+are caught by tests in a child process, which a mutant does not reach.
+CI runs all three commands on the PHP 8.5 job and
 every day. Scores published before, 100% among them, were not
 real: in Infection's mutant processes the client's final classes could not be doubled, so every mutant their
 tests covered counted as killed.
@@ -2184,25 +2866,33 @@ framework:
 > server that is going away. After a shutdown the next operation checks the connection first. Every other
 > 409, `Consumer Deleted` among them, still triggers one re-provisioning attempt, and the 409s that report
 > configuration (`Consumer is push based`, `Exceeded MaxRequestBatch`) still propagate.
-> A pull written while a server is going away gets 503, as the server has stopped the consumer and not yet
-> closed the connection: in the last moments of a graceful stop (NATS 2.15 stops each durable consumer on a file
-> stream in about 10 ms), and for the whole grace period of lame duck mode, in which the server stops JetStream at
-> once and keeps the connections open (10 s by default). A missing consumer gives the same 503, so after a 503 the
+> A pull written while a server released before nats-server 2.14.10 and 2.15.3 is going away gets 503, as the
+> server has stopped the consumer and not yet closed the connection: in the last moments of a graceful stop (NATS
+> 2.15 stops each durable consumer on a file stream in about 10 ms), and for the whole grace period of lame duck
+> mode, in which such a server stops JetStream at once and keeps the connections open (10 s by default). nats-server
+> 2.14.10 and 2.15.3 close the client connections before they stop JetStream, and keep JetStream running in lame
+> duck mode until they close the connections, so a pull there sees the connection close, or is answered as usual
+> through the grace period, and gets no 503 from the stop. A missing consumer gives the same 503, so after a 503 the
 > transport asks the client why (`JetStreamContext::diagnoseNoResponders()`, client 2.29), in either mode; the
-> client asks for the consumer once (CONSUMER.INFO). A server that stays answers at once, with the consumer or with
-> 404, and the 503 keeps the reading above: `auto_setup` provisions again, and without it the 503 propagates. A
+> client asks for the consumer (CONSUMER.INFO). A server that stays usually answers at once. With 404 the 503 keeps
+> the reading above: `auto_setup` provisions again, and without it the 503 propagates. With the consumer the pull is
+> an empty batch: the consumer exists, nothing served its pulls for a moment, and `auto_setup` provisions nothing. A
 > server that is going away drops the reply, and closes the connection or announces lame duck mode: that pull is an
 > empty batch, and the next operation checks the connection first. The client stops waiting once the connection is
 > closed, being recovered or replaced by a reconnect, or its server announced lame duck mode, where it would
 > otherwise keep the question waiting until `request_timeout`; once the server has announced lame duck mode it asks
-> nothing more. A question that goes unanswered on a connection that stays keeps the 503's reading, after
+> nothing more. A question asked while the consumer's leader changes in a cluster goes unanswered on a connection that
+> stays: a member of the consumer's group that is not its leader drops it, and the next question reaches the new leader.
+> So after `request_timeout` without an answer on a connection that stays, the transport asks once more (#201): when
+> that question finds the consumer, the pull is an empty batch, after up to `request_timeout`; one that arrives while
+> the change still runs goes unanswered too. A question left unanswered twice keeps the 503's reading, after twice
 > `request_timeout`: a missing consumer is not hidden behind empty pulls. So does the question of a user allowed to pull
 > but not to ask for consumer info (`$JS.API.CONSUMER.INFO.<stream>.<consumer>`): the server refuses it at once, a
 > server going away as well as one that stays, and the client then watches the connection until `request_timeout` all
 > the same, so a server going away still makes that pull an empty batch, with `reconnect: true` while the client is
 > still reconnecting (client 2.30.1, #131).
 >
-> **Tested by:** `testA503FromAServerGoingAwayIsAnEmptyBatch`, `testTheOperationAfterAServerGoingAwayChecksTheConnectionTheClientHas`, `testA503KeepsItsReadingWhenTheServerAnswers`, `testA503KeepsItsReadingWhenNothingAnswersOnAConnectionThatStays`, `testWithTheRealClientAPullOnAStoppingServerIsAnEmptyBatchAndTheNextOneDialsAgain`, `testWithTheRealClientAndReconnectAPullOnAStoppingServerIsAnEmptyBatchWithoutWaitingForTheRequestTimeout`, `testWithTheRealClientAPullOnAServerInLameDuckModeIsAnEmptyBatchWhileTheConnectionStays`, Behat scenarios `A worker keeps consuming across a server restart` and `A worker keeps consuming across a server that leaves in lame duck mode`
+> **Tested by:** `testA503FromAServerGoingAwayIsAnEmptyBatch`, `testTheOperationAfterAServerGoingAwayChecksTheConnectionTheClientHas`, `testA503KeepsItsReadingWhenTheServerAnswers`, `testA503KeepsItsReadingWhenTheQuestionAskedAgainIsAnsweredWithoutTheConsumer`, `testA503WhoseQuestionFindsTheConsumerIsAnEmptyBatch`, `testA503KeepsItsReadingWhenNothingAnswersTwiceOnAConnectionThatStays`, `testWithTheRealClientAPullOnAStoppingServerIsAnEmptyBatchAndTheNextOneDialsAgain`, `testWithTheRealClientAndReconnectAPullOnAStoppingServerIsAnEmptyBatchWithoutWaitingForTheRequestTimeout`, `testWithTheRealClientAPullOnAServerInLameDuckModeIsAnEmptyBatchWhileTheConnectionStays`, `testWithTheRealClientA503WhoseQuestionAskedAgainFindsTheConsumerIsAnEmptyBatch`, `testWithTheRealClientARefusedQuestionOnAConnectionThatStaysReachesItsDeadlineAndThe503Propagates`, Behat scenarios `A worker keeps consuming across a server restart` and `A worker keeps consuming across a server that leaves in lame duck mode`
 
 > **Note on `replay_policy`:** the replay policy of a durable consumer is fixed when the consumer is
 > created. NATS rejects an update that changes it, in both directions: once a consumer exists as
@@ -2211,6 +2901,15 @@ framework:
 > consumer's own replay policy and applies the configured one only to a consumer that does not exist
 > yet. Changing it on a running deployment is a no-op until you delete the consumer and let setup
 > recreate it.
+
+> **Note on the consumer's metadata and description:** NATS takes setup's request for a consumer that
+> exists as an update that replaces the consumer's whole configuration. The transport has no option for
+> the consumer's `metadata` or `description`, so it sends back what the live consumer has: an entry or
+> a description another tool wrote, such as `nats consumer edit`, stays (measured on NATS 2.10.29 and
+> 2.15.3, on one server and on a cluster). The metadata goes back whole, as the server reported it, its
+> own `_nats.` entries included. An entry written while setup runs, between its
+> lookup of the consumer and its update, is lost: NATS has no conditional update of a consumer. Up to
+> 5.10.1 every setup cleared both fields.
 
 > **Note on the deny flags:** `stream_deny_delete` and `stream_deny_purge` can be switched on but never
 > off. NATS rejects an update that cancels either one, so on a stream that already denies deletes or
@@ -2232,20 +2931,36 @@ framework:
 > existing stream, and with `auto_setup` every `send()` and `get()` repeats that rejected update until the
 > two are staged. See [Stream Placement](#stream-placement) for the steps.
 
-> **Tested by:** `testSetupCreatesStreamAndConsumer`, `testSetupPassesConfiguredStreamOptions`, `testSetupPassesNewStreamPolicyOptions`, `testSetupPassesNewConsumerOptions`, `testSetupPassesStreamPlacementOnCreate`, `testSetupUpdateAppliesConfiguredStreamPlacementToAnExistingStream`, `testSetupUpdatePreservesServerStreamPlacementWhenNotConfigured`, `testAutoSetupProvisionsOnFirstSendOnce`, `testAutoSetupProvisionsOnFirstGet`, `testAutoSetupDisabledByDefaultDoesNotProvisionOnSend`, `testSetupUpdatesExistingStreamMergesSubjectsAndPreservesServerConfig`, Behat scenarios `Setup NATS stream with max age configuration`, `Setup command handles existing streams gracefully`, and `Custom consumer name is registered in JetStream`
+> **Tested by:** `testSetupCreatesStreamAndConsumer`, `testSetupPassesConfiguredStreamOptions`, `testSetupPassesNewStreamPolicyOptions`, `testSetupPassesNewConsumerOptions`, `testSetupPassesStreamPlacementOnCreate`, `testSetupUpdateAppliesConfiguredStreamPlacementToAnExistingStream`, `testSetupUpdatePreservesServerStreamPlacementWhenNotConfigured`, `testAutoSetupProvisionsOnFirstSendOnce`, `testAutoSetupProvisionsOnFirstGet`, `testAutoSetupDisabledByDefaultDoesNotProvisionOnSend`, `testSetupUpdatesExistingStreamMergesSubjectsAndPreservesServerConfig`, `testSetupSendsTheLiveConsumerMetadataBackWithTheServersEntries`, `testSetupSendsNoConsumerMetadataWhenTheLiveConsumerHasNone`, `testSetupSendsConsumerMetadataNamedZeroAndOneAsAMap`, `testSetupSendsAConsumerMetadataNameThatStartsWithANulByte`, `testSetupSendsNoConsumerMetadataOrDescriptionWithoutAConsumer`, `testSetupSendsTheConsumerMetadataOfTheLookupThatAnswered`, `testSetupSendsTheLiveConsumerDescriptionBack`, `testSetupSendsNoConsumerDescriptionWhenTheLiveConsumerHasNone`, Behat scenarios `Setup NATS stream with max age configuration`, `Setup command handles existing streams gracefully`, `Custom consumer name is registered in JetStream`, and `Setup again keeps the consumer metadata and the consumer description another client wrote`
 
 ### Delayed / Scheduled Messages
 
-**Requires NATS Server >= 2.12** with JetStream enabled. An older server has no message schedules and ignores the
-setting without a word, so the transport reads the server's version: `messenger:setup-transports` fails there,
-before it creates anything, and so does the send of a delayed message, which that server would store and never
-deliver. A message without a delay is sent as always.
+**Requires NATS Server >= 2.12** with JetStream enabled, on the servers whose JetStream holds the stream. An older
+server has no message schedules and ignores the setting without a word, so the transport asks that JetStream for its
+API level ([ADR-44](https://github.com/nats-io/nats-architecture-and-design/blob/main/adr/ADR-44.md)), once per
+connection and under `jetstream_domain` or `jetstream_api_prefix` when one is set: 2.12 reports level 2 or more,
+2.11 level 1, and an older server none. Below 2, `messenger:setup-transports` fails, before it creates anything,
+and so does the send of a delayed message, which that JetStream would store and never deliver. A message without a
+delay is sent as always. On a leaf node the level is the hub's, whatever the leaf node's release (see
+[JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes)); in a cluster the meta leader answers, with
+its own level.
 
 ```text
-The 'scheduled_messages' option requires NATS Server >= 2.12, but the connected server reports 2.10.29. Disable scheduled_messages or upgrade NATS.
+The 'scheduled_messages' option requires NATS Server >= 2.12, but the JetStream of this account reports no API level, and message schedules need API level 2. Disable scheduled_messages or upgrade NATS.
 ```
 
-> **Tested by:** `testSetupRefusesScheduledMessagesOnAServerWithoutSchedules`, `testSendRefusesToScheduleOnAServerWithoutSchedules`, `testSetupWithScheduledMessagesGoesOnWhenTheServerMaySchedule`, `testSendSchedulesOnAServerThatMaySchedule`, `testSetupWithoutScheduledMessagesDoesNotLookAtTheServersVersion`, `testSendWithoutAScheduleDoesNotLookAtTheServersVersion`, `testSetupConnectsBeforeItLooksAtTheServersVersion`, `testTheFirstDelayedSendConnectsBeforeItLooksAtTheServersVersion`, the example `delayed-messages.php`, which CI runs on the latest and on the oldest supported server
+When the level cannot be read, the version the connected server gave when the connection opened decides, as up to
+5.12.2, and the message says why. A user who may not publish to `$JS.API.INFO` is refused at once: the client logs
+an error line for the refusal, and the level is not asked again on that connection. A read that fails on the
+connection, gets no answer within `request_timeout` or gets a JetStream error decides that call alone, and the next
+setup or delayed send asks again. A server that gave no version, or one the transport cannot read, is then let
+through, for the server to decide. Measured with a user without that permission on a NATS 2.11.17 leaf node:
+
+```text
+The 'scheduled_messages' option requires NATS Server >= 2.12, but the connected server reports 2.11.17, and the JetStream API level could not be read (The server refused the request to "$JS.hub.API.INFO": Permissions Violation for Publish to "$JS.hub.API.INFO". No responder received it. Grant this connection's user permission to publish to "$JS.hub.API.INFO"). Disable scheduled_messages or upgrade NATS.
+```
+
+> **Tested by:** `testSetupRefusesScheduledMessagesOnAServerWithoutSchedules`, `testSendRefusesToScheduleOnAServerWithoutSchedules`, `testSetupWithScheduledMessagesGoesOnWhenTheServerMaySchedule`, `testSendSchedulesOnAServerThatMaySchedule`, `testSetupWithoutScheduledMessagesDoesNotLookAtTheServersVersion`, `testSendWithoutAScheduleDoesNotLookAtTheServersVersion`, `testSetupConnectsBeforeItLooksAtTheServersVersion`, `testTheFirstDelayedSendConnectsBeforeItLooksAtTheServersVersion`, `testSetupAndADelayedSendGoOnWhenTheJetStreamHasSchedulesThoughTheConnectedServerIsOlder`, `testSetupAndADelayedSendAreRefusedWhenTheJetStreamHasNoSchedules`, `testTheApiLevelIsReadOncePerConnection`, `testARefusedReadOfTheLevelLeavesItToTheVersionOfAnOlderServer`, `testARefusedReadOfTheLevelLeavesItToTheVersionOfANewerServer`, `testALevelReadThatGetsNoAnswerLeavesThisCallToTheVersionAndIsAskedAgain`, `testALevelReadThatFailsOtherwisePropagates`, `testScheduledMessagesAskForTheApiLevelUnderTheDomainOrThePrefix`, the Behat scenario `A transport with scheduled messages on a leaf node older than 2.12 sets up and its delayed messages arrive through the hub` (`nats_leaf_node.feature`), the example `delayed-messages.php`, which CI runs on the latest and on the oldest supported server
 
 **Not on a stream with interest retention that nothing listens on.** Such a stream stores nothing published to a
 subject no consumer has interest in, and the transport's consumer reads the topic alone, so a delayed message,
@@ -2263,12 +2978,16 @@ A durable consumer on `{topic}.delayed.>` that nobody pulls from gives the delay
 transport then goes on. Create the stream yourself first, with interest retention and the subjects `{topic}` and
 `{topic}.delayed.>`, then that consumer, then run the setup, which turns the stream's schedules on. ADR-51
 calls it a pinning consumer and prefers a separate work-queue stream for the schedules: the pinning consumer costs
-work on a replicated stream, and the delayed messages are lost again if it is deleted. A process that only publishes
-does not check the stream, and a stream or consumer list the transport's user may not read is let through with one
-warning. A stream that does not exist yet is checked at the next pull, and a read that fails on the connection makes
-the pull fail, as the pull's own failure would.
+work on a replicated stream, and the delayed messages are lost again if it is deleted. With `auto_setup: false`, a
+process that only publishes does not check the stream; with `auto_setup`, its first `send()` runs the setup, which
+checks it. Without `auto_setup`, the check before the first pull lets a stream or consumer list the transport's user
+may not read through with one warning. The setup of `auto_setup` reads the stream before it writes it, so there a
+stream the user may not read fails the setup, and with it the `get()` or `send()` that ran it, while a consumer list
+the user may not read is let through with the warning (see [Permissions a Worker Needs](#permissions-a-worker-needs)).
+A stream that does not exist yet is checked at the next pull, and a read that fails on the connection makes the pull
+fail, as the pull's own failure would.
 
-> **Tested by:** `testSetupRefusesScheduledMessagesOnAnInterestStreamNothingHasInterestIn`, `testSetupRefusesScheduledMessagesOnAnInterestStreamItWouldCreateWithoutCreatingIt`, `testSetupKeepsScheduledMessagesOnAnInterestStreamWithAConsumerOnTheDelayedSubjects`, `testSetupAsksForNoConsumersOnAStreamThatKeepsDelayedMessages`, `testTheFirstPullRefusesScheduledMessagesOnAnInterestStreamNothingHasInterestIn`, `testTheStreamIsCheckedOnceForAWorkerWhosePullsGoOn`, `testAStreamThatCannotBeReadIsLetThroughWithOneWarning`, `testWithoutScheduledMessagesAPullChecksNothing`, the Behat scenarios `scheduled_messages on an interest stream nothing has interest in the delayed subjects of is refused` and `Delayed messages on an interest stream are delivered while a consumer has interest in the delayed subjects` (`nats_delayed.feature`), the example `delayed-messages.php`
+> **Tested by:** `testSetupRefusesScheduledMessagesOnAnInterestStreamNothingHasInterestIn`, `testSetupRefusesScheduledMessagesOnAnInterestStreamItWouldCreateWithoutCreatingIt`, `testSetupKeepsScheduledMessagesOnAnInterestStreamWithAConsumerOnTheDelayedSubjects`, `testSetupAsksForNoConsumersOnAStreamThatKeepsDelayedMessages`, `testTheFirstPullRefusesScheduledMessagesOnAnInterestStreamNothingHasInterestIn`, `testTheStreamIsCheckedOnceForAWorkerWhosePullsGoOn`, `testAStreamThatCannotBeReadIsLetThroughWithOneWarning`, `testWithAutoSetupAStreamThatCannotBeReadFailsTheSetupBeforeThePull`, `testWithAutoSetupTheFirstSendFailsTheSetupOnAStreamThatCannotBeRead`, `testWithAutoSetupAConsumerListThatCannotBeReadIsLetThroughWithOneWarning`, `testWithoutAutoSetupASendChecksNoStream`, `testWithoutScheduledMessagesAPullChecksNothing`, the Behat scenarios `scheduled_messages on an interest stream nothing has interest in the delayed subjects of is refused` and `Delayed messages on an interest stream are delivered while a consumer has interest in the delayed subjects` (`nats_delayed.feature`), the example `delayed-messages.php`
 
 Enable `scheduled_messages` in the DSN to use Symfony's `DelayStamp` for deferred delivery:
 
@@ -2382,6 +3101,13 @@ The connection may hold only one subscription, and the transport needs two. Rais
 or the account's or user's subscription limit, to at least two (see [Subscription Limits](#subscription-limits)).
 
 > **Tested by:** `testAtALimitOfOneThePullFailsWithATransportExceptionNamingTheLimit`, `testAtALimitOfTwoPullsDeliverAndAcknowledge`
+
+**Error: "Cannot pull from NATS stream ... Grant the worker permission to publish to ..."**
+
+The worker's NATS user may not pull from the consumer: let it publish to the subject the message names,
+`$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` (see [Permissions a Worker Needs](#permissions-a-worker-needs)).
+
+> **Tested by:** `testPullRefusedForLackOfPermissionFailsWithATransportExceptionAndLeavesTheUsualIdleCheck`, Behat scenario `A worker whose user may not pull stops with the permission it needs`
 
 **Error: "Reconnect attempts exhausted"**
 
@@ -2530,7 +3256,7 @@ Contributions are welcome! Please ensure:
 - Functional tests pass: `composer test:functional` (if applicable)
 - `docs/TESTS.md` is kept up to date when tests are added, removed, or renamed
 - Each release has an entry in `docs/CHANGELOG.md` following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format
-- When a PR is merged or its features are adapted, a description is added to `docs/PRs/`
+- When a contributor's PR is merged or its features are adapted, a description is added to `docs/PRs/`
 
 ### Quick Development Workflow
 

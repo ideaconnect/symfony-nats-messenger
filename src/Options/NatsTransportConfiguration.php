@@ -33,6 +33,7 @@ final readonly class NatsTransportConfiguration
      * @param bool                 $ackSyncEnabled          True when acknowledgements should wait for server confirmation (double-ack)
      * @param bool                 $autoSetupEnabled        True when the transport should provision the stream/consumer on first use
      * @param bool                 $deduplicationEnabled    True when every published message gets an id JetStream deduplicates it by
+     * @param CredentialsFile|null $credentialsFile         The .creds file the client reads the JWT and the seed from on every connect, or null
      */
     public function __construct(
         public string $topic,
@@ -44,7 +45,19 @@ final readonly class NatsTransportConfiguration
         private bool $ackSyncEnabled = false,
         private bool $autoSetupEnabled = false,
         private bool $deduplicationEnabled = false,
+        private ?CredentialsFile $credentialsFile = null,
     ) {
+    }
+
+    /**
+     * Returns the .creds file of the creds_file option, which the client reads on every connect, or null without one.
+     *
+     * {@see \IDCT\NatsMessenger\NatsTransport::get()} asks it whether the JWT the file holds now has not expired, when the
+     * server ended a connection at the expiry of the JWT it logged in with.
+     */
+    public function credentialsFile(): ?CredentialsFile
+    {
+        return $this->credentialsFile;
     }
 
     /**
@@ -122,6 +135,32 @@ final readonly class NatsTransportConfiguration
     public function maxReconnectAttempts(): ?int
     {
         return $this->nullableIntOption(TransportOption::MAX_RECONNECT_ATTEMPTS);
+    }
+
+    /**
+     * Returns the JetStream domain whose JetStream the transport uses, or null for the JetStream of the connection's
+     * own account.
+     *
+     * With a domain every JetStream API request goes to `$JS.<domain>.API.` instead of `$JS.API.`: a leaf node without
+     * JetStream of its own reaches the JetStream of its hub this way. Publishes and acknowledgements keep their own
+     * subjects. {@see NatsTransport::connect()} hands it to the client's JetStream context. Trimmed, and null when blank
+     * or not a string or integer, as {@see TypeCoercion::nonBlankStringValue()} reads it; the builder refuses a blank
+     * value and one the client would refuse.
+     */
+    public function jetStreamDomain(): ?string
+    {
+        return TypeCoercion::nonBlankStringValue($this->options[TransportOption::JETSTREAM_DOMAIN->value] ?? null);
+    }
+
+    /**
+     * Returns the subject prefix the transport sends its JetStream API requests under in place of `$JS.API.`, or null to
+     * keep that one: the prefix an account imports another account's JetStream API under, such as `JS.from-a.API`. The
+     * client adds the trailing dot when it is missing. Read and checked as {@see jetStreamDomain()} is, which it
+     * excludes.
+     */
+    public function jetStreamApiPrefix(): ?string
+    {
+        return TypeCoercion::nonBlankStringValue($this->options[TransportOption::JETSTREAM_API_PREFIX->value] ?? null);
     }
 
     /**

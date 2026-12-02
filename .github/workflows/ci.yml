@@ -6,6 +6,14 @@ on:
   pull_request:
     branches: [ main, new-client ]
 
+# A pull request's run is cancelled, running or pending, when a newer commit of the same pull request starts one
+# (#170). A run started by a push to main or new-client has a group of its own, its run id: GitHub cancels a pending
+# run of a group whenever a newer run joins it, even without cancel-in-progress, and the run on main after a merge is
+# the one a release is checked against.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   test:
     # Named after the PHP version and client only, so a matrix value such as phpunit-args does not change the
@@ -109,6 +117,10 @@ jobs:
         timeout 60 bash -c 'until nc -z localhost 4229; do sleep 2; done'
         echo "Waiting for NATS (token) on port 4230..."
         timeout 60 bash -c 'until nc -z localhost 4230; do sleep 2; done'
+        echo "Waiting for the NATS leaf node and its hub on ports 4231 and 4232..."
+        timeout 60 bash -c 'until nc -z localhost 4231 && nc -z localhost 4232; do sleep 2; done'
+        echo "Waiting for the NATS leaf node older than message schedules on port 4233..."
+        timeout 60 bash -c 'until nc -z localhost 4233; do sleep 2; done'
         echo "All NATS servers are ready"
 
         # Verify monitoring endpoints
@@ -153,6 +165,15 @@ jobs:
     - name: Install functional test dependencies
       run: composer test:functional:setup
 
+    # The root installs the client when the job starts, the functional test app after the mutation tests, about
+    # 15 minutes later: a client release published in between turned the 8.5 leg red at the check below (#185).
+    # A partial update to the root's release gives both one release; it changes nothing when none came out.
+    - name: Use the unit tests' client release in the functional test app
+      working-directory: tests/functional
+      run: |
+        ROOT=$(composer --working-dir=../.. show idct/php-nats-jetstream-client | awk '/^versions/ {print $NF}')
+        composer update "idct/php-nats-jetstream-client:$ROOT" --prefer-dist --no-progress
+
     - name: Use the lowest client and Messenger releases in the functional test app
       if: matrix.client == 'lowest'
       working-directory: tests/functional
@@ -160,14 +181,16 @@ jobs:
         composer update idct/php-nats-jetstream-client symfony/messenger --prefer-lowest --prefer-dist --no-progress
         php ../../scripts/check-messenger-rejects-a-retry.php
 
-    # The functional test app installs the client on its own, so make sure it runs the release the unit tests
-    # above ran: otherwise the job would report the lowest release as tested while running another.
+    # The functional test app installs the client on its own, through the step above or the lowest leg's own step,
+    # so make sure it ends up running the release the unit tests above ran: otherwise the job would report the
+    # lowest release as tested while running another.
     - name: Check the functional test app runs the client release under test
       working-directory: tests/functional
       run: |
         APP=$(composer show idct/php-nats-jetstream-client | awk '/^versions/ {print $NF}')
         ROOT=$(composer --working-dir=../.. show idct/php-nats-jetstream-client | awk '/^versions/ {print $NF}')
         echo "functional test app: client $APP; unit tests: client $ROOT"
+        [ -n "$ROOT" ] || { echo "::error::Could not read the client release the unit tests ran"; exit 1; }
         [ "$APP" = "$ROOT" ] || { echo "::error::The functional test app runs client $APP, the unit tests ran $ROOT"; exit 1; }
 
     - name: Run functional tests
@@ -201,13 +224,16 @@ jobs:
         docker logs nats_test_stale || echo "Could not get the logs of the NATS that drops idle clients"
         docker logs nats_test_jwt || echo "Could not get the logs of the NATS in operator mode"
         docker logs nats_test_token || echo "Could not get the logs of the NATS with a token"
+        docker logs nats_test_hub || echo "Could not get the logs of the NATS hub"
+        docker logs nats_test_leaf || echo "Could not get the logs of the NATS leaf node"
+        docker logs nats_test_leaf_old || echo "Could not get the logs of the NATS leaf node older than message schedules"
         for server in nats_cluster_1 nats_cluster_2 nats_cluster_3; do
           docker logs --tail 200 "$server" || echo "Could not get the logs of $server"
         done
         echo "=== Docker Containers ==="
         docker ps -a
         echo "=== Network Status ==="
-        netstat -tlnp | grep -E ':(422[2-9]|4230)' || echo "NATS ports not listening"
+        netstat -tlnp | grep -E ':(422[2-9]|423[0-3])' || echo "NATS ports not listening"
 
     - name: Upload coverage reports
       uses: actions/upload-artifact@v7
@@ -238,7 +264,9 @@ jobs:
   # excluded here rather than failing for a documented reason.
   functional-oldest-nats:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The functional suite took 800 s and the examples 102 s of a 952 s job before the retry scenarios of #123,
+    # which add about three minutes; 20 minutes left too little for a slow runner.
+    timeout-minutes: 25
 
     # Job-level, not step-level: the Behat context starts NATS itself with a plain
     # `docker compose up -d` whenever it finds port 4222 closed. Without NATS_IMAGE in the
@@ -278,6 +306,8 @@ jobs:
         timeout 60 bash -c 'until nc -z localhost 4226 && nc -z localhost 4227 && nc -z localhost 4228; do sleep 2; done'
         timeout 60 bash -c 'until nc -z localhost 4229; do sleep 2; done'
         timeout 60 bash -c 'until nc -z localhost 4230; do sleep 2; done'
+        timeout 60 bash -c 'until nc -z localhost 4231 && nc -z localhost 4232; do sleep 2; done'
+        timeout 60 bash -c 'until nc -z localhost 4233; do sleep 2; done'
         docker exec nats_test nats-server --version
 
     - name: Set up functional tests
@@ -295,10 +325,12 @@ jobs:
 
     # Belt and braces for the same hazard: if anything recreated the containers from the default
     # image mid-run, the suite above proved nothing about the oldest supported server. The cluster the
-    # examples ran on is checked too, and so are the servers of the JWT and token logins.
+    # examples ran on is checked too, and so are the servers of the JWT and token logins and the leaf
+    # node with its hub. The second leaf node (nats_test_leaf_old) is left out: it is pinned to 2.11 on
+    # purpose, and its scenario is tagged @delayed, which this job skips.
     - name: Verify the suite really ran against the oldest supported server
       run: |
-        for server in nats_test nats_test_jwt nats_test_token nats_cluster_1 nats_cluster_2 nats_cluster_3; do
+        for server in nats_test nats_test_jwt nats_test_token nats_test_hub nats_test_leaf nats_cluster_1 nats_cluster_2 nats_cluster_3; do
           VERSION=$(docker exec "$server" nats-server --version)
           echo "$server: $VERSION"
           echo "$VERSION" | grep -q ' v2\.10\.' || {

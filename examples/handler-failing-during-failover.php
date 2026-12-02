@@ -23,12 +23,11 @@
 
 declare(strict_types=1);
 
-require __DIR__ . '/_bootstrap.php';
+require __DIR__ . '/_retry_via.php';
 
 use Composer\InstalledVersions;
 use IDCT\NATS\JetStream\JetStreamContext;
 use IDCT\NatsMessenger\NatsTransport;
-use Psr\Container\ContainerInterface;
 use Symfony\Component\EventDispatcher\EventDispatcher;
 use Symfony\Component\Messenger\Envelope;
 use Symfony\Component\Messenger\Event\WorkerRunningEvent;
@@ -46,29 +45,14 @@ foreach (array_keys(EXAMPLE_CLUSTER) as $server) {
     requireDockerFor('handler-failing-during-failover', $server);
 }
 
-/** The service locators the retry listener takes, holding the one transport and the one strategy. */
-$locator = static fn (object $service): ContainerInterface => new class ($service) implements ContainerInterface {
-    public function __construct(private readonly object $service)
-    {
-    }
-
-    public function get(string $id): object
-    {
-        return $this->service;
-    }
-
-    public function has(string $id): bool
-    {
-        return true;
-    }
-};
-
 $results = [];
 foreach (['symfony', 'nats'] as $retryHandler) {
     $stream = exampleStream('handler_failover_' . $retryHandler);
     // ack_wait 30 s: a NAK or retry copy lost on the way would bring the message back only after it, past the
-    // worker's time limit.
-    $query = 'stream_replicas=3&retry_handler=' . $retryHandler . '&nak_delay=1&ack_wait=30';
+    // worker's time limit. nak_delay is in nats mode only: with retry_handler: symfony it has no effect, and now
+    // logs a warning (#117).
+    $nakDelay = $retryHandler === 'nats' ? '&nak_delay=1' : '';
+    $query = 'stream_replicas=3&retry_handler=' . $retryHandler . $nakDelay . '&ack_wait=30';
 
     // messenger:setup-transports, through any server of the cluster.
     $setup = new NatsTransport(clusterDsn('nats_cluster_1', $stream, $query), [], new PhpSerializer());
@@ -76,7 +60,7 @@ foreach (['symfony', 'nats'] as $retryHandler) {
     $setup->close();
 
     // The worker connects to the server that leads the stream, the one its handler stops.
-    $leader = streamPeers(clusterStreamInfo($stream))[0];
+    $leader = waitForStreamLeader($stream);
     $logger = new ExampleLogger();
     $worker = new NatsTransport(
         clusterDsn($leader, $stream, $query),
@@ -106,7 +90,7 @@ foreach (['symfony', 'nats'] as $retryHandler) {
 
         // What `messenger:consume` wires up, with a worker that stops once the message was handled, or after 15 s.
         $dispatcher = new EventDispatcher();
-        $dispatcher->addSubscriber(new SendFailedMessageForRetryListener($locator($worker), $locator(new MultiplierRetryStrategy(3, 1000, 2))));
+        $dispatcher->addSubscriber(new SendFailedMessageForRetryListener(locatorOf($worker), locatorOf(new MultiplierRetryStrategy(3, 1000, 2))));
         $dispatcher->addSubscriber(new StopWorkerOnTimeLimitListener(15));
         $dispatcher->addListener(WorkerRunningEvent::class, static function (WorkerRunningEvent $event) use (&$attempts): void {
             if (count($attempts) >= 2) {
@@ -116,9 +100,8 @@ foreach (['symfony', 'nats'] as $retryHandler) {
         (new Worker(['nats' => $worker], $bus, $dispatcher))->run(['sleep' => 100000]);
 
         $waited = count($attempts) >= 2 ? $attempts[1] - $failedAt : 0.0;
-        $info = clusterStreamInfo($stream, $leader === 'nats_cluster_1' ? 'nats_cluster_2' : 'nats_cluster_1');
-        $newLeader = streamPeers($info)[0] ?? 'none';
-        $consumer = withClusterJetStream($newLeader === 'none' ? 'nats_cluster_1' : $newLeader, static fn (JetStreamContext $jetStream): array => $jetStream->getConsumer($stream, 'client')->await()->raw);
+        $newLeader = waitForStreamLeader($stream, $stopped);
+        $consumer = withClusterJetStream($newLeader, static fn (JetStreamContext $jetStream): array => $jetStream->getConsumer($stream, 'client')->await()->raw);
 
         // symfony mode: the retry copy is stored at once (scheduled messages are off, so its delay stamp has no
         // effect), well before request_timeout (10 s). nats mode: the message comes back after nak_delay (1 s).

@@ -23,14 +23,15 @@ use function Amp\async;
  *    connection stays open; an UNSUB frees its slot;
  *  - a publish to the stream's subject with a reply subject is stored and acknowledged on the subscription that
  *    covers the reply subject, the client's request inbox ("<prefix>.*"), and on nothing when none does;
- *  - a pull ("$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>") on an inbox the session holds gets the stored messages
- *    not delivered yet, up to its batch, each with an ack subject, and status 408 when fewer were there, as a pull
- *    that found no more messages ends; a pull on an inbox the session does not hold gets nothing, since nothing is
- *    subscribed to deliver to;
+ *  - a pull ("$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>", or under the API prefix the constructor was given) on an
+ *    inbox the session holds gets the stored messages not delivered yet, up to its batch, each with an ack subject,
+ *    and status 408 when fewer were there, as a pull that found no more messages ends; a pull on an inbox the session
+ *    does not hold gets nothing, since nothing is subscribed to deliver to;
+ *  - an account info request ("<prefix>INFO") gets {@see $accountInfoReply}, and nothing while that is null;
  *  - a CONSUMER.INFO request of the consumer gets {@see $consumerInfoReply}, and nothing while that is null; with
  *    {@see $lameDuckOnConsumerInfo} the server says it is going away instead (an INFO that carries `ldm`); with
  *    {@see $refuseConsumerInfo} it is refused with a permissions violation, and {@see $afterTheRefusal} says what the
- *    server does next;
+ *    server does next; the first {@see $unansweredConsumerInfoQuestions} of them do not get {@see $consumerInfoReply};
  *  - a publish to an ack subject is recorded.
  * The stream's messages, the deliveries and the acknowledgements outlive a session, as on a real server.
  *
@@ -40,7 +41,8 @@ use function Amp\async;
  *    waits for its write, the client's heartbeat is the only other reader;
  *  - limitErrorAndCloseOnNextWriteContaining(): the closing form. The server answers the next write that contains a
  *    needle with "-ERR 'maximum subscriptions exceeded'" alone, as nats-server does when an account's limit is lowered
- *    below what the connection holds, and closes the connection 20 ms later. serverClose() completes once it has;
+ *    below what the connection holds, and closes that connection 20 ms later; a connection the client opened in the
+ *    meantime stays open. serverClose() completes once that close has run;
  *  - {@see $pullsFindNoResponder}: every pull ends with status 503, as nats-server ends one when nothing is subscribed
  *    to the consumer's pull subject: the consumer is missing, or a server that stops gracefully has stopped it (#106).
  *
@@ -54,10 +56,16 @@ final class SubscriptionLimitNatsServer implements TransportInterface
     /** {@see $afterTheRefusal}: the server closes the connection. */
     public const CLOSE = 'close';
 
-    /** {@see $afterTheRefusal}: the server announces lame duck mode, naming another server to move to. */
+    /**
+     * {@see $afterTheRefusal}: the server announces lame duck mode, naming another server to move to, then closes
+     * the connection at the client's next read of the session that sent the notice, as nats-server closes it at
+     * the end of its grace period. Client 2.37.1 and later stay on the server until that close
+     * (php-nats-jetstream-client#265); earlier releases move to the named server at the notice itself.
+     */
     public const LAME_DUCK_TO_ANOTHER_SERVER = 'lame duck to another server';
 
-    private const INFO = 'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","proto":1,"jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n";
+    /** The INFO of each session; %s is the server's version. */
+    private const INFO = 'INFO {"server_id":"S1","server_name":"n1","version":"%s","proto":1,"jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n";
 
     /** How many subscriptions a session holds before it refuses a SUB. */
     public int $limit = PHP_INT_MAX;
@@ -78,6 +86,13 @@ final class SubscriptionLimitNatsServer implements TransportInterface
     public ?string $consumerInfoReply = null;
 
     /**
+     * The JSON an account info request ("<prefix>INFO", under the server's API prefix) gets, or null to leave it
+     * unanswered, as nothing answers it on a leaf node without JetStream under any other prefix. The JetStream API
+     * level (ADR-44) is its `api.level`.
+     */
+    public ?string $accountInfoReply = null;
+
+    /**
      * Whether a CONSUMER.INFO request of the consumer that gets no {@see $consumerInfoReply} is followed by an INFO that
      * carries `ldm`, as a server in lame duck mode sends its clients once it has stopped JetStream, whose API answers
      * nothing from then on; the connection stays open (#106).
@@ -96,14 +111,38 @@ final class SubscriptionLimitNatsServer implements TransportInterface
      * What the server does, once, on the client's first read after the read that took that refusal: nothing while null;
      * with {@see CLOSE} it closes the connection, so that the read meets EOF, as a server that stops gracefully does;
      * with {@see LAME_DUCK_TO_ANOTHER_SERVER} it sends an INFO that carries `ldm` and `connect_urls`, as a server in
-     * lame duck mode does in a cluster. The client reads right after a refused question only to watch the connection
-     * (client 2.30.0 and later), so that read is the diagnosis's watch (#131).
+     * lame duck mode does in a cluster, then closes the connection at the client's next read of that session, as
+     * nats-server does at the end of its grace period (see the constant). The client reads right after a refused
+     * question only to watch the connection (client 2.30.0 and later), so that read is the diagnosis's watch (#131).
      */
     public ?string $afterTheRefusal = null;
+
+    /**
+     * How many CONSUMER.INFO requests of the consumer go unanswered before {@see $consumerInfoReply} answers, lowered
+     * by one for each, as nats-server leaves a question unanswered while the consumer's leader changes and answers the
+     * next one from the new leader (#201).
+     */
+    public int $unansweredConsumerInfoQuestions = 0;
+
+    /**
+     * Whether a STREAM.CREATE request of the stream and a CONSUMER.CREATE request of the consumer, under the server's
+     * API prefix, get the reply nats-server sends once it has made them, which echoes the configuration the request
+     * asked for, so that setup() runs to its end (#173), and a STREAM.INFO request of the stream gets "stream not
+     * found", as before the stream is made. Off, they get nothing.
+     */
+    public bool $answersSetup = false;
 
     private readonly string $pullSubject;
 
     private readonly string $consumerInfoSubject;
+
+    private readonly string $streamCreateSubject;
+
+    private readonly string $consumerCreateSubject;
+
+    private readonly string $streamInfoSubject;
+
+    private readonly string $accountInfoSubject;
 
     /** The index of the latest session: 0 for the first connect(), 1 for the next, ... */
     private int $session = -1;
@@ -137,6 +176,9 @@ final class SubscriptionLimitNatsServer implements TransportInterface
     /** The needle of the write the server answers with the limit -ERR before it closes the connection. */
     private ?string $closeOn = null;
 
+    /** The -ERR that write is answered with. */
+    private string $closeOnError = self::LIMIT_ERR;
+
     /** @var DeferredFuture<null>|null Completed once the server closed the connection behind the -ERR. */
     private ?DeferredFuture $serverClose = null;
 
@@ -149,13 +191,30 @@ final class SubscriptionLimitNatsServer implements TransportInterface
     /** Whether the client has read the refusal {@see $afterTheRefusal} acts after, on the live session. */
     private bool $refusalRead = false;
 
+    /**
+     * The session a lame-duck notice ({@see LAME_DUCK_TO_ANOTHER_SERVER}) was sent on, closed at the client's next
+     * read of that same session; null while nothing is waiting to close.
+     */
+    private ?int $closesAtNextRead = null;
+
+    /**
+     * $apiPrefix is the prefix of the JetStream API subjects the server answers on, as a hub's JetStream answers a leaf
+     * node under `$JS.<domain>.API.` (#173). A request under any other prefix gets nothing, as on a leaf node without
+     * JetStream of its own. $version is the NATS release the INFO of each session reports.
+     */
     public function __construct(
         private readonly string $streamName,
         private readonly string $topic,
         string $consumer,
+        string $apiPrefix = '$JS.API.',
+        private readonly string $version = '2.12.0',
     ) {
-        $this->pullSubject = '$JS.API.CONSUMER.MSG.NEXT.' . $streamName . '.' . $consumer;
-        $this->consumerInfoSubject = '$JS.API.CONSUMER.INFO.' . $streamName . '.' . $consumer;
+        $this->pullSubject = $apiPrefix . 'CONSUMER.MSG.NEXT.' . $streamName . '.' . $consumer;
+        $this->consumerInfoSubject = $apiPrefix . 'CONSUMER.INFO.' . $streamName . '.' . $consumer;
+        $this->streamCreateSubject = $apiPrefix . 'STREAM.CREATE.' . $streamName;
+        $this->consumerCreateSubject = $apiPrefix . 'CONSUMER.CREATE.' . $streamName . '.' . $consumer;
+        $this->streamInfoSubject = $apiPrefix . 'STREAM.INFO.' . $streamName;
+        $this->accountInfoSubject = $apiPrefix . 'INFO';
         $this->wake = new DeferredFuture();
     }
 
@@ -165,7 +224,7 @@ final class SubscriptionLimitNatsServer implements TransportInterface
         $this->live = true;
         $this->subscriptions = [];
         $this->refusalRead = false;
-        $this->reads = [$this->nonce === null ? self::INFO : str_replace('INFO {', 'INFO {"nonce":"' . $this->nonce . '",', self::INFO)];
+        $this->reads = [$this->nonce === null ? $this->info() : str_replace('INFO {', 'INFO {"nonce":"' . $this->nonce . '",', $this->info())];
         $this->wakeReaders();
 
         return Future::complete();
@@ -188,10 +247,13 @@ final class SubscriptionLimitNatsServer implements TransportInterface
             foreach ($frames as $frame) {
                 $this->record($frame['op'], $frame['args'][0] ?? '');
             }
-            $this->send(self::LIMIT_ERR);
+            $this->send($this->closeOnError);
             $serverClose = $this->serverClose;
-            EventLoop::delay(0.02, function () use ($serverClose): void {
-                $this->endSession();
+            $session = $this->session;
+            EventLoop::delay(0.02, function () use ($serverClose, $session): void {
+                if ($this->session === $session) {
+                    $this->endSession();
+                }
                 $serverClose?->complete();
             });
 
@@ -255,6 +317,11 @@ final class SubscriptionLimitNatsServer implements TransportInterface
         $session = $this->session;
 
         return async(function () use ($cancellation, $session): string {
+            if ($this->closesAtNextRead === $session && $this->live && $this->session === $session) {
+                $this->closesAtNextRead = null;
+                $this->endSession();
+            }
+
             if ($this->refusalRead && $this->live && $this->session === $session) {
                 $this->refusalRead = false;
                 $after = $this->afterTheRefusal;
@@ -262,7 +329,8 @@ final class SubscriptionLimitNatsServer implements TransportInterface
                 if ($after === self::CLOSE) {
                     $this->endSession();
                 } elseif ($after === self::LAME_DUCK_TO_ANOTHER_SERVER) {
-                    $this->send(str_replace('"headers":true', '"headers":true,"ldm":true,"connect_urls":["127.0.0.1:4333"]', self::INFO));
+                    $this->send(str_replace('"headers":true', '"headers":true,"ldm":true,"connect_urls":["127.0.0.1:4333"]', $this->info()));
+                    $this->closesAtNextRead = $session;
                 }
             }
 
@@ -309,17 +377,28 @@ final class SubscriptionLimitNatsServer implements TransportInterface
 
     /**
      * The closing form: the next write that contains $needle is answered with the limit -ERR alone, and the server
-     * closes the connection 20 ms later. One-shot.
+     * closes that connection 20 ms later; a connection the client opened in the meantime stays open. One-shot.
      */
     public function limitErrorAndCloseOnNextWriteContaining(string $needle): void
     {
+        $this->errorAndCloseOnNextWriteContaining($needle, self::LIMIT_ERR);
+    }
+
+    /**
+     * The same with another -ERR, such as "-ERR 'User Authentication Expired'", which nats-server sends at the expiry of
+     * the JWT a connection logged in with before it closes that connection; a connection the client opened in the
+     * meantime stays open. One-shot.
+     */
+    public function errorAndCloseOnNextWriteContaining(string $needle, string $error): void
+    {
         $this->closeOn = $needle;
+        $this->closeOnError = $error;
         $this->serverClose = new DeferredFuture();
     }
 
     /**
-     * Completes once the server has closed the connection behind the -ERR (see
-     * {@see limitErrorAndCloseOnNextWriteContaining()}).
+     * Completes 20 ms after the -ERR, once the server's close of that connection has run (nothing to close when the
+     * client closed it first; see {@see limitErrorAndCloseOnNextWriteContaining()}).
      *
      * @return Future<null>
      */
@@ -431,13 +510,37 @@ final class SubscriptionLimitNatsServer implements TransportInterface
         }
 
         $this->record('PUBLISH', $subject);
+        if ($this->answersSetup && $replyTo !== null && ($subject === $this->streamCreateSubject || $subject === $this->consumerCreateSubject)) {
+            $request = json_decode($body, true, 512, JSON_THROW_ON_ERROR);
+            assert(is_array($request));
+            $this->reply($replyTo, (string) json_encode($subject === $this->streamCreateSubject
+                ? ['config' => $request, 'state' => ['messages' => count($this->stream)]]
+                : ['stream_name' => $this->streamName, 'name' => $request['config']['durable_name'] ?? null, 'config' => $request['config'] ?? []]));
+
+            return;
+        }
+
+        if ($this->answersSetup && $replyTo !== null && $subject === $this->streamInfoSubject) {
+            $this->reply($replyTo, '{"error":{"code":404,"err_code":10059,"description":"stream not found"}}');
+
+            return;
+        }
+
+        if ($subject === $this->accountInfoSubject && $replyTo !== null) {
+            if ($this->accountInfoReply !== null) {
+                $this->reply($replyTo, $this->accountInfoReply);
+            }
+
+            return;
+        }
+
         if ($subject === $this->consumerInfoSubject && $replyTo !== null) {
             if ($this->refuseConsumerInfo) {
                 $this->send(self::refusalOf($subject));
-            } elseif ($this->consumerInfoReply !== null) {
+            } elseif ($this->consumerInfoReply !== null && $this->answersTheQuestion()) {
                 $this->reply($replyTo, $this->consumerInfoReply);
             } elseif ($this->lameDuckOnConsumerInfo) {
-                $this->send(str_replace('"headers":true', '"headers":true,"ldm":true', self::INFO));
+                $this->send(str_replace('"headers":true', '"headers":true,"ldm":true', $this->info()));
             }
 
             return;
@@ -447,6 +550,18 @@ final class SubscriptionLimitNatsServer implements TransportInterface
             $this->stream[] = ['headers' => $headers, 'payload' => $body];
             $this->reply($replyTo, (string) json_encode(['stream' => $this->streamName, 'seq' => count($this->stream)]));
         }
+    }
+
+    /** Whether a CONSUMER.INFO request gets its reply: not while {@see $unansweredConsumerInfoQuestions} is left. */
+    private function answersTheQuestion(): bool
+    {
+        if ($this->unansweredConsumerInfoQuestions > 0) {
+            $this->unansweredConsumerInfoQuestions--;
+
+            return false;
+        }
+
+        return true;
     }
 
     private function pull(string $inbox, string $request): void
@@ -506,6 +621,12 @@ final class SubscriptionLimitNatsServer implements TransportInterface
                 return;
             }
         }
+    }
+
+    /** The INFO the server sends when a session starts, with its version. */
+    private function info(): string
+    {
+        return sprintf(self::INFO, $this->version);
     }
 
     /** The -ERR nats-server answers a publish to $subject with when the user may not publish to it. */

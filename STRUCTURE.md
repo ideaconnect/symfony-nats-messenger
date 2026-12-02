@@ -16,7 +16,7 @@ Symfony Messenger  ──dispatch──▶  NatsTransportFactory ──▶ NatsT
 - **Symfony side:** the library implements `TransportInterface`, `MessageCountAwareInterface`,
   and `SetupableTransportInterface`, so it plugs into `messenger:consume`, `messenger:setup-transports`,
   and the failure/retry machinery like any first-party transport.
-- **NATS side:** every operation goes through the async `idct/php-nats-jetstream-client` (`^2.30.1`,
+- **NATS side:** every operation goes through the async `idct/php-nats-jetstream-client` (`^2.39.1`,
   amphp-based). Calls return `Amp\Future`; the transport resolves them synchronously with `->await()`
   because Symfony Messenger's transport contract is blocking.
 
@@ -67,7 +67,7 @@ tests/
 │   ├── ComposerScriptsTest.php                 # composer test:functional runs past Composer's process timeout
 │   ├── SubscriptionLimitPullTest.php           # pulls at the subscription limit, real client over a scripted server
 │   ├── UnansweredPullTest.php                  # a pull the server never answered calls for a connection check
-│   ├── GracefulStopPullTest.php                # a pull's 503 from a server going away is an empty batch (#106)
+│   ├── GracefulStopPullTest.php                # a pull's 503 from a server going away or a change of the consumer's leader is an empty batch (#106, #201)
 │   ├── ReconnectModeTest.php                   # reconnect: true, the real client over a connection that fails like a real one
 │   ├── RunTestsWithPausesTest.php              # composer test:unit:paused really stops the tests and keeps PHPUnit's exit code
 │   ├── LoginCombinationsTest.php               # every combination of credentials: refused when built, or through the real client
@@ -82,25 +82,32 @@ tests/
 │       ├── AbstractEnveloperSerializerTest.php
 │       └── IgbinarySerializerTest.php
 ├── functional/                                 # Behat - requires a running NATS server (Docker)
-│   ├── features/*.feature                      # setup, batching, consumer, nak, term, retry_via, delayed, tls, mtls, stream_limits, nkey, jwt, token
+│   ├── features/*.feature                      # setup, batching, consumer, nak, term, retry_via, retry_copy, delayed,
+│   │                                           # tls, mtls, stream_limits, nkey, jwt, token, pull_permission, ack_sync,
+│   │                                           # auto_setup, deduplicate, idle_connection, keepalive, large_messages,
+│   │                                           # leaf_node, max_deliver, reconnect, stream_placement, type_coercion
 │   ├── tests/Behat/NatsSetupContext.php        # all step definitions
 │   └── src/, config/, bin/, public/            # a minimal Symfony app exercising the transport end-to-end
 └── nats/                                       # Docker Compose + NATS configs + test TLS certificate generator
                                                 # (nats-cluster*.conf: the three-server cluster "east" for the examples;
                                                 # nats-jwt.conf: the server in operator mode; nats-token.conf: the server
                                                 # with a token; auth/: the generator of the NKey and JWT credentials)
+                                                # consumer-info-proxy.php: drops consumer info requests (#127)
 
 examples/                                       # Runnable scripts, one per behaviour (composer examples)
 ├── _bootstrap.php                              # shared setup: autoloader, server, stream, test cluster and docker helpers
-├── _retry_via.php                              # shared by the retry-via-* examples: Symfony's Worker with its retry and
-                                                # failure-transport listeners, and a record of one run
+├── _retry_via.php                              # shared by the examples that wire Symfony's retry listener: Symfony's Worker
+                                                # with its retry and failure-transport listeners, and a record of one run
+├── _signing-service.php                        # the process that holds the seed: used by external-signer and by the signer
+                                                # scenarios of nats_nkey.feature and nats_jwt.feature
 └── *.php                                       # send-and-consume, duplicate-protection, nats-retry, request-timeout, keepalive,
                                                 # connection-checks, jwt-login, nkey-login, token-login, reconnect, cluster-failover,
-                                                # handler-failing-during-failover, handler-succeeding-during-failover,
+                                                # handler-failing-during-failover, handler-succeeding-during-failover, nats-retry-on-a-cluster,
                                                 # stream-placement, delayed-messages, retry-via-nak, retry-via-nak-edge-cases,
-                                                # retry-via-nak-past-max-deliver, retry-via-nak-server-behaviour,
+                                                # retry-via-nak-past-max-deliver, retry-via-nak-consumer-info, retry-via-nak-server-behaviour,
                                                 # retry-via-nak-across-a-restart, retry-via-copy-or-nak,
-                                                # nats-retry-several-handlers
+                                                # nats-retry-several-handlers, retry-via-copy, nats-retry-backoff, external-signer,
+                                                # serializer-exception, refused-pull, inbox-prefix, creds-login, leaf-node
 
 scripts/
 ├── run-examples.sh                             # runs examples/*.php, strict mode for CI
@@ -162,6 +169,13 @@ Cross-cutting behavior:
   `request_timeout`, when that is shorter); `keepalive()` skips the check.
 - **Pull consumers, explicit ACK.** Messages are only considered processed once explicitly ACK'd;
   this is what makes `retry_handler` and shared-consumer load balancing work.
+- **`scheduled_messages` on an interest stream.** `setup()`, before it writes the stream, and `get()`, before a
+  worker's first pull, refuse a stream with interest retention where no consumer's filter covers the delayed
+  subjects: NATS would store none of the delayed messages (`assertTheStreamKeepsDelayedMessages()`).
+- **`retry_via: nak` and the consumer's `max_deliver`.** `send()` leaves Symfony's retry copy out, for `ack()` or
+  `reject()` to NAK the delivery, only when the delivery is not the last one the consumer's own `max_deliver`
+  allows; that limit is read from the server at the first retry that needs it and kept for a minute
+  (`consumersMaxDeliver()`), not taken from the option.
 
 ### Options/ - configuration model
 Configuration is resolved once, up front, into an **immutable** object:

@@ -75,7 +75,9 @@ With `nak_delay: 1`, `max_deliver: 3` and, as the README asks for in this mode, 
 
 Symfony gives up on every run, so a failure transport gets a copy each time. That is why a failure transport
 does not combine well with nats mode, and why `retry_via: nak` is the setup to use when Symfony's strategy
-should decide while NATS redelivers.
+should decide while NATS redelivers. On Symfony Messenger 8.2 the same goes for a message with a
+`DispatchOnFailureStamp`: its failure message is dispatched on each of those runs too (README,
+"Retry Handler Behavior").
 
 ## What `retry_via: nak` changes in the transport
 
@@ -93,8 +95,10 @@ should decide while NATS redelivers.
   and again once the answer is a minute old: one request a minute at most, only while deliveries fail. A limit
   that differs from the option is followed and logged once. A user who may not ask for consumer info, refused at
   once by the server, leaves the option to decide, with one warning, and is not asked again on that connection; a
-  JetStream error, such as a consumer that does not exist, leaves it to decide for that retry only; a read that
-  fails on the connection makes the send of the retry fail, and the delivery comes back after `ack_wait`. `setup()`'s own answer is not taken, since another
+  JetStream error, such as a consumer that does not exist, a read that fails on the connection and one that gets no
+  answer within `request_timeout` leave the value read before, or the option, to decide for that retry only, and the
+  next retry asks again; up to 5.11.0 the last two made the send of the retry fail and stopped the worker, which lost
+  the last delivery `max_deliver` allows, since NATS redelivers nothing after it. `setup()`'s own answer is not taken, since another
   configuration's setup can change the consumer right after. Up to 5.9.0 the option decided: with the option at 5,
   or unset, on a consumer limited to 3, and `max_retries` 4, the retry of the third delivery was NAKed, NATS
   redelivered nothing, and the message was gone after 3 runs, with no failure-transport copy and one MAX_DELIVERIES
@@ -199,7 +203,8 @@ release that rejects, 7.4.0 for the unit tests and 7.4.21 in the functional test
 - **Before 8.1** `get()` TERMs it and throws the `MessageDecodingFailedException`, as Symfony's own transports do
   before 8.1, which stops the worker.
 - **Any other exception of the serializer** is no decode failure: it propagates, and the message is left for
-  redelivery (5.10.0).
+  redelivery (5.10.0); see ["What `decode()` must throw"](../README.md#creating-custom-serializers) in the README
+  for what that costs, and how Messenger 8.1 and later narrow it through FrameworkBundle's `SigningSerializer`.
 
 ## What was measured
 
