@@ -101,9 +101,10 @@ final class CredsFileConnectTest extends TestCase
 
     /**
      * The server ends the connection at the expiry of the JWT it logged in with, during a pull, while the file already
-     * holds a renewed JWT. The pull is an empty batch, the server has closed the expired connection before the next
-     * get() runs, and that next get() runs on a connection that logged in with the renewed JWT, stays open, and
-     * receives the message sent before the expiry.
+     * holds a renewed JWT. The pull is an empty batch, the server's delayed close of the expired connection has run
+     * before the next get() runs (the client closed that connection itself on the -ERR), and that next get() runs
+     * on a connection that logged in with the renewed JWT, stays open, and receives the message sent before the
+     * expiry.
      */
     #[DataProvider('reconnectModes')]
     public function testAWorkerKeepsPullingThroughTheExpiryOfItsJwtWhenTheFileWasRenewed(bool $reconnect): void

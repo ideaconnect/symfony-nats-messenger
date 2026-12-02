@@ -42,7 +42,7 @@ use function Amp\async;
  *  - limitErrorAndCloseOnNextWriteContaining(): the closing form. The server answers the next write that contains a
  *    needle with "-ERR 'maximum subscriptions exceeded'" alone, as nats-server does when an account's limit is lowered
  *    below what the connection holds, and closes that connection 20 ms later; a connection the client opened in the
- *    meantime stays open. serverClose() completes once it has;
+ *    meantime stays open. serverClose() completes once that close has run;
  *  - {@see $pullsFindNoResponder}: every pull ends with status 503, as nats-server ends one when nothing is subscribed
  *    to the consumer's pull subject: the consumer is missing, or a server that stops gracefully has stopped it (#106).
  *
@@ -397,8 +397,8 @@ final class SubscriptionLimitNatsServer implements TransportInterface
     }
 
     /**
-     * Completes once the server has closed the connection behind the -ERR (see
-     * {@see limitErrorAndCloseOnNextWriteContaining()}).
+     * Completes 20 ms after the -ERR, once the server's close of that connection has run (nothing to close when the
+     * client closed it first; see {@see limitErrorAndCloseOnNextWriteContaining()}).
      *
      * @return Future<null>
      */
