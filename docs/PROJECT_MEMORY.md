@@ -837,3 +837,26 @@ These are posted recommendations; the tests and proposed issue-summary edits are
 - Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
   git did not move its entries into `[5.13.0]` without a conflict marker. Their README bullets go into a new "Upgrading
   from 5.13.0" section, and their lines that say "up to 5.12.2" about a behaviour they change say 5.13.0.
+- **5.14.0, a minor release,** ships `stream_metadata` (#139, by Petar Fedorovsky: entries set in the stream's metadata,
+  an entry given null removed, every other entry kept, refused before NATS 2.10) and its fix of `setup()` on a stream
+  whose metadata names are `0`, `1`, ... in that order, which went back to the server as a JSON list; and the test fix
+  of #199. The team's rounds on #139 ended at `904d8c5`; a merge of `main` was then refused by the automation's rule on
+  workflow changes to a contributor's branch, so the maintainer had the branch brought up to date outside it (the
+  merge of `main` at `fbb91b8`, the README's "Upgrading from 5.13.0", the PR record, the cut), pushed to the
+  contributor's fork as a fast-forward. The changelog cut is on the branch of #139, and the tag is on its merge commit.
+  #100 is still open: the maintainer had first tied this release to it, then asked for 5.14.0 without it.
+- Its checks, on PR #139's CI (run 46856111331, head 189f146, the cut included): PHPStan clean; 1860 tests on PHP 8.5
+  with client 2.42.1 and Symfony Messenger 8.2.0, also stopped at random moments, and 1859, 8 of them skipped, on PHP
+  8.2 with the lowest releases (client 2.39.1, Messenger 7.4.0); coverage 99.83 % (1767/1770); Infection killed 2146
+  of 2177 mutants, the same 31 survivors as on `main` (none on a line #139 adds); Behat 166 of 166 on both PHP jobs and
+  157 of 157 on nats-server 2.10.29; 33 of 33 examples on each job. The PHP 8.5 job finished in 36 minutes.
+- `stream_metadata` decides by the connected server's version, as `scheduled_messages` did up to 5.12.2: the API level
+  cannot tell 2.9 from 2.10, which both report none. On a leaf node under `jetstream_domain` that is the leaf node's
+  release (#204).
+- Running the unit suite in a container as root fails one data set of `CredsFileOptionTest` (an unreadable file is
+  accepted: root reads it); run it as the user (`podman run --userns=keep-id`). No user here is in the `docker` group,
+  so Behat and the examples are CI's unless the fixtures run under podman.
+
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.14.0]` without a conflict marker. Their README bullets go into a new "Upgrading
+  from 5.14.0" section, and their lines that say "up to 5.13.0" about a behaviour they change say 5.14.0.

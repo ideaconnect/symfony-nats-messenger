@@ -85,7 +85,8 @@ tests/
 │   ├── features/*.feature                      # setup, batching, consumer, nak, term, retry_via, retry_copy, delayed,
 │   │                                           # tls, mtls, stream_limits, nkey, jwt, token, pull_permission, ack_sync,
 │   │                                           # auto_setup, deduplicate, idle_connection, keepalive, large_messages,
-│   │                                           # leaf_node, max_deliver, reconnect, stream_placement, type_coercion
+│   │                                           # leaf_node, max_deliver, reconnect, stream_placement, type_coercion,
+│   │                                           # stream_metadata
 │   ├── tests/Behat/NatsSetupContext.php        # all step definitions
 │   └── src/, config/, bin/, public/            # a minimal Symfony app exercising the transport end-to-end
 └── nats/                                       # Docker Compose + NATS configs + test TLS certificate generator
@@ -107,7 +108,8 @@ examples/                                       # Runnable scripts, one per beha
                                                 # retry-via-nak-past-max-deliver, retry-via-nak-consumer-info, retry-via-nak-server-behaviour,
                                                 # retry-via-nak-across-a-restart, retry-via-copy-or-nak,
                                                 # nats-retry-several-handlers, retry-via-copy, nats-retry-backoff, external-signer,
-                                                # serializer-exception, refused-pull, inbox-prefix, creds-login, leaf-node
+                                                # serializer-exception, refused-pull, inbox-prefix, creds-login, leaf-node,
+                                                # stream-metadata
 
 scripts/
 ├── run-examples.sh                             # runs examples/*.php, strict mode for CI

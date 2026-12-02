@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.14.0] - 2026-12-02
+
+A **minor** release with one new option, `stream_metadata` (#139, by Petar Fedorovsky): `setup()` sets the entries it
+names in the stream's metadata, removes an entry given null, and leaves every other entry as it is, as the placement
+options do with their own fields. Without the option the only change is a fix: `setup()` no longer fails with
+`invalid JSON` on an existing stream whose metadata names are `0`, `1`, ... in that order, as another tool can write
+them. With the option, `setup()` needs NATS 2.10 or later. Tests and CI: the JWT-expiry test with reconnect keys the
+scripted server's delayed close to its session (#199).
+
+### Added
+
+- **`stream_metadata` option: entries the transport sets in its stream's metadata.** A map of names to strings, as a
+  YAML map or as `stream_metadata[name]=value` in the DSN; it defaults to `null`, which leaves the metadata untouched.
+  `setup()` creates a stream with the entries, and on an existing stream sets each of them in the live map and changes
+  nothing else, as each placement option changes only its own field: an entry another tool wrote stays. An entry
+  given null (`team: ~`) is removed, whoever wrote it; a DSN has no null, so that goes through the transport's options.
+  A name starting with `_nats.`, which NATS keeps for itself, an empty map, a list, a map whose names are exactly `0`,
+  `1`, ... in that order (which PHP cannot tell from a list), a value that is no string, integer or null and a map over
+  128 KiB are refused when the transport is built. NATS before 2.10 has no stream metadata and drops the field without a
+  word, so the setup is refused there, by the version of the server the transport is connected to (on a leaf node under
+  `jetstream_domain`, the leaf node's). See the README section "Stream Metadata", `examples/stream-metadata.php` and
+  `nats_stream_metadata.feature` (#139, by Petar Fedorovsky).
+
+### Fixed
+
+- **`setup()` no longer fails on a stream whose metadata names are `0`, `1`, ... in that order.** PHP reads a map
+  with the names `0`, `1`, ... as a list, and the transport sent it back to the server as a JSON list, which the server
+  refuses: `Failed to setup NATS stream ...: invalid JSON` (measured on nats-server 2.10.29, with a stream another tool
+  had given the entries `0` and `1`). From 2.11 on the server's own `_nats.` entries stand next to them, so the map
+  stayed a map there. The live metadata now goes back as an object.
+
 ### Testing & CI
 
 - **The JWT-expiry test with reconnect could see a third session under a paused process** (#199). The scripted
