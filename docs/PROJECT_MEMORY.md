@@ -777,3 +777,15 @@ These are posted recommendations; the tests and proposed issue-summary edits are
 - Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
   git did not move its entries into `[5.12.0]` without a conflict marker. Their README bullets go into a new "Upgrading
   from 5.12.0" section, and their lines that say "up to 5.11.1" about a behaviour they change say 5.12.0.
+- **5.12.1, a patch release,** ships #194: with `jetstream_domain` or `jetstream_api_prefix`, the warning about a
+  consumer the user may not read names the subject the server refused (`$failure->getSubject()`), and the README names
+  the grants under either option, on a leaf node and through an account import. The changelog cut is on the branch of
+  #196 (#194), and the tag is on its merge commit.
+- Its checks, on PR #196's CI (run 46666205091, head b2075f7): PHPStan clean; 1713 tests on PHP 8.5 with client
+  2.42.0 and Symfony Messenger 8.2.0, also stopped at random moments, and 1712, 8 of them skipped, on PHP 8.2 with the
+  lowest releases (client 2.39.1, Messenger 7.4.0); coverage 99.81 % (1644/1647); Infection killed 2015 of 2045
+  mutants, the 30 survivors `docs/TESTS.md` lists; Behat 160 of 160 on both PHP jobs and 152 of 152 on nats-server
+  2.10.29; 32 of 32 examples on each.
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.12.1]` without a conflict marker. Their README bullets go into a new "Upgrading
+  from 5.12.1" section, and their lines that say "up to 5.12.0" about a behaviour they change say 5.12.1.

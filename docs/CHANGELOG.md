@@ -25,6 +25,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GracefulStopPullTest` covers each order of answers with doubles, and the real client over a scripted server that
   leaves the first question unanswered (`SubscriptionLimitNatsServer::$unansweredConsumerInfoQuestions`).
 
+## [5.12.1] - 2026-12-01
+
+A **patch** release with one fix. With `retry_via: nak` and `jetstream_domain` or `jetstream_api_prefix` set, the
+warning about a consumer the worker's user may not read now names the subject the server refused, the one to grant:
+`$JS.<domain>.API.CONSUMER.INFO.<stream>.<consumer>` or `<prefix>.CONSUMER.INFO.<stream>.<consumer>`, where up to
+5.12.0 it named `$JS.API.CONSUMER.INFO.<stream>.<consumer>`, a subject the transport does not use then (#194). Without
+either option the warning is unchanged. Docs: "Permissions a Worker Needs" says that either option moves every
+JetStream API subject of its list, and "JetStream Domains and Leaf Nodes" gives a worker's grants on a leaf node and
+through an account import (#194).
+
+### Fixed
+
+- **The unreadable-consumer warning names the subject under `jetstream_domain` or `jetstream_api_prefix`** (#194).
+  With `retry_via: nak`, when a consumer could not be read because the user may not ask for consumer info, the
+  warning named the fixed subject `$JS.API.CONSUMER.INFO.<stream>.<consumer>`, even with `jetstream_domain` or
+  `jetstream_api_prefix` set, where the subject the server actually refused, and the one to grant, was
+  `$JS.<domain>.API.CONSUMER.INFO.<stream>.<consumer>` or `<prefix>.CONSUMER.INFO.<stream>.<consumer>`.
+  `warnThatTheConsumerCouldNotBeRead()` now names the subject the `PermissionViolationException` carries
+  (`$failure->getSubject()`), the same one the refused-pull error already named.
+
+### Documentation
+
+- **"Permissions a Worker Needs" and "JetStream Domains and Leaf Nodes" name the subjects `jetstream_domain` and
+  `jetstream_api_prefix` change** (#194). The permissions list named every JetStream API subject under `$JS.API.`;
+  with either option set, every one of them goes out under `$JS.<domain>.API.` or under the prefix instead, and
+  that is the subject to grant, since the server checks the subject the transport publishes to. "Permissions a
+  Worker Needs" now says so, with an example and a link to "JetStream Domains and Leaf Nodes", which gets the
+  worker's grants on a leaf node (`jetstream_domain`) and through an account import (`jetstream_api_prefix`),
+  measured end to end on nats-server 2.10.29, 2.11.17, 2.12.15, 2.14.10 and 2.15.3.
+
 ## [5.12.0] - 2026-12-01
 
 A **minor** release with one new option. `inbox_prefix` puts every inbox the transport's client subscribes to, the

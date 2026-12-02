@@ -30,7 +30,7 @@ A Symfony Messenger transport integration for [NATS JetStream](https://docs.nats
   an import (see [JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes))
 - ↩️ **Retries by Symfony or by NATS** - Symfony's retry strategy carried out as a new message or as a NAK with
   Symfony's delay (`retry_via`), or NATS's own redelivery (see [Retry Handler Behavior](#retry-handler-behavior))
-- 🧪 **Thoroughly Tested** - 1710 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
+- 🧪 **Thoroughly Tested** - 1713 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
 
 ## 🚀 This project looks for funding. Love my work? Support it! 💖
 
@@ -330,9 +330,22 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
 
 ### Upgrading from 5.12.0
 
+- **With `jetstream_domain` or `jetstream_api_prefix`, the warning about a consumer the user may not read names the
+  subject to grant** (#194). With `retry_via: nak`, a worker whose user may not ask for consumer info logs a warning
+  that ends with `Let this user ask for consumer info (<subject>).` The subject is now the one the server refused:
+  `$JS.<domain>.API.CONSUMER.INFO.<stream>.<consumer>` with `jetstream_domain`, and
+  `<prefix>.CONSUMER.INFO.<stream>.<consumer>` with `jetstream_api_prefix`. Up to 5.12.0 it was
+  `$JS.API.CONSUMER.INFO.<stream>.<consumer>` with either option, a subject the transport does not use then. Without
+  either option the warning is unchanged. A log alert that matches the old subject needs the new one; the grants are
+  in [Permissions a Worker Needs](#permissions-a-worker-needs).
+
+> **Tested by:** `testTheUnreadableConsumerWarningNamesTheSubjectJetstreamDomainOrApiPrefixQualifies`, the Behat feature `nats_retry_via_consumer_info.feature` and the example `retry-via-nak-consumer-info.php` (the warning without either option).
+
+### Upgrading from 5.12.1
+
 - **A change of the leader of a worker's consumer no longer ends the worker** (#201). In a cluster a pull gets 503
   while its consumer's leader changes, after a crash of the server that led it or a stop of it on nats-server 2.15.3,
-  and the question the transport then asks about the consumer goes unanswered. Up to 5.12.0 the 503 propagated after
+  and the question the transport then asks about the consumer goes unanswered. Up to 5.12.1 the 503 propagated after
   `request_timeout` and `messenger:consume` stopped, with `reconnect: true` too. Now the transport asks once more, and
   a consumer that question finds makes that `get()` an empty one, of up to `request_timeout`. Nothing to change in
   the configuration; a supervisor that restarted such workers restarts fewer.
@@ -342,7 +355,7 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   `$JS.API.CONSUMER.INFO.<stream>.<consumer>` the server answers at once (see
   [Permissions a Worker Needs](#permissions-a-worker-needs)).
 
-> **Tested by:** `testA503WhoseQuestionFindsTheConsumerIsAnEmptyBatch`, `testA503KeepsItsReadingWhenTheQuestionAskedAgainIsAnsweredWithoutTheConsumer`, `testA503KeepsItsReadingWhenNothingAnswersTwiceOnAConnectionThatStays`, `testWithTheRealClientA503WhoseQuestionAskedAgainFindsTheConsumerIsAnEmptyBatch`, `testWithTheRealClientARefusedQuestionOnAConnectionThatStaysReachesItsDeadlineAndThe503Propagates`.
+> **Tested by:** `testA503WhoseQuestionFindsTheConsumerIsAnEmptyBatch`, `testA503OfThePullAfterProvisioningAgainWhoseQuestionFindsTheConsumerIsAnEmptyBatch`, `testA503KeepsItsReadingWhenTheQuestionAskedAgainIsAnsweredWithoutTheConsumer`, `testA503KeepsItsReadingWhenNothingAnswersTwiceOnAConnectionThatStays`, `testWithTheRealClientA503WhoseQuestionAskedAgainFindsTheConsumerIsAnEmptyBatch`, `testWithTheRealClientARefusedQuestionOnAConnectionThatStaysReachesItsDeadlineAndThe503Propagates`.
 
 ### Logging
 
@@ -1468,7 +1481,7 @@ it below `stream_max_age`: a message that expires while it waits leaves the stre
 [docs/symfony_retry_via.md](docs/symfony_retry_via.md) is the reference: the terms, the three setups delivery by
 delivery, what the server does with a NAK, and what was measured.
 
-> **Tested by:** `testRetryViaIsCopyUnlessSetToNak`, `testBuildWithInvalidRetryViaThrowsException`, `testBuildRefusesRetryViaInNatsMode`, `testBuildRefusesAPositiveNakDelayWithNakRetries`, `testBuildRefusesBackoffWithNakRetries`, `testRetryViaCopyStillAcceptsNakDelayAndBackoff`, `testNakRetryNaksWithTheDelaySymfonyComputed`, `testNakRetryNaksPlainlyForADelayOfZero`, `testNakRetryNaksWithTheDelayOfARecoverableException`, `testNakRetryCutsADelayThatWouldOverflow`, `testNakRetryFollowsSymfonysRetryStrategyThroughTheWorker`, `testNakRetryTermsADeliverySymfonyDoesNotRetry`, `testNakRetryTermsAnUnrecoverableFailure`, `testFromMessenger81TheDecodingFailureOfARedeliveryCarriesItsRetryCount`, `testNakRetryPublishesTheCopyOfTheLastDeliveryMaxDeliverAllows`, `testNakRetryNaksADeliveryThatIsNotKnownToBeTheLast`, `testNakRetryRunsSymfonysStrategyToItsEndPastMaxDeliver`, `testNakRetryPublishesTheCopyOfTheConsumersLastDeliveryWhateverTheOptionSays`, `testNakRetryNaksADeliveryTheConsumerStillRedelivers`, `testTheConsumersMaxDeliverIsReadAgainOnceItIsAMinuteOld`, `testAConsumerThatCannotBeReadLeavesTheOptionAndIsNotAskedAgainOnThatConnection`, `testAConsumerUnreadableLaterLeavesTheValueReadBefore`, `testARetryAfterSetupAsksForTheConsumersLimitAgain`, `testAConsumerReadThatFailsOnTheConnectionOrTimesOutLeavesTheOptionForThisRetryAndIsAskedAgain`, `testAConsumerReadThatFailsOnTheConnectionOrTimesOutLaterLeavesTheValueReadBefore`, `testAConsumerReadThatFailsOtherwisePropagatesFromTheSendOfTheRetry`, `testGetGivesARedeliveredMessageItsEarlierDeliveriesAsRetryCount`, `testGetAddsTheEarlierDeliveriesToTheRetryCountTheMessageCarries`, the Behat features `nats_retry_via.feature` and `nats_retry_via_consumer_info.feature`, and the examples `retry-via-nak.php`, `retry-via-nak-edge-cases.php`, `retry-via-nak-past-max-deliver.php`, `retry-via-nak-consumer-info.php`, `retry-via-nak-server-behaviour.php`, `retry-via-nak-across-a-restart.php` and `retry-via-copy-or-nak.php`, and, with `nak`, the outline `A message given up on without a failure transport stays on a limits stream and leaves a <retention> one, with retry_via <via>` of `nats_retry_copy.feature` and the second case of the example `retry-via-copy.php`. CI's lowest leg runs them on a Symfony Messenger that rejects a retried message (7.4.0 in the unit tests, 7.4.21 in the functional test app), the PHP 8.5 leg on one that acknowledges it.
+> **Tested by:** `testRetryViaIsCopyUnlessSetToNak`, `testBuildWithInvalidRetryViaThrowsException`, `testBuildRefusesRetryViaInNatsMode`, `testBuildRefusesAPositiveNakDelayWithNakRetries`, `testBuildRefusesBackoffWithNakRetries`, `testRetryViaCopyStillAcceptsNakDelayAndBackoff`, `testNakRetryNaksWithTheDelaySymfonyComputed`, `testNakRetryNaksPlainlyForADelayOfZero`, `testNakRetryNaksWithTheDelayOfARecoverableException`, `testNakRetryCutsADelayThatWouldOverflow`, `testNakRetryFollowsSymfonysRetryStrategyThroughTheWorker`, `testNakRetryTermsADeliverySymfonyDoesNotRetry`, `testNakRetryTermsAnUnrecoverableFailure`, `testFromMessenger81TheDecodingFailureOfARedeliveryCarriesItsRetryCount`, `testNakRetryPublishesTheCopyOfTheLastDeliveryMaxDeliverAllows`, `testNakRetryNaksADeliveryThatIsNotKnownToBeTheLast`, `testNakRetryRunsSymfonysStrategyToItsEndPastMaxDeliver`, `testNakRetryPublishesTheCopyOfTheConsumersLastDeliveryWhateverTheOptionSays`, `testNakRetryNaksADeliveryTheConsumerStillRedelivers`, `testTheConsumersMaxDeliverIsReadAgainOnceItIsAMinuteOld`, `testAConsumerThatCannotBeReadLeavesTheOptionAndIsNotAskedAgainOnThatConnection`, `testTheUnreadableConsumerWarningNamesTheSubjectJetstreamDomainOrApiPrefixQualifies`, `testAConsumerUnreadableLaterLeavesTheValueReadBefore`, `testARetryAfterSetupAsksForTheConsumersLimitAgain`, `testAConsumerReadThatFailsOnTheConnectionOrTimesOutLeavesTheOptionForThisRetryAndIsAskedAgain`, `testAConsumerReadThatFailsOnTheConnectionOrTimesOutLaterLeavesTheValueReadBefore`, `testAConsumerReadThatFailsOtherwisePropagatesFromTheSendOfTheRetry`, `testGetGivesARedeliveredMessageItsEarlierDeliveriesAsRetryCount`, `testGetAddsTheEarlierDeliveriesToTheRetryCountTheMessageCarries`, the Behat features `nats_retry_via.feature` and `nats_retry_via_consumer_info.feature`, and the examples `retry-via-nak.php`, `retry-via-nak-edge-cases.php`, `retry-via-nak-past-max-deliver.php`, `retry-via-nak-consumer-info.php`, `retry-via-nak-server-behaviour.php`, `retry-via-nak-across-a-restart.php` and `retry-via-copy-or-nak.php`, and, with `nak`, the outline `A message given up on without a failure transport stays on a limits stream and leaves a <retention> one, with retry_via <via>` of `nats_retry_copy.feature` and the second case of the example `retry-via-copy.php`. CI's lowest leg runs them on a Symfony Messenger that rejects a retried message (7.4.0 in the unit tests, 7.4.21 in the functional test app), the PHP 8.5 leg on one that acknowledges it.
 
 ### Long-Running Handlers (`--keepalive`)
 
@@ -1821,6 +1834,16 @@ A worker's NATS user therefore needs, besides the subscribe permission for the c
   `get()` or `send()` that ran it, before the first pull or publish (`Failed to setup NATS stream '<stream>': ...`, the
   client's `PermissionViolationException` as the previous exception). A refused `$JS.API.CONSUMER.LIST.<stream>` is
   let through with the warning there too, and the pulls follow.
+
+With `jetstream_domain` or `jetstream_api_prefix` set, every `$JS.API.` subject above goes out under
+`$JS.<domain>.API.` or under the prefix instead: with `jetstream_domain: hub`, a pull publishes to
+`$JS.hub.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`, not `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`. The server
+checks the subject the transport publishes to, so a grant of the `$JS.API.` form allows none of these calls: grant
+the subject the transport actually uses. The acknowledgement subjects (`$JS.ACK.`), `<topic>` and the reply inboxes
+(`_INBOX.>`, or `<inbox_prefix>.>` with `inbox_prefix`) keep their own names either way. The same applies to every
+other `$JS.API.` subject named elsewhere in this README. See
+[JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes) for the grants this makes on a leaf node and
+through an account import.
 
 When the failure transport is a NATS transport too, the worker's process sends the messages Symfony gives up on
 through it, with the credentials of that transport's DSN. They need both of these:
@@ -2457,6 +2480,35 @@ framework:
   `JetStream pull request ended with status 503`, and `messenger:stats` shows 0 while the hub's stream holds the
   messages, as it does for a server it cannot ask. Only `send()` works, and only to a stream that exists already,
   because a publish goes out on its own subject, which the leaf node forwards like any other.
+
+A worker's user on the leaf node needs the subjects of
+[Permissions a Worker Needs](#permissions-a-worker-needs) under `$JS.<domain>.API.` instead of `$JS.API.`, as here
+for the stream `orders` and its consumer `worker` with `jetstream_domain: hub`:
+
+```text
+# The leaf node: a worker's user for the stream "orders" and its consumer "worker" (jetstream_domain: hub)
+authorization {
+    users: [
+        { user: worker, password: "change-me", permissions: {
+            publish: { allow: [
+                "$JS.hub.API.CONSUMER.MSG.NEXT.orders.worker",
+                "$JS.hub.API.CONSUMER.INFO.orders.worker",
+                "$JS.ACK.orders.worker.>",
+                "orders.created"
+            ] }
+            subscribe: { allow: ["_INBOX.>"] }
+        } }
+    ]
+}
+```
+
+With `jetstream_api_prefix`, the same list with the prefix (`JS.from-a.API.`) in place of `$JS.hub.API.`, besides
+the imports the client's [Account imports](https://github.com/ideaconnect/php-nats-jetstream-client#account-imports)
+lists. These grants, on a leaf node and through an import, were measured end to end on nats-server 2.10.29, 2.11.17,
+2.12.15, 2.14.10 and 2.15.3. `scheduled_messages` and `auto_setup` need what
+[Permissions a Worker Needs](#permissions-a-worker-needs) lists for them, under the same domain or prefix. With
+`inbox_prefix`, the subscribe grant is `<inbox_prefix>.>` in place of `_INBOX.>` (see
+[A User Limited to Its Own Inbox Prefix](#a-user-limited-to-its-own-inbox-prefix)).
 
 Two things are different on a leaf node, measured on nats-server 2.10.29, 2.11.17, 2.12.15, 2.14.10 and 2.15.3:
 
