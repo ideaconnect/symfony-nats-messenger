@@ -27,10 +27,11 @@ use function Amp\async;
  *    inbox the session holds gets the stored messages not delivered yet, up to its batch, each with an ack subject,
  *    and status 408 when fewer were there, as a pull that found no more messages ends; a pull on an inbox the session
  *    does not hold gets nothing, since nothing is subscribed to deliver to;
+ *  - an account info request ("<prefix>INFO") gets {@see $accountInfoReply}, and nothing while that is null;
  *  - a CONSUMER.INFO request of the consumer gets {@see $consumerInfoReply}, and nothing while that is null; with
  *    {@see $lameDuckOnConsumerInfo} the server says it is going away instead (an INFO that carries `ldm`); with
  *    {@see $refuseConsumerInfo} it is refused with a permissions violation, and {@see $afterTheRefusal} says what the
- *    server does next;
+ *    server does next; the first {@see $unansweredConsumerInfoQuestions} of them do not get {@see $consumerInfoReply};
  *  - a publish to an ack subject is recorded.
  * The stream's messages, the deliveries and the acknowledgements outlive a session, as on a real server.
  *
@@ -63,7 +64,8 @@ final class SubscriptionLimitNatsServer implements TransportInterface
      */
     public const LAME_DUCK_TO_ANOTHER_SERVER = 'lame duck to another server';
 
-    private const INFO = 'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","proto":1,"jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n";
+    /** The INFO of each session; %s is the server's version. */
+    private const INFO = 'INFO {"server_id":"S1","server_name":"n1","version":"%s","proto":1,"jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n";
 
     /** How many subscriptions a session holds before it refuses a SUB. */
     public int $limit = PHP_INT_MAX;
@@ -82,6 +84,13 @@ final class SubscriptionLimitNatsServer implements TransportInterface
      * gracefully leaves every JetStream API request once it has shut its eventing down (#106).
      */
     public ?string $consumerInfoReply = null;
+
+    /**
+     * The JSON an account info request ("<prefix>INFO", under the server's API prefix) gets, or null to leave it
+     * unanswered, as nothing answers it on a leaf node without JetStream under any other prefix. The JetStream API
+     * level (ADR-44) is its `api.level`.
+     */
+    public ?string $accountInfoReply = null;
 
     /**
      * Whether a CONSUMER.INFO request of the consumer that gets no {@see $consumerInfoReply} is followed by an INFO that
@@ -109,9 +118,17 @@ final class SubscriptionLimitNatsServer implements TransportInterface
     public ?string $afterTheRefusal = null;
 
     /**
+     * How many CONSUMER.INFO requests of the consumer go unanswered before {@see $consumerInfoReply} answers, lowered
+     * by one for each, as nats-server leaves a question unanswered while the consumer's leader changes and answers the
+     * next one from the new leader (#201).
+     */
+    public int $unansweredConsumerInfoQuestions = 0;
+
+    /**
      * Whether a STREAM.CREATE request of the stream and a CONSUMER.CREATE request of the consumer, under the server's
      * API prefix, get the reply nats-server sends once it has made them, which echoes the configuration the request
-     * asked for, so that setup() runs to its end (#173). Off, they get nothing.
+     * asked for, so that setup() runs to its end (#173), and a STREAM.INFO request of the stream gets "stream not
+     * found", as before the stream is made. Off, they get nothing.
      */
     public bool $answersSetup = false;
 
@@ -122,6 +139,10 @@ final class SubscriptionLimitNatsServer implements TransportInterface
     private readonly string $streamCreateSubject;
 
     private readonly string $consumerCreateSubject;
+
+    private readonly string $streamInfoSubject;
+
+    private readonly string $accountInfoSubject;
 
     /** The index of the latest session: 0 for the first connect(), 1 for the next, ... */
     private int $session = -1;
@@ -179,18 +200,21 @@ final class SubscriptionLimitNatsServer implements TransportInterface
     /**
      * $apiPrefix is the prefix of the JetStream API subjects the server answers on, as a hub's JetStream answers a leaf
      * node under `$JS.<domain>.API.` (#173). A request under any other prefix gets nothing, as on a leaf node without
-     * JetStream of its own.
+     * JetStream of its own. $version is the NATS release the INFO of each session reports.
      */
     public function __construct(
         private readonly string $streamName,
         private readonly string $topic,
         string $consumer,
         string $apiPrefix = '$JS.API.',
+        private readonly string $version = '2.12.0',
     ) {
         $this->pullSubject = $apiPrefix . 'CONSUMER.MSG.NEXT.' . $streamName . '.' . $consumer;
         $this->consumerInfoSubject = $apiPrefix . 'CONSUMER.INFO.' . $streamName . '.' . $consumer;
         $this->streamCreateSubject = $apiPrefix . 'STREAM.CREATE.' . $streamName;
         $this->consumerCreateSubject = $apiPrefix . 'CONSUMER.CREATE.' . $streamName . '.' . $consumer;
+        $this->streamInfoSubject = $apiPrefix . 'STREAM.INFO.' . $streamName;
+        $this->accountInfoSubject = $apiPrefix . 'INFO';
         $this->wake = new DeferredFuture();
     }
 
@@ -200,7 +224,7 @@ final class SubscriptionLimitNatsServer implements TransportInterface
         $this->live = true;
         $this->subscriptions = [];
         $this->refusalRead = false;
-        $this->reads = [$this->nonce === null ? self::INFO : str_replace('INFO {', 'INFO {"nonce":"' . $this->nonce . '",', self::INFO)];
+        $this->reads = [$this->nonce === null ? $this->info() : str_replace('INFO {', 'INFO {"nonce":"' . $this->nonce . '",', $this->info())];
         $this->wakeReaders();
 
         return Future::complete();
@@ -305,7 +329,7 @@ final class SubscriptionLimitNatsServer implements TransportInterface
                 if ($after === self::CLOSE) {
                     $this->endSession();
                 } elseif ($after === self::LAME_DUCK_TO_ANOTHER_SERVER) {
-                    $this->send(str_replace('"headers":true', '"headers":true,"ldm":true,"connect_urls":["127.0.0.1:4333"]', self::INFO));
+                    $this->send(str_replace('"headers":true', '"headers":true,"ldm":true,"connect_urls":["127.0.0.1:4333"]', $this->info()));
                     $this->closesAtNextRead = $session;
                 }
             }
@@ -496,13 +520,27 @@ final class SubscriptionLimitNatsServer implements TransportInterface
             return;
         }
 
+        if ($this->answersSetup && $replyTo !== null && $subject === $this->streamInfoSubject) {
+            $this->reply($replyTo, '{"error":{"code":404,"err_code":10059,"description":"stream not found"}}');
+
+            return;
+        }
+
+        if ($subject === $this->accountInfoSubject && $replyTo !== null) {
+            if ($this->accountInfoReply !== null) {
+                $this->reply($replyTo, $this->accountInfoReply);
+            }
+
+            return;
+        }
+
         if ($subject === $this->consumerInfoSubject && $replyTo !== null) {
             if ($this->refuseConsumerInfo) {
                 $this->send(self::refusalOf($subject));
-            } elseif ($this->consumerInfoReply !== null) {
+            } elseif ($this->consumerInfoReply !== null && $this->answersTheQuestion()) {
                 $this->reply($replyTo, $this->consumerInfoReply);
             } elseif ($this->lameDuckOnConsumerInfo) {
-                $this->send(str_replace('"headers":true', '"headers":true,"ldm":true', self::INFO));
+                $this->send(str_replace('"headers":true', '"headers":true,"ldm":true', $this->info()));
             }
 
             return;
@@ -512,6 +550,18 @@ final class SubscriptionLimitNatsServer implements TransportInterface
             $this->stream[] = ['headers' => $headers, 'payload' => $body];
             $this->reply($replyTo, (string) json_encode(['stream' => $this->streamName, 'seq' => count($this->stream)]));
         }
+    }
+
+    /** Whether a CONSUMER.INFO request gets its reply: not while {@see $unansweredConsumerInfoQuestions} is left. */
+    private function answersTheQuestion(): bool
+    {
+        if ($this->unansweredConsumerInfoQuestions > 0) {
+            $this->unansweredConsumerInfoQuestions--;
+
+            return false;
+        }
+
+        return true;
     }
 
     private function pull(string $inbox, string $request): void
@@ -571,6 +621,12 @@ final class SubscriptionLimitNatsServer implements TransportInterface
                 return;
             }
         }
+    }
+
+    /** The INFO the server sends when a session starts, with its version. */
+    private function info(): string
+    {
+        return sprintf(self::INFO, $this->version);
     }
 
     /** The -ERR nats-server answers a publish to $subject with when the user may not publish to it. */

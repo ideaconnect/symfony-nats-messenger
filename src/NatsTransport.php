@@ -161,6 +161,12 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      */
     private const MAX_NAK_DELAY_MS = 9_223_372_036_854;
 
+    /**
+     * The first JetStream API level (ADR-44) with message schedules, the one NATS 2.12.0 reports, which
+     * scheduled_messages needs ({@see schedulesUnsupportedByTheServer()}).
+     */
+    private const SCHEDULES_API_LEVEL = 2;
+
     /** The first NATS server release with message schedules, which scheduled_messages needs. */
     private const SCHEDULES_SINCE = '2.12';
 
@@ -207,6 +213,27 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     private bool $consumerUnreadableOnThisConnection = false;
 
     /**
+     * The JetStream API level (ADR-44) the account info reported on the current connection, null for a server before
+     * 2.11, which reports none; false while it was not read on this connection ({@see schedulesUnsupportedByTheServer()}).
+     */
+    private int|false|null $apiLevelOnThisConnection = false;
+
+    /**
+     * Why the server refused to tell the JetStream API level on the current connection, which is then not asked again
+     * until the connection is replaced or closed ({@see schedulesUnsupportedByTheServer()}); null while it did not.
+     */
+    private ?string $apiLevelRefusedOnThisConnection = null;
+
+    /**
+     * What decided each refusal of scheduled_messages that {@see schedulesUnsupportedByTheServer()} made, for
+     * {@see describeUnsupportedFeature()}: the client's own refusal of the stream setting is not among them. Weak, so a
+     * refusal nobody holds any more leaves nothing behind.
+     *
+     * @var \WeakMap<UnsupportedFeatureException, string>
+     */
+    private \WeakMap $whatRefusedSchedules;
+
+    /**
      * Whether the stream was found to keep the delayed messages scheduled_messages publishes, or could not be checked
      * ({@see assertTheStreamKeepsDelayedMessages()}): then neither setup() nor a pull checks it again.
      */
@@ -237,6 +264,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     public function __construct(#[\SensitiveParameter] string $dsn, #[\SensitiveParameter] array $options, ?SerializerInterface $serializer = null, ?LoggerInterface $logger = null, ?ContainerInterface $nonceSigners = null)
     {
         $this->logger = $logger;
+        $this->whatRefusedSchedules = new \WeakMap();
 
         if ($serializer !== null) {
             $this->serializer = $serializer;
@@ -393,11 +421,11 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
         }
 
         if ($delayMs > 0 && $this->configuration->isScheduledMessagesEnabled()) {
-            // The server's version is known once connected, and an older server would store the message for good.
+            // A JetStream without message schedules would store the message for good.
             $this->connectIfNeeded();
             $unsupported = $this->schedulesUnsupportedByTheServer();
             if ($unsupported !== null) {
-                throw new TransportException($this->describeUnsupportedFeature($unsupported) . ' The delayed message was not sent: this server would store it and never deliver it.', 0, $unsupported);
+                throw new TransportException($this->describeUnsupportedFeature($unsupported) . ' The delayed message was not sent: a JetStream without message schedules would store it and never deliver it.', 0, $unsupported);
             }
 
             $deliverAt = $this->deliveryTime($delayMs);
@@ -715,7 +743,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
                 ? 'the value read before (' . self::describeMaxDeliver($known['value']) . ')'
                 : 'the max_deliver option (' . self::describeMaxDeliver($this->configuration->maxDeliver()) . ')',
             $failure instanceof PermissionViolationException
-                ? sprintf(' Let this user ask for consumer info ($JS.API.CONSUMER.INFO.%s.%s).', $this->streamName, $this->configuration->consumer())
+                ? sprintf(' Let this user ask for consumer info (%s).', $failure->getSubject())
                 : ' It is asked again at the next retry.',
         ));
     }
@@ -844,8 +872,9 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * all three) first triggers one re-provisioning attempt and a second pull. A 409 with which the
      * server ended the pull itself, "Server Shutdown" or "Leadership Change", is an empty batch
      * instead, in either mode ({@see pullEndedByTheServer()}). So is a 503 from a server that is going
-     * away, in a graceful stop or lame duck mode, which the client's diagnosis of the 503 tells from a
-     * missing consumer ({@see pullMetAServerGoingAway()}, #106).
+     * away, in a graceful stop or lame duck mode, or from a cluster while the consumer's leader changes,
+     * which the client's diagnosis of the 503 tells from a missing consumer
+     * ({@see pullMetAServerGoingAwayOrALeaderChange()}, #106, #201).
      * With creds_file, a pull the server ended at the expiry of the JWT the connection logged in with
      * (`User Authentication Expired`) is an empty batch too while the file holds a JWT that has not expired, which the
      * next connection logs in with ({@see pullEndedByAnExpiryTheFileRenewed()}).
@@ -1261,6 +1290,8 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
         $this->lastUsedAt = null;
         $this->checkBeforeNextUse = false;
         $this->consumerUnreadableOnThisConnection = false;
+        $this->apiLevelOnThisConnection = false;
+        $this->apiLevelRefusedOnThisConnection = null;
 
         // The next operation reconnects lazily, so let auto_setup verify provisioning once more on the
         // reopened connection. Without this the flag would stay latched for the lifetime of the object
@@ -1546,9 +1577,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * "JetStream pull request ended with status 503". 409 is what a consumer deleted mid-pull reports.
      * A 404 reports a pull that found no messages, but re-provisioning on it as well is harmless when
      * the resources exist, so all three are treated as a sign that the consumer or stream it pulls from
-     * may not be there. A 503 is that sign only from a server that stays: one that is going away sends the
-     * same 503 for a consumer it has already stopped, and that pull is an empty batch
-     * ({@see pullMetAServerGoingAway()}).
+     * may not be there. Not every 503 is that sign: a server that is going away sends the same 503 for a consumer it
+     * has already stopped, and a cluster for a consumer whose leader is changing. The client's diagnosis of the 503
+     * tells them from a missing consumer, and such a pull is an empty batch, with auto_setup without provisioning again
+     * ({@see pullMetAServerGoingAwayOrALeaderChange()}, #106, #201).
      *
      * @return list<NatsMessage>|null
      */
@@ -1562,7 +1594,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             return null;
         }
 
-        if ($this->pullEndedByTheServer($exception) || $this->pullMetAServerGoingAway($exception)) {
+        if ($this->pullEndedByTheServer($exception) || $this->pullMetAServerGoingAwayOrALeaderChange($exception)) {
             return null;
         }
 
@@ -1575,11 +1607,12 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
                 // One re-provisioning attempt and one retry. The retry deliberately accepts a narrower
                 // set of codes than the recovery above: setup() just recreated the consumer, so at this
                 // point a 408 is a normal empty pull and a 404 keeps the historical empty-queue read,
-                // but a repeated 503 or 409 no longer means "missing" - it means pulls are failing on a
-                // consumer that verifiably exists, and flattening that into an empty batch would hide
-                // a real outage behind a worker that forever reports nothing to do. A pull the server
-                // ended itself, or whose 503 came from a server going away, is as empty here as on the first try.
-                if ($retryException->getCode() === 404 || $retryException->getCode() === 408 || $this->pullEndedByTheServer($retryException) || $this->pullMetAServerGoingAway($retryException)) {
+                // but a repeated 409, or a repeated 503 whose question gets a 404, another JetStream error or no
+                // answer twice, propagates: provisioning again did not help, and flattening that into an empty
+                // batch would hide a real outage behind a worker that forever reports nothing to do. A pull the
+                // server ended itself, or whose 503 came from a server going away or from a consumer whose leader
+                // is changing (the question finds the consumer), is as empty here as on the first try.
+                if ($retryException->getCode() === 404 || $retryException->getCode() === 408 || $this->pullEndedByTheServer($retryException) || $this->pullMetAServerGoingAwayOrALeaderChange($retryException)) {
                     return null;
                 }
 
@@ -1629,20 +1662,25 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     }
 
     /**
-     * Whether a pull's 503 came from a server that is going away, rather than from a missing consumer, and arms the
-     * connection check when it may have (#106).
+     * Whether a pull's 503 came from a server that is going away or from a change of the consumer's leader, rather than
+     * from a missing consumer, and arms the connection check when it may have met a server going away (#106, #201).
      *
      * nats-server answers a pull with 503 (no responders) whenever nothing is subscribed to the consumer's pull subject:
      * when the consumer does not exist, and also while a server that is going away has stopped the consumer and not yet
      * closed the connection, on a server released before nats-server 2.14.10 and 2.15.3 (those two close the client
      * connections before they stop JetStream, and give no 503 from a stop). In a graceful stop that moment lasts about
      * 10 ms for each durable consumer on a file stream on NATS 2.15; in lame duck mode it lasts the whole grace period
-     * (10 s by default), since such a server stops JetStream at once and keeps the connections open. The pull alone
-     * cannot tell them apart. The
+     * (10 s by default), since such a server stops JetStream at once and keeps the connections open. In a cluster a
+     * pull gets it too while the consumer's leader changes: for seconds after a crash of the server that led it, on
+     * any release, and for tens of milliseconds after a stop of it on 2.15.3 (measured on loopback, #201). The pull
+     * alone cannot tell them apart. The
      * client's diagnoseNoResponders() (client 2.29) does: it asks for the consumer while it watches the connection. A
      * server that stays answers; one that is going away answers nothing, and closes the connection or announces lame
      * duck mode, which ends the wait without request_timeout, also when the client keeps the question across its
-     * reconnect. A user allowed to pull but not to ask for consumer info gets no answer either: nats-server refuses
+     * reconnect. A question that arrives while the consumer's leader changes goes unanswered on a connection that
+     * stays: a member of the consumer's group that is not its leader drops it once the group has had a leader, and the
+     * next question reaches the new leader. A user allowed to pull but not to ask for consumer info gets no answer
+     * either: nats-server refuses
      * that user's question at once, with a permissions violation, a server going away as well as one that stays, and
      * the client then watches the connection for the rest of the question's budget (request_timeout) all the same. From
      * client 2.30.1 that watch keeps to the budget with `reconnect: true` too: ServerGoingAway once the connection is
@@ -1650,25 +1688,31 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * reconnecting, where 2.30.0 returned only once the reconnect was over and held get() for as long (#131).
      *
      * ServerGoingAway is an empty batch, and the operation after it checks the connection first, as after
-     * `409 Server Shutdown` (a recovery the client runs is left to it). Any answer - the consumer, a 404 or another
-     * JetStream error - comes from a server that stays, and the 503 keeps its reading as a missing consumer: with
-     * auto_setup the consumer is provisioned again and pulled from once more, without it the 503 propagates. So does
-     * NoAnswer, at the end of request_timeout on a connection that stays (a refused question, a server too busy to
-     * answer): reading it as empty would hide a missing consumer behind a worker that never stops polling. The
-     * operation after it checks the connection first, as after any that failed on it.
+     * `409 Server Shutdown` (a recovery the client runs is left to it). NoAnswer, at the end of request_timeout on a
+     * connection that stays, is asked once more, with the same budget. ConsumerFound, the answer to either question,
+     * is an empty batch as well: the consumer exists, and nothing served its pulls for a moment; with auto_setup
+     * nothing is provisioned again. Any other answer - a 404 or another JetStream error - comes from a server that
+     * stays, and the 503 keeps its reading as a missing consumer: with auto_setup the consumer is provisioned again
+     * and pulled from once more, without it the 503 propagates. So does NoAnswer to the question asked again (a
+     * refused question, a server too busy to answer), after twice request_timeout: reading it as empty would hide a
+     * missing consumer behind a worker that never stops polling. The operation after it checks the connection first,
+     * as after any that failed on it.
      */
-    private function pullMetAServerGoingAway(JetStreamException $exception): bool
+    private function pullMetAServerGoingAwayOrALeaderChange(JetStreamException $exception): bool
     {
         if ($exception->getCode() !== 503 || $this->jetStream === null) {
             return false;
         }
 
         $cause = $this->jetStream->diagnoseNoResponders($this->streamName, $this->configuration->consumer())->await();
+        if ($cause === NoRespondersCause::NoAnswer) {
+            $cause = $this->jetStream->diagnoseNoResponders($this->streamName, $this->configuration->consumer())->await();
+        }
         if ($cause === NoRespondersCause::ServerGoingAway || $cause === NoRespondersCause::NoAnswer) {
             $this->checkBeforeNextUse = true;
         }
 
-        return $cause === NoRespondersCause::ServerGoingAway;
+        return $cause === NoRespondersCause::ServerGoingAway || $cause === NoRespondersCause::ConsumerFound;
     }
 
     /**
@@ -1972,6 +2016,8 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
         $this->lastUsedAt = null;
         $this->checkBeforeNextUse = false;
         $this->consumerUnreadableOnThisConnection = false;
+        $this->apiLevelOnThisConnection = false;
+        $this->apiLevelRefusedOnThisConnection = null;
         // As after close(): auto_setup verifies provisioning again on the new connection, where a stream
         // removed during the outage is recreated instead of being trusted from the latched flag.
         $this->autoSetupDone = false;
@@ -2518,29 +2564,68 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     }
 
     /**
-     * The reason the connected server cannot schedule messages, or null when it can.
+     * The reason the JetStream of this account cannot schedule messages, or null when it can.
      *
      * NATS before 2.12 has no message schedules, and says nothing about it: it ignores the stream's
      * allow_msg_schedules setting, so setup() succeeded there, and it stores a message published with the
      * Nats-Schedule headers on its delayed subject and never delivers it (measured on nats-server 2.9.25, 2.10.29
      * and 2.11.17). The client reports a feature as unsupported only when the server rejects the setting, which
-     * those servers do not, so the transport reads the version the server gave when the connection opened. A
-     * server that gave none, or one this cannot read, is let through, for the server to decide.
+     * those servers do not, so the transport asks the JetStream it uses: the JetStream API level (ADR-44) of the
+     * account info, read through the transport's own context, so under jetstream_domain or jetstream_api_prefix.
+     * NATS 2.12.0 reports level 2, 2.11 level 1, and a server before 2.11 none.
+     *
+     * Up to 5.12.2 the version the connected server gave when the connection opened decided. On a leaf node that is
+     * the leaf node's release, not the one of the hub whose JetStream holds the stream: a leaf node before 2.12 in
+     * front of a newer hub was refused, and a newer leaf node in front of a hub before 2.12 let a setup through that
+     * then failed on the hub's reply, after it had written the stream without schedules, whose delayed messages
+     * were stored and never delivered. In a cluster the meta leader answers the account info, with its own level.
+     *
+     * The level is read once per connection. When it cannot be read, that version decides, as up to 5.12.2, and a
+     * server that gave none, or one this cannot read, is let through, for the server to decide. As for the consumer
+     * read of {@see consumersMaxDeliver()}, only a refusal stops the asking on the connection, as the permission is the
+     * user's: a JetStream error, a read that fails on the connection, and one that gets no answer within
+     * request_timeout leave the decision to the version for this call only, and the next one asks again. Any other
+     * exception propagates.
      */
     private function schedulesUnsupportedByTheServer(): ?UnsupportedFeatureException
     {
         $version = $this->client->serverInfo()?->version;
+        $level = $this->apiLevelOnThisConnection;
+        $unreadable = $this->apiLevelRefusedOnThisConnection;
+        if ($level === false && $unreadable === null) {
+            try {
+                $level = $this->awaitOnConnection(fn (): Future => $this->jetStream()->accountInfo())->apiLevel;
+                $this->apiLevelOnThisConnection = $level;
+            } catch (PermissionViolationException $refused) {
+                $unreadable = $refused->getMessage();
+                $this->apiLevelRefusedOnThisConnection = $unreadable;
+            } catch (JetStreamException|ConnectionException|TimeoutException $unanswered) {
+                $unreadable = $unanswered->getMessage();
+            }
+        }
+
+        if ($level !== false) {
+            if ($level !== null && $level >= self::SCHEDULES_API_LEVEL) {
+                return null;
+            }
+
+            return $this->refusalOfSchedules(
+                $version,
+                $level === null ? 'the JetStream of this account reports no API level' : sprintf('the JetStream of this account reports API level %d', $level),
+                sprintf('message schedules need API level %d', self::SCHEDULES_API_LEVEL),
+            );
+        }
+
         // A version the transport cannot read is let through: the server's own refusal of the option still stands.
         $release = self::serverRelease($version);
         if ($version === null || $release === null || version_compare($release, self::SCHEDULES_SINCE, '>=')) {
             return null;
         }
 
-        return new UnsupportedFeatureException(
-            'allow_msg_schedules',
-            self::SCHEDULES_SINCE,
+        return $this->refusalOfSchedules(
             $version,
-            sprintf('Message schedules require NATS server %s+, but the connected server reports %s.', self::SCHEDULES_SINCE, $version),
+            sprintf('the connected server reports %s', $version),
+            sprintf('the JetStream API level could not be read (%s)', rtrim((string) $unreadable, '.')),
         );
     }
 
@@ -2556,9 +2641,9 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
 
         if ($this->configuration->isScheduledMessagesEnabled() && $exception->feature === 'allow_msg_schedules') {
             return sprintf(
-                "The 'scheduled_messages' option requires NATS Server >= %s, but the connected server reports %s. Disable scheduled_messages or upgrade NATS.",
+                "The 'scheduled_messages' option requires NATS Server >= %s, but %s. Disable scheduled_messages or upgrade NATS.",
                 $exception->requiredVersion,
-                $serverVersion,
+                $this->whatRefusedSchedules[$exception] ?? 'the connected server reports ' . $serverVersion,
             );
         }
 
@@ -2568,6 +2653,27 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             $exception->requiredVersion,
             $serverVersion,
         );
+    }
+
+    /**
+     * A refusal of scheduled_messages by {@see schedulesUnsupportedByTheServer()}, which keeps what decided it for
+     * {@see describeUnsupportedFeature()}.
+     *
+     * @param string $decidedBy What the transport read, such as "the JetStream of this account reports API level 1".
+     * @param string $because   Why that rules schedules out.
+     */
+    private function refusalOfSchedules(?string $version, string $decidedBy, string $because): UnsupportedFeatureException
+    {
+        $whatDecided = $decidedBy . ', and ' . $because;
+        $refusal = new UnsupportedFeatureException(
+            'allow_msg_schedules',
+            self::SCHEDULES_SINCE,
+            $version,
+            sprintf('Message schedules require NATS server %s+, but %s.', self::SCHEDULES_SINCE, $whatDecided),
+        );
+        $this->whatRefusedSchedules[$refusal] = $whatDecided;
+
+        return $refusal;
     }
 
     /**

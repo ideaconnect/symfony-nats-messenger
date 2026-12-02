@@ -44,7 +44,8 @@ use IDCT\NatsMessenger\Serializer\IgbinarySerializer;
  * Infrastructure:
  * - Docker Compose manages the NATS containers: plain (4222), TLS (4223), mTLS (4224), a server that drops
  *   idle clients (4225), one in operator mode (4229), one with a token (4230), and a leaf node without JetStream
- *   (4231) with its hub, whose JetStream runs under the domain "hub" (4232).
+ *   (4231) with its hub, whose JetStream runs under the domain "hub" (4232), and a second leaf node of that hub on a
+ *   release older than message schedules (4233).
  * - Connection helpers (`createNatsClient`, `createNatsTlsClient`, `createNatsMtlsClient`, and so on)
  *   route to the correct server based on the `$useTls`/`$useMtls`/... flags.
  *
@@ -2249,6 +2250,57 @@ class NatsSetupContext implements Context
     }
 
     /**
+     * The test transport as the user "own_inbox" of tests/nats/nats.conf, who may subscribe only under its own inbox
+     * prefix, "own_inbox.>", and publish anywhere (#195), with inbox_prefix set to that prefix in the options: every
+     * inbox of the transport's client, the request inbox and the pull's, is then under it.
+     */
+    #[Given('I have a messenger transport whose user may subscribe only under its own inbox prefix, with inbox_prefix set to it')]
+    public function iHaveAMessengerTransportWhoseUserMaySubscribeOnlyUnderItsOwnInboxPrefixWithInboxPrefix(): void
+    {
+        $this->writeOwnInboxTransportConfig("                options:\n                    inbox_prefix: 'own_inbox'\n");
+    }
+
+    /**
+     * The same user without inbox_prefix: the client subscribes its request inbox under its own _INBOX, which the server
+     * refuses that user.
+     */
+    #[Given('I have a messenger transport whose user may subscribe only under its own inbox prefix, without inbox_prefix')]
+    public function iHaveAMessengerTransportWhoseUserMaySubscribeOnlyUnderItsOwnInboxPrefixWithoutInboxPrefix(): void
+    {
+        $this->writeOwnInboxTransportConfig('');
+    }
+
+    /**
+     * A send of one message fails, and the error names the reply-inbox wildcard the user would need to subscribe to: the
+     * client's request inbox is refused before the send can read JetStream's acknowledgement.
+     */
+    #[Then('sending a message should fail naming the reply-inbox wildcard :wildcard')]
+    public function sendingAMessageShouldFailNamingTheReplyInboxWildcard(string $wildcard): void
+    {
+        $process = new Process(['php', 'bin/console', 'app:send-test-messages', '1', '--env=test'], __DIR__ . '/../..');
+        $process->setTimeout(60);
+        $process->run();
+
+        $this->assertCommandFailedSaying($process, sprintf(
+            'Grant the account subscribe permission for the reply-inbox wildcard "%s"',
+            $wildcard,
+        ));
+    }
+
+    private function writeOwnInboxTransportConfig(string $options): void
+    {
+        $configContent = sprintf(
+            "framework:\n    messenger:\n        transports:\n            test_transport:\n                dsn: 'nats-jetstream://own_inbox:own_inbox@localhost:4222/%s/%s?stream_max_age=900'\n%s                serializer: 'messenger.transport.native_php_serializer'\n        routing:\n            'App\\Async\\TestMessage': test_transport\n",
+            $this->testStreamName,
+            $this->testSubject,
+            $options,
+        );
+
+        file_put_contents(__DIR__ . '/../../config/packages/test_messenger.yaml', $configContent);
+        $this->resetSymfonyCache();
+    }
+
+    /**
      * No user or password in the DSN: the connection authenticates only with the NKey seed, whose public key is
      * the NKey user in tests/nats/nats.conf. The seed goes in the transport's options, as the README recommends.
      */
@@ -3236,6 +3288,49 @@ class NatsSetupContext implements Context
         $this->writeTransportThatLogsInWith(4231, []);
     }
 
+    /**
+     * The second leaf node of the hub, on a release older than message schedules (tests/nats/docker-compose.yaml,
+     * nats-leaf-old, port 4233), once a client on it reaches the hub's JetStream. Its release is checked, so that the
+     * scenario cannot pass on a leaf node that has message schedules itself.
+     */
+    #[Given('the leaf node older than message schedules is running')]
+    public function theLeafNodeOlderThanMessageSchedulesIsRunning(): void
+    {
+        $this->waitForTestServer('nats-leaf-old', 4233, $this->createNatsOldLeafClient(...), 'hub');
+
+        $client = $this->createNatsOldLeafClient();
+        try {
+            $version = (string) $client->serverInfo()?->version;
+        } finally {
+            $client->disconnect()->await();
+        }
+
+        if (!version_compare($version, '2.12.0', '<')) {
+            throw new \RuntimeException(sprintf('The leaf node on port 4233 should run a release before 2.12, it reports %s', $version));
+        }
+    }
+
+    #[Given('I have a messenger transport with scheduled messages on the older leaf node with the hub\'s JetStream domain')]
+    public function iHaveAMessengerTransportWithScheduledMessagesOnTheOlderLeafNodeWithTheHubsJetStreamDomain(): void
+    {
+        $this->writeTransportThatLogsInWith(4233, ['jetstream_domain' => 'hub', 'scheduled_messages' => 'true']);
+    }
+
+    #[Then('the stream on the hub should allow message schedules')]
+    public function theStreamOnTheHubShouldAllowMessageSchedules(): void
+    {
+        $client = $this->createNatsHubClient();
+        try {
+            $config = $client->jetStream()->getStream($this->testStreamName)->await()->raw['config'] ?? [];
+        } finally {
+            $client->disconnect()->await();
+        }
+
+        if (!is_array($config) || ($config['allow_msg_schedules'] ?? false) !== true) {
+            throw new \RuntimeException(sprintf('The stream on the hub does not allow message schedules: %s', json_encode($config)));
+        }
+    }
+
     #[Given('I have a messenger transport on that server with ping_after_idle of :seconds second')]
     #[Given('I have a messenger transport on that server with ping_after_idle of :seconds seconds')]
     public function iHaveAMessengerTransportOnThatServerWithPingAfterIdleOfSeconds(int $seconds): void
@@ -3926,6 +4021,15 @@ class NatsSetupContext implements Context
     private function createNatsLeafClient(): NatsClient
     {
         $client = new NatsClient(new NatsOptions(servers: ['nats://127.0.0.1:4231'], connectTimeoutMs: 5000));
+        $client->connect()->await();
+
+        return $client;
+    }
+
+    /** A client on the leaf node older than message schedules, which reaches the same hub's JetStream with the domain. */
+    private function createNatsOldLeafClient(): NatsClient
+    {
+        $client = new NatsClient(new NatsOptions(servers: ['nats://127.0.0.1:4233'], connectTimeoutMs: 5000));
         $client->connect()->await();
 
         return $client;

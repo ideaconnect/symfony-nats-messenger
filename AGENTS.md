@@ -76,6 +76,7 @@ tests/
 │   │   ├── nats_jwt.feature                    # Logins with a JWT and its seed on a server in operator mode
 │   │   ├── nats_token.feature                  # Logins with a token
 │   │   ├── nats_pull_permission.feature        # A worker whose user may not pull stops with the permission it needs
+│   │   ├── nats_inbox_prefix.feature           # A user limited to its own inbox prefix works with inbox_prefix
 │   │   └── nats_leaf_node.feature              # A transport on a leaf node with the hub's JetStream domain
 │   └── tests/Behat/NatsSetupContext.php        # All step definitions
 └── nats/                                       # Docker Compose + NATS configs for testing
@@ -107,8 +108,10 @@ tests/
 - **Delayed messages on an interest stream**: `setup()` and a worker's first pull refuse `scheduled_messages` on a
   stream with interest retention where no consumer's filter covers the delayed subjects, since NATS would store none
   of the delayed messages (`assertTheStreamKeepsDelayedMessages()`)
-- **Scheduled messages**: `scheduled_messages` flag, `DelayStamp` → NATS schedule headers; refused on a server
-  before NATS 2.12, at `setup()` and at the send of a delayed message
+- **Scheduled messages**: `scheduled_messages` flag, `DelayStamp` → NATS schedule headers; refused at `setup()` and
+  at the send of a delayed message when the JetStream API level (ADR-44) of the JetStream the transport uses, read
+  once per connection under the domain or prefix, is below 2 (NATS before 2.12), or, when it cannot be read, when
+  the connected server's INFO version is before 2.12 (`schedulesUnsupportedByTheServer()`, #193)
 - **Option names**: an option that is not a `TransportOption` case (or `transport_name`) is refused, with the closest one
 - **TLS/mTLS**: full TLS config options including client certificates
 - **Authentication**: username/password, token, NKey (`nkey_seed`), JWT (`jwt` with `nkey_seed`, or `creds_file`: a
@@ -118,6 +121,7 @@ tests/
 - **Publish validation**: JetStream publish responses are parsed and validated
 - **Connection checks**: a lost connection is dialled again; `ping_after_idle` PINGs a connection that sat idle, or that an operation failed on, before reuse, and before the NAK or TERM of a failed delivery
 - **JetStream domains**: `jetstream_domain` (the JetStream of a leaf node's hub, `$JS.<domain>.API.`) or `jetstream_api_prefix` (another account's imported JetStream API), handed to the client's `jetStream()` in `connect()`; checked when built with the client's own `JetStreamApi::resolvePrefix()`
+- **Inbox prefix**: `inbox_prefix`, the prefix of every inbox the client subscribes to (the request inbox and, from client 2.39.1, the pull inbox), for a user granted only `<prefix>.>` instead of `_INBOX.>`; handed to `NatsOptions::inboxPrefix` only when set, and checked when built (`assertInboxPrefix()`, a subject of non-empty tokens, not `resolvePrefix()`, which strips a trailing dot)
 - **Timeouts**: `connection_timeout` (the dial), `request_timeout` (replies from the server), `max_batch_timeout` (pulls)
 - **Duplicate protection**: the `deduplicate` option and `DeduplicationIdStamp`, sent as `Nats-Msg-Id`; with `reconnect: true`, `resend_on_reconnect` sends such a publish again on the recovered connection
 - **Keepalive**: `messenger:consume --keepalive`, an in-progress acknowledgement queued from the signal handler
@@ -162,14 +166,17 @@ composer nats:stop               # Stop NATS
   Give an operation that has to succeed a budget it never uses up and only one that has to time out a short one, hold a
   recovery until the test releases it rather than for a time, and keep a bound on a duration far from what it normally
   takes. `composer test:unit:paused`, in CI, fails a test that breaks this.
-- A pull's 503 has two causes: a missing consumer, and a server that is going away, which answers 503 for a consumer it has
+- A pull's 503 has three causes: a missing consumer; a server that is going away, which answers 503 for a consumer it has
   already stopped, when it was released before nats-server 2.14.10 and 2.15.3: in the last moments of a graceful stop
   (NATS 2.15 takes about 10 ms for each durable consumer on a file stream) and for the whole grace period of lame duck
-  mode. 2.14.10 and 2.15.3 close the client connections before they stop JetStream and give no such 503. After a 503
+  mode (2.14.10 and 2.15.3 close the client connections before they stop JetStream and give no such 503); and, in a
+  cluster, a change of the consumer's leader (#201). After a 503
   the transport asks the client why
-  (`pullMetAServerGoingAway()`, the client's `diagnoseNoResponders()`, `^2.29`, #106): any answer keeps the 503's reading
-  as a missing consumer, and `ServerGoingAway` (no answer, with the connection closed, being recovered or replaced, or in
-  lame duck mode) is an empty batch. The server refuses the question of a user who may not ask for consumer info at once,
+  (`pullMetAServerGoingAwayOrALeaderChange()`, the client's `diagnoseNoResponders()`, `^2.29`, #106): a 404 or another
+  JetStream error keeps the 503's reading as a missing consumer; the consumer (`ConsumerFound`) and `ServerGoingAway` (no
+  answer, with the connection closed, being recovered or replaced, or in lame duck mode) are an empty batch; `NoAnswer`
+  is asked once more, as a question that arrives during a leader change goes unanswered, and twice keeps the 503's
+  reading. The server refuses the question of a user who may not ask for consumer info at once,
   and the client watches the connection until `request_timeout` all the same; client 2.30.1 (#131) keeps to that with
   `reconnect: true` too, which `GracefulStopPullTest` checks with the real client and a held dial. A restart or lame duck scenario on CI that fails with
   `JetStream pull request ended with status 503` is a real failure now.
@@ -179,7 +186,9 @@ composer nats:stop               # Stop NATS
   (ideaconnect/php-nats-jetstream-client#259). The plain test server's user `nopull` (`tests/nats/nats.conf`) may do
   everything but pull from a consumer named `worker`: `nats_pull_permission.feature` and `examples/refused-pull.php`
   use it. Its user `failure` may only publish to `fail.messages` and subscribe to `_INBOX.>`, the grants of a failure
-  transport's own credentials: `nats_term.feature` uses it.
+  transport's own credentials: `nats_term.feature` uses it. Its user `own_inbox` may publish anywhere and subscribe only
+  under `own_inbox.>`, a user limited to its own inbox prefix (#195): `nats_inbox_prefix.feature` and
+  `examples/inbox-prefix.php` use it.
 - No frame that waits on a Future takes it as a parameter (#115). With `zend.exception_ignore_args` off, the default
   without a php.ini, the trace of an exception raised in the event loop records the arguments of every frame waiting on
   it, so a Future taken as a parameter, holding that exception, makes a cycle only the cycle collector frees: one per
