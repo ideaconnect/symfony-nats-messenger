@@ -34,10 +34,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **`idct/php-nats-jetstream-client` `^2.37.0`** (#193), in `composer.json` and in the functional test app: 2.37.0 is
-  the first release with `AccountInfo::$apiLevel`, and the first without a check of its own that refuses
-  `allow_msg_schedules` by the connected server's version, which would still refuse the setup on an old leaf node.
-  `composer update` installs it.
 - **With `scheduled_messages`, the transport publishes to `$JS.API.INFO`** (#193), or to its form under the domain or
   the prefix, once per connection: at the setup and at the first delayed send. "Permissions a Worker Needs" lists it.
 
@@ -52,6 +48,106 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs the refusal on 2.10. The unit tests stub `accountInfo()` with a level where a `JetStreamContext` double meets
   `scheduled_messages`, and the scripted server of `JetStreamDomainTest` takes the version of its INFO and answers
   the account info request (`SubscriptionLimitNatsServer`).
+
+## [5.12.2] - 2026-12-02
+
+A **patch** release with one fix. A change of the leader of a worker's consumer in a cluster, after a crash of the
+server that led it on any release or a stop of it on nats-server 2.15.3, no longer ends the worker (#201): when the
+question the transport asks about a pull's 503 goes unanswered, as one asked during the change is, the transport asks
+once more, and a consumer either question finds makes that `get()` an empty one, of up to `request_timeout`, where up
+to 5.12.1 the 503 propagated and `messenger:consume` stopped, with `reconnect: true` too. A user who may pull but not
+ask for consumer info (#131) now gets a missing consumer's 503 after twice `request_timeout`, where it got it after
+`request_timeout`. Docs: "Automatic Reconnect", "Losing a Server" and the note on a server that stops in "Provisioning
+the Stream & Consumer" say what a change of the consumer's leader costs a worker (#201).
+
+### Fixed
+
+- **A change of a consumer's leader in a cluster no longer ends the worker** (#201). While the leader of a worker's
+  consumer changes, after a crash of the server that led it (nats-server 2.10.29 and 2.15.3) or a stop of it (2.15.3),
+  the cluster answers a pull with 503, the status of a missing consumer. The transport asks the client why
+  (`diagnoseNoResponders()`), and that question, asked during the change, goes unanswered: a member of the consumer's
+  group that is not its leader drops it. So the transport got `NoAnswer` after `request_timeout` (10 s by default) and
+  the 503 propagated, which ended a `reconnect: true` worker whichever server it was connected to (on loopback: every
+  crash measured, on both releases, and 7 of 8 stops on 2.15.3), where the README says such a worker polls on; the
+  example `handler-succeeding-during-failover` failed in CI with that 503. The transport now asks once more after
+  `NoAnswer`, and reads `ConsumerFound`, the answer to either question, as an empty batch, as it reads
+  `ServerGoingAway`; with `auto_setup` nothing is provisioned again. `pullMetAServerGoingAway()` is
+  `pullMetAServerGoingAwayOrALeaderChange()` now. Every other cause keeps its reading: a 404 or another JetStream error
+  keeps the 503's, and so does `NoAnswer` twice, after twice `request_timeout`, as for a user who may pull but not ask
+  for consumer info (#131), whose missing consumer's 503 now propagates after twice `request_timeout`.
+  `GracefulStopPullTest` covers each order of answers with doubles, and the real client over a scripted server that
+  leaves the first question unanswered (`SubscriptionLimitNatsServer::$unansweredConsumerInfoQuestions`).
+
+## [5.12.1] - 2026-12-01
+
+A **patch** release with one fix. With `retry_via: nak` and `jetstream_domain` or `jetstream_api_prefix` set, the
+warning about a consumer the worker's user may not read now names the subject the server refused, the one to grant:
+`$JS.<domain>.API.CONSUMER.INFO.<stream>.<consumer>` or `<prefix>.CONSUMER.INFO.<stream>.<consumer>`, where up to
+5.12.0 it named `$JS.API.CONSUMER.INFO.<stream>.<consumer>`, a subject the transport does not use then (#194). Without
+either option the warning is unchanged. Docs: "Permissions a Worker Needs" says that either option moves every
+JetStream API subject of its list, and "JetStream Domains and Leaf Nodes" gives a worker's grants on a leaf node and
+through an account import (#194).
+
+### Fixed
+
+- **The unreadable-consumer warning names the subject under `jetstream_domain` or `jetstream_api_prefix`** (#194).
+  With `retry_via: nak`, when a consumer could not be read because the user may not ask for consumer info, the
+  warning named the fixed subject `$JS.API.CONSUMER.INFO.<stream>.<consumer>`, even with `jetstream_domain` or
+  `jetstream_api_prefix` set, where the subject the server actually refused, and the one to grant, was
+  `$JS.<domain>.API.CONSUMER.INFO.<stream>.<consumer>` or `<prefix>.CONSUMER.INFO.<stream>.<consumer>`.
+  `warnThatTheConsumerCouldNotBeRead()` now names the subject the `PermissionViolationException` carries
+  (`$failure->getSubject()`), the same one the refused-pull error already named.
+
+### Documentation
+
+- **"Permissions a Worker Needs" and "JetStream Domains and Leaf Nodes" name the subjects `jetstream_domain` and
+  `jetstream_api_prefix` change** (#194). The permissions list named every JetStream API subject under `$JS.API.`;
+  with either option set, every one of them goes out under `$JS.<domain>.API.` or under the prefix instead, and
+  that is the subject to grant, since the server checks the subject the transport publishes to. "Permissions a
+  Worker Needs" now says so, with an example and a link to "JetStream Domains and Leaf Nodes", which gets the
+  worker's grants on a leaf node (`jetstream_domain`) and through an account import (`jetstream_api_prefix`),
+  measured end to end on nats-server 2.10.29, 2.11.17, 2.12.15, 2.14.10 and 2.15.3.
+
+## [5.12.0] - 2026-12-01
+
+A **minor** release with one new option. `inbox_prefix` puts every inbox the transport's client subscribes to, the
+request inbox and each pull's, under a prefix of its own, so that a worker's NATS user can be granted `<prefix>.>`
+instead of `_INBOX.>`, the grant that also lets it subscribe to the replies of every other client of the account
+that keeps the default prefix (#195). A user limited that way could not set up, send, pull or count before; without
+the option nothing changes. The transport now requires `idct/php-nats-jetstream-client` `^2.39.1`, the first release
+whose pull inbox follows the prefix. Tests and CI: the functional test app runs the unit tests' client release
+(#185), the Behat step that starts the signing service reads a split line (#188), a cluster example that fails says
+why (#180), and the scripted lame-duck session follows client 2.37.1 (#191).
+
+### Added
+
+- **`inbox_prefix`: a worker's user can be limited to its own inbox prefix instead of `_INBOX.>`** (#195). Every
+  connection of the transport subscribed its request inbox and its pull inboxes under the client's `_INBOX`, so its
+  NATS user needed the grant `_INBOX.>`, which also lets it subscribe to the replies of every other client of the
+  account that keeps that prefix, the messages their pulls receive included. A user whose only subscribe grant is its
+  own prefix could not use the transport: `setup()` and `send()` failed on the request inbox, every `get()` on
+  `_INBOX.JS.FETCH.<id>`, and `messenger:stats` showed 0. The new option, from the options, the DSN query or
+  `%env()%`, is handed to the client's `NatsOptions::inboxPrefix`, which puts the request inbox under
+  `<prefix>.<id>.*` and, from client 2.39.1, the pull inbox under `<prefix>.JS.FETCH.<id>`, so one grant of
+  `<prefix>.>` covers both. Without it the client keeps `_INBOX`. The builder trims the value and refuses an empty or
+  blank one and one that is not a subject of non-empty tokens without whitespace, control characters, `*` or `>`, so a
+  leading, trailing or double dot fails when the transport is built rather than at each worker's first request, where
+  the client would refuse it. `assertInboxPrefix()`.
+
+### Changed
+
+- **`idct/php-nats-jetstream-client` `^2.39.1`** (#195), in `composer.json` and in the functional test app: 2.39.1 is
+  the first release whose pull inbox follows the inbox prefix; before it, a pull of a transport with `inbox_prefix`
+  still subscribed under `_INBOX` and was refused. `composer update` installs it.
+
+### Testing & CI
+
+- **A user limited to its own inbox prefix (#195):** the plain test server gets a user `own_inbox` whose only subscribe
+  grant is `own_inbox.>` (`tests/nats/nats.conf`). The Behat feature `nats_inbox_prefix.feature` sets up, sends,
+  consumes, acknowledges and counts as that user with `inbox_prefix: own_inbox`, and checks that its send fails naming
+  `_INBOX.>` without the option; the example `inbox-prefix.php` does the same through the transport directly, with
+  `setup()`, a pull and the count as well. `InboxPrefixTest` covers the builder's hand-over and refusals and runs the
+  real client over a scripted server, which sees every inbox under the prefix.
 - **A client release published mid-run no longer turns the 8.5 leg red (#185):** the root installs
   `idct/php-nats-jetstream-client` when the job starts, the functional test app after the mutation tests, about 15
   minutes later; a release published in between made the functional test app lock a newer client than the unit
@@ -69,7 +165,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `main` of #169's and v5.11.1's merges went red this way). It now matches `$process->getOutput()`, everything the
   process has printed so far, against the whole line (`/^listening on (\d+)\n/m`), and its exception names the
   exit code and both outputs, so the next failure of this kind says why.
-
 - **A cluster example that fails says why** (#180). The examples on the test cluster failed in CI now and then, on
   heads whose change had nothing to do with them, in three of five such runs with `exit 124` and no output: the first
   wait took up to 60 s per server, and the runner stopped an example at 60 s. Every wait of an example (`waitUntil()`) now

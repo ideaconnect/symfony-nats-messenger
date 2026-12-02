@@ -2250,6 +2250,57 @@ class NatsSetupContext implements Context
     }
 
     /**
+     * The test transport as the user "own_inbox" of tests/nats/nats.conf, who may subscribe only under its own inbox
+     * prefix, "own_inbox.>", and publish anywhere (#195), with inbox_prefix set to that prefix in the options: every
+     * inbox of the transport's client, the request inbox and the pull's, is then under it.
+     */
+    #[Given('I have a messenger transport whose user may subscribe only under its own inbox prefix, with inbox_prefix set to it')]
+    public function iHaveAMessengerTransportWhoseUserMaySubscribeOnlyUnderItsOwnInboxPrefixWithInboxPrefix(): void
+    {
+        $this->writeOwnInboxTransportConfig("                options:\n                    inbox_prefix: 'own_inbox'\n");
+    }
+
+    /**
+     * The same user without inbox_prefix: the client subscribes its request inbox under its own _INBOX, which the server
+     * refuses that user.
+     */
+    #[Given('I have a messenger transport whose user may subscribe only under its own inbox prefix, without inbox_prefix')]
+    public function iHaveAMessengerTransportWhoseUserMaySubscribeOnlyUnderItsOwnInboxPrefixWithoutInboxPrefix(): void
+    {
+        $this->writeOwnInboxTransportConfig('');
+    }
+
+    /**
+     * A send of one message fails, and the error names the reply-inbox wildcard the user would need to subscribe to: the
+     * client's request inbox is refused before the send can read JetStream's acknowledgement.
+     */
+    #[Then('sending a message should fail naming the reply-inbox wildcard :wildcard')]
+    public function sendingAMessageShouldFailNamingTheReplyInboxWildcard(string $wildcard): void
+    {
+        $process = new Process(['php', 'bin/console', 'app:send-test-messages', '1', '--env=test'], __DIR__ . '/../..');
+        $process->setTimeout(60);
+        $process->run();
+
+        $this->assertCommandFailedSaying($process, sprintf(
+            'Grant the account subscribe permission for the reply-inbox wildcard "%s"',
+            $wildcard,
+        ));
+    }
+
+    private function writeOwnInboxTransportConfig(string $options): void
+    {
+        $configContent = sprintf(
+            "framework:\n    messenger:\n        transports:\n            test_transport:\n                dsn: 'nats-jetstream://own_inbox:own_inbox@localhost:4222/%s/%s?stream_max_age=900'\n%s                serializer: 'messenger.transport.native_php_serializer'\n        routing:\n            'App\\Async\\TestMessage': test_transport\n",
+            $this->testStreamName,
+            $this->testSubject,
+            $options,
+        );
+
+        file_put_contents(__DIR__ . '/../../config/packages/test_messenger.yaml', $configContent);
+        $this->resetSymfonyCache();
+    }
+
+    /**
      * No user or password in the DSN: the connection authenticates only with the NKey seed, whose public key is
      * the NKey user in tests/nats/nats.conf. The seed goes in the transport's options, as the README recommends.
      */

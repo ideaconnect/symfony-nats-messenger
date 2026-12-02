@@ -11302,6 +11302,46 @@ final class NatsTransportTest extends TestCase
     }
 
     /**
+     * The warning names the subject the server refused to read the consumer on: $JS.API.CONSUMER.INFO.<stream>.
+     * <consumer> without jetstream_domain or jetstream_api_prefix, $JS.<domain>.API.CONSUMER.INFO.<stream>.<consumer>
+     * with jetstream_domain, and <prefix>.CONSUMER.INFO.<stream>.<consumer> with jetstream_api_prefix.
+     *
+     * @param array<string, mixed> $options
+     */
+    #[DataProvider('jetstreamApiSubjectsOfAnUnreadableConsumer')]
+    public function testTheUnreadableConsumerWarningNamesTheSubjectJetstreamDomainOrApiPrefixQualifies(array $options, string $subject): void
+    {
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::once())->method('getConsumer')->willReturn(Future::error(new PermissionViolationException('refused', subject: $subject)));
+        $jetStream->method('publish')->willReturn(Future::complete());
+        $jetStream->method('ack')->willReturn(Future::complete());
+        $logger = new RecordingLogger();
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, self::NAK_RETRIES + $options + ['max_deliver' => 2], $this->encodingSerializer(), $logger);
+        $transport->setJetStreamContext($jetStream);
+        $failed = new Envelope(new \stdClass(), [new ReceivedStamp('async'), new TransportMessageIdStamp('$JS.ACK.test-stream.client.2.1.2.0.0')]);
+        $transport->send($failed->with(new DelayStamp(1000), new RedeliveryStamp(2)));
+        $transport->ack($failed);
+
+        self::assertSame([
+            'retry_via=nak on stream "test-stream": consumer "client" could not be read for its max_deliver (refused), so the'
+            . ' max_deliver option (2) tells which delivery is the last one. Let this user ask for consumer info'
+            . ' (' . $subject . ').',
+            self::lastDeliveryCopyWithoutItsDelay(1000),
+        ], $logger->messagesAt('warning'));
+    }
+
+    /**
+     * @return iterable<string, array{array<string, mixed>, string}>
+     */
+    public static function jetstreamApiSubjectsOfAnUnreadableConsumer(): iterable
+    {
+        yield 'no option' => [[], '$JS.API.CONSUMER.INFO.test-stream.client'];
+        yield 'jetstream_domain' => [['jetstream_domain' => 'hub'], '$JS.hub.API.CONSUMER.INFO.test-stream.client'];
+        yield 'jetstream_api_prefix' => [['jetstream_api_prefix' => 'JS.from-a.API'], 'JS.from-a.API.CONSUMER.INFO.test-stream.client'];
+    }
+
+    /**
      * A read of the consumer that fails on the connection, as a dial during a server restart, and one that gets no
      * answer within request_timeout.
      *

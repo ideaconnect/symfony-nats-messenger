@@ -743,7 +743,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
                 ? 'the value read before (' . self::describeMaxDeliver($known['value']) . ')'
                 : 'the max_deliver option (' . self::describeMaxDeliver($this->configuration->maxDeliver()) . ')',
             $failure instanceof PermissionViolationException
-                ? sprintf(' Let this user ask for consumer info ($JS.API.CONSUMER.INFO.%s.%s).', $this->streamName, $this->configuration->consumer())
+                ? sprintf(' Let this user ask for consumer info (%s).', $failure->getSubject())
                 : ' It is asked again at the next retry.',
         ));
     }
@@ -872,8 +872,9 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * all three) first triggers one re-provisioning attempt and a second pull. A 409 with which the
      * server ended the pull itself, "Server Shutdown" or "Leadership Change", is an empty batch
      * instead, in either mode ({@see pullEndedByTheServer()}). So is a 503 from a server that is going
-     * away, in a graceful stop or lame duck mode, which the client's diagnosis of the 503 tells from a
-     * missing consumer ({@see pullMetAServerGoingAway()}, #106).
+     * away, in a graceful stop or lame duck mode, or from a cluster while the consumer's leader changes,
+     * which the client's diagnosis of the 503 tells from a missing consumer
+     * ({@see pullMetAServerGoingAwayOrALeaderChange()}, #106, #201).
      * With creds_file, a pull the server ended at the expiry of the JWT the connection logged in with
      * (`User Authentication Expired`) is an empty batch too while the file holds a JWT that has not expired, which the
      * next connection logs in with ({@see pullEndedByAnExpiryTheFileRenewed()}).
@@ -1576,9 +1577,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * "JetStream pull request ended with status 503". 409 is what a consumer deleted mid-pull reports.
      * A 404 reports a pull that found no messages, but re-provisioning on it as well is harmless when
      * the resources exist, so all three are treated as a sign that the consumer or stream it pulls from
-     * may not be there. A 503 is that sign only from a server that stays: one that is going away sends the
-     * same 503 for a consumer it has already stopped, and that pull is an empty batch
-     * ({@see pullMetAServerGoingAway()}).
+     * may not be there. Not every 503 is that sign: a server that is going away sends the same 503 for a consumer it
+     * has already stopped, and a cluster for a consumer whose leader is changing. The client's diagnosis of the 503
+     * tells them from a missing consumer, and such a pull is an empty batch, with auto_setup without provisioning again
+     * ({@see pullMetAServerGoingAwayOrALeaderChange()}, #106, #201).
      *
      * @return list<NatsMessage>|null
      */
@@ -1592,7 +1594,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             return null;
         }
 
-        if ($this->pullEndedByTheServer($exception) || $this->pullMetAServerGoingAway($exception)) {
+        if ($this->pullEndedByTheServer($exception) || $this->pullMetAServerGoingAwayOrALeaderChange($exception)) {
             return null;
         }
 
@@ -1605,11 +1607,12 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
                 // One re-provisioning attempt and one retry. The retry deliberately accepts a narrower
                 // set of codes than the recovery above: setup() just recreated the consumer, so at this
                 // point a 408 is a normal empty pull and a 404 keeps the historical empty-queue read,
-                // but a repeated 503 or 409 no longer means "missing" - it means pulls are failing on a
-                // consumer that verifiably exists, and flattening that into an empty batch would hide
-                // a real outage behind a worker that forever reports nothing to do. A pull the server
-                // ended itself, or whose 503 came from a server going away, is as empty here as on the first try.
-                if ($retryException->getCode() === 404 || $retryException->getCode() === 408 || $this->pullEndedByTheServer($retryException) || $this->pullMetAServerGoingAway($retryException)) {
+                // but a repeated 409, or a repeated 503 whose question gets a 404, another JetStream error or no
+                // answer twice, propagates: provisioning again did not help, and flattening that into an empty
+                // batch would hide a real outage behind a worker that forever reports nothing to do. A pull the
+                // server ended itself, or whose 503 came from a server going away or from a consumer whose leader
+                // is changing (the question finds the consumer), is as empty here as on the first try.
+                if ($retryException->getCode() === 404 || $retryException->getCode() === 408 || $this->pullEndedByTheServer($retryException) || $this->pullMetAServerGoingAwayOrALeaderChange($retryException)) {
                     return null;
                 }
 
@@ -1659,20 +1662,25 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     }
 
     /**
-     * Whether a pull's 503 came from a server that is going away, rather than from a missing consumer, and arms the
-     * connection check when it may have (#106).
+     * Whether a pull's 503 came from a server that is going away or from a change of the consumer's leader, rather than
+     * from a missing consumer, and arms the connection check when it may have met a server going away (#106, #201).
      *
      * nats-server answers a pull with 503 (no responders) whenever nothing is subscribed to the consumer's pull subject:
      * when the consumer does not exist, and also while a server that is going away has stopped the consumer and not yet
      * closed the connection, on a server released before nats-server 2.14.10 and 2.15.3 (those two close the client
      * connections before they stop JetStream, and give no 503 from a stop). In a graceful stop that moment lasts about
      * 10 ms for each durable consumer on a file stream on NATS 2.15; in lame duck mode it lasts the whole grace period
-     * (10 s by default), since such a server stops JetStream at once and keeps the connections open. The pull alone
-     * cannot tell them apart. The
+     * (10 s by default), since such a server stops JetStream at once and keeps the connections open. In a cluster a
+     * pull gets it too while the consumer's leader changes: for seconds after a crash of the server that led it, on
+     * any release, and for tens of milliseconds after a stop of it on 2.15.3 (measured on loopback, #201). The pull
+     * alone cannot tell them apart. The
      * client's diagnoseNoResponders() (client 2.29) does: it asks for the consumer while it watches the connection. A
      * server that stays answers; one that is going away answers nothing, and closes the connection or announces lame
      * duck mode, which ends the wait without request_timeout, also when the client keeps the question across its
-     * reconnect. A user allowed to pull but not to ask for consumer info gets no answer either: nats-server refuses
+     * reconnect. A question that arrives while the consumer's leader changes goes unanswered on a connection that
+     * stays: a member of the consumer's group that is not its leader drops it once the group has had a leader, and the
+     * next question reaches the new leader. A user allowed to pull but not to ask for consumer info gets no answer
+     * either: nats-server refuses
      * that user's question at once, with a permissions violation, a server going away as well as one that stays, and
      * the client then watches the connection for the rest of the question's budget (request_timeout) all the same. From
      * client 2.30.1 that watch keeps to the budget with `reconnect: true` too: ServerGoingAway once the connection is
@@ -1680,25 +1688,31 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * reconnecting, where 2.30.0 returned only once the reconnect was over and held get() for as long (#131).
      *
      * ServerGoingAway is an empty batch, and the operation after it checks the connection first, as after
-     * `409 Server Shutdown` (a recovery the client runs is left to it). Any answer - the consumer, a 404 or another
-     * JetStream error - comes from a server that stays, and the 503 keeps its reading as a missing consumer: with
-     * auto_setup the consumer is provisioned again and pulled from once more, without it the 503 propagates. So does
-     * NoAnswer, at the end of request_timeout on a connection that stays (a refused question, a server too busy to
-     * answer): reading it as empty would hide a missing consumer behind a worker that never stops polling. The
-     * operation after it checks the connection first, as after any that failed on it.
+     * `409 Server Shutdown` (a recovery the client runs is left to it). NoAnswer, at the end of request_timeout on a
+     * connection that stays, is asked once more, with the same budget. ConsumerFound, the answer to either question,
+     * is an empty batch as well: the consumer exists, and nothing served its pulls for a moment; with auto_setup
+     * nothing is provisioned again. Any other answer - a 404 or another JetStream error - comes from a server that
+     * stays, and the 503 keeps its reading as a missing consumer: with auto_setup the consumer is provisioned again
+     * and pulled from once more, without it the 503 propagates. So does NoAnswer to the question asked again (a
+     * refused question, a server too busy to answer), after twice request_timeout: reading it as empty would hide a
+     * missing consumer behind a worker that never stops polling. The operation after it checks the connection first,
+     * as after any that failed on it.
      */
-    private function pullMetAServerGoingAway(JetStreamException $exception): bool
+    private function pullMetAServerGoingAwayOrALeaderChange(JetStreamException $exception): bool
     {
         if ($exception->getCode() !== 503 || $this->jetStream === null) {
             return false;
         }
 
         $cause = $this->jetStream->diagnoseNoResponders($this->streamName, $this->configuration->consumer())->await();
+        if ($cause === NoRespondersCause::NoAnswer) {
+            $cause = $this->jetStream->diagnoseNoResponders($this->streamName, $this->configuration->consumer())->await();
+        }
         if ($cause === NoRespondersCause::ServerGoingAway || $cause === NoRespondersCause::NoAnswer) {
             $this->checkBeforeNextUse = true;
         }
 
-        return $cause === NoRespondersCause::ServerGoingAway;
+        return $cause === NoRespondersCause::ServerGoingAway || $cause === NoRespondersCause::ConsumerFound;
     }
 
     /**

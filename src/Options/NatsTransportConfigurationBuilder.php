@@ -83,6 +83,8 @@ final class NatsTransportConfigurationBuilder
         // null for both: the JetStream API of the connection's own account, under $JS.API.
         TransportOption::JETSTREAM_DOMAIN->value => null,
         TransportOption::JETSTREAM_API_PREFIX->value => null,
+        // null keeps the client's own inbox prefix, _INBOX.
+        TransportOption::INBOX_PREFIX->value => null,
         TransportOption::MAX_ACK_PENDING->value => null,
         TransportOption::INACTIVE_THRESHOLD->value => null,
         TransportOption::REPLAY_POLICY->value => null,
@@ -161,9 +163,9 @@ final class NatsTransportConfigurationBuilder
         $port = TypeCoercion::intValue($components['port'] ?? self::DEFAULT_NATS_PORT, self::DEFAULT_NATS_PORT);
         $server = sprintf('%s://%s:%d', $scheme, $host, $port);
 
-        // max_reconnect_attempts is forwarded only when configured so that the client's own default
-        // applies otherwise; repeating that default here would silently diverge from the client over time.
-        $reconnectArguments = [
+        // max_reconnect_attempts and inbox_prefix are forwarded only when configured so that the client's own
+        // defaults apply otherwise; repeating those defaults here would silently diverge from the client over time.
+        $clientArguments = [
             'reconnectEnabled' => $this->toBool($configuration[TransportOption::RECONNECT->value]),
             // A send() with a Nats-Msg-Id writes its frame once more on the connection the client's recovery made
             // when the server that took it went away before its PubAck (client 2.28.0, #249). Validated to come
@@ -172,7 +174,14 @@ final class NatsTransportConfigurationBuilder
         ];
         $maxReconnectAttempts = $configuration[TransportOption::MAX_RECONNECT_ATTEMPTS->value] ?? null;
         if ($maxReconnectAttempts !== null) {
-            $reconnectArguments['maxReconnectAttempts'] = TypeCoercion::intValue($maxReconnectAttempts);
+            $clientArguments['maxReconnectAttempts'] = TypeCoercion::intValue($maxReconnectAttempts);
+        }
+
+        // The prefix of every inbox the client subscribes to: the request inbox and, from client 2.39.1, the pull inbox
+        // (#195). Checked and trimmed by assertInboxPrefix().
+        $inboxPrefix = $configuration[TransportOption::INBOX_PREFIX->value] ?? null;
+        if ($inboxPrefix !== null) {
+            $clientArguments['inboxPrefix'] = TypeCoercion::stringValue($inboxPrefix);
         }
 
         $nkeySigner = $this->resolveNonceSigner($configuration, $nonceSigners) ?? $this->resolveNkeySigner($configuration);
@@ -186,7 +195,7 @@ final class NatsTransportConfigurationBuilder
         $credentialsFile = $this->resolveCredentialsFile($configuration, $nkeySigner, $username, $password, $token);
 
         $client = new NatsClient(new NatsOptions(
-            ...$reconnectArguments,
+            ...$clientArguments,
             servers: [$server],
             connectTimeoutMs: max(1, TypeCoercion::secondsToMs($configuration[TransportOption::CONNECTION_TIMEOUT->value] ?? null, 1.0)),
             // How long a request waits for the server's reply: the publish acknowledgement of send(), an
@@ -588,6 +597,7 @@ final class NatsTransportConfigurationBuilder
         $this->assertDuplicateWindowNotExceedingMaxAge($configuration);
         $this->assertResendOnReconnect($configuration);
         $this->assertJetStreamDomainOrApiPrefix($configuration);
+        $this->assertInboxPrefix($configuration);
         $this->normalizeStorageBackend($configuration);
         $this->normalizeStreamRetention($configuration);
         $this->normalizeStreamDiscard($configuration);
@@ -1046,6 +1056,40 @@ final class NatsTransportConfigurationBuilder
                 ),
             });
         }
+    }
+
+    /**
+     * Validates the inbox_prefix option, the prefix of every inbox the transport's client subscribes to (#195): the
+     * request inbox `<prefix>.<id>.*`, and from client 2.39.1 the pull inbox `<prefix>.JS.FETCH.<id>`. It defaults to
+     * null, the client's own `_INBOX`.
+     *
+     * A value must be a non-empty string; surrounding whitespace is ignored, and the trimmed value is stored back. The
+     * rest must be a subject of non-empty tokens without whitespace, control characters, `*` or `>`, which also refuses
+     * a leading, a trailing and a double dot. The client takes any string and refuses a bad prefix only at the first
+     * request of each connection, so checking it here makes a mistake fail when the transport is built.
+     * {@see JetStreamApi::resolvePrefix()} is not that rule: it strips a trailing dot, which the client's inboxes would
+     * keep. The error repeats the value only when it is plain ({@see quotedIfPlain()}) and chains nothing.
+     *
+     * @param array<string, mixed> $configuration Merged configuration array
+     *
+     * @throws InvalidArgumentException When the value is not a non-empty string, or not such a subject.
+     */
+    private function assertInboxPrefix(#[\SensitiveParameter] array &$configuration): void
+    {
+        $prefix = $this->nonBlankStringOption($configuration, TransportOption::INBOX_PREFIX);
+        if ($prefix === null) {
+            return;
+        }
+
+        if (preg_match('/^[^\x00-\x20\x7f*>.]+(?:\.[^\x00-\x20\x7f*>.]+)*$/D', $prefix) !== 1) {
+            throw new InvalidArgumentException(sprintf(
+                'Invalid %s option%s. An inbox prefix is a subject of non-empty tokens, without whitespace, control characters, "*" or ">".',
+                TransportOption::INBOX_PREFIX->value,
+                $this->quotedIfPlain($prefix),
+            ));
+        }
+
+        $configuration[TransportOption::INBOX_PREFIX->value] = $prefix;
     }
 
     /**

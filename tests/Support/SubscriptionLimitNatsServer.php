@@ -31,7 +31,7 @@ use function Amp\async;
  *  - a CONSUMER.INFO request of the consumer gets {@see $consumerInfoReply}, and nothing while that is null; with
  *    {@see $lameDuckOnConsumerInfo} the server says it is going away instead (an INFO that carries `ldm`); with
  *    {@see $refuseConsumerInfo} it is refused with a permissions violation, and {@see $afterTheRefusal} says what the
- *    server does next;
+ *    server does next; the first {@see $unansweredConsumerInfoQuestions} of them do not get {@see $consumerInfoReply};
  *  - a publish to an ack subject is recorded.
  * The stream's messages, the deliveries and the acknowledgements outlive a session, as on a real server.
  *
@@ -115,6 +115,13 @@ final class SubscriptionLimitNatsServer implements TransportInterface
      * question only to watch the connection (client 2.30.0 and later), so that read is the diagnosis's watch (#131).
      */
     public ?string $afterTheRefusal = null;
+
+    /**
+     * How many CONSUMER.INFO requests of the consumer go unanswered before {@see $consumerInfoReply} answers, lowered
+     * by one for each, as nats-server leaves a question unanswered while the consumer's leader changes and answers the
+     * next one from the new leader (#201).
+     */
+    public int $unansweredConsumerInfoQuestions = 0;
 
     /**
      * Whether a STREAM.CREATE request of the stream and a CONSUMER.CREATE request of the consumer, under the server's
@@ -525,7 +532,7 @@ final class SubscriptionLimitNatsServer implements TransportInterface
         if ($subject === $this->consumerInfoSubject && $replyTo !== null) {
             if ($this->refuseConsumerInfo) {
                 $this->send(self::refusalOf($subject));
-            } elseif ($this->consumerInfoReply !== null) {
+            } elseif ($this->consumerInfoReply !== null && $this->answersTheQuestion()) {
                 $this->reply($replyTo, $this->consumerInfoReply);
             } elseif ($this->lameDuckOnConsumerInfo) {
                 $this->send(str_replace('"headers":true', '"headers":true,"ldm":true', $this->info()));
@@ -538,6 +545,18 @@ final class SubscriptionLimitNatsServer implements TransportInterface
             $this->stream[] = ['headers' => $headers, 'payload' => $body];
             $this->reply($replyTo, (string) json_encode(['stream' => $this->streamName, 'seq' => count($this->stream)]));
         }
+    }
+
+    /** Whether a CONSUMER.INFO request gets its reply: not while {@see $unansweredConsumerInfoQuestions} is left. */
+    private function answersTheQuestion(): bool
+    {
+        if ($this->unansweredConsumerInfoQuestions > 0) {
+            $this->unansweredConsumerInfoQuestions--;
+
+            return false;
+        }
+
+        return true;
     }
 
     private function pull(string $inbox, string $request): void
