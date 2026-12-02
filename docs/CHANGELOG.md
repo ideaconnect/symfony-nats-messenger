@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Testing & CI
+
+- **The two `connectIfNeeded()` calls in front of the `scheduled_messages` check lost their tests after #198** (#203).
+  `testSetupConnectsBeforeItLooksAtTheServersVersion` and `testTheFirstDelayedSendConnectsBeforeItLooksAtTheServersVersion`
+  stubbed an account info with no API level, which the code reads without ever asking the connected server's version,
+  so deleting either `connectIfNeeded()` left the whole suite green. Both now stub a refused level read
+  (`PermissionViolationException`) instead, so the server's version decides, and that version is available only once
+  the transport has connected: each test fails again with its own connect deleted. `composer test` green (1860 tests,
+  5435 assertions).
+
 ## [5.14.0] - 2026-12-02
 
 A **minor** release with one new option, `stream_metadata` (#139, by Petar Fedorovsky): `setup()` sets the entries it
@@ -50,13 +60,6 @@ scripted server's delayed close to its session (#199).
   (`serverClose()`) before its next `get()`, so it always sees the order a paused run saw, and its sessions
   assertion lists what each session received. `composer test` green, `composer test:unit:paused` green, and
   `php scripts/run-tests-with-pauses.php --filter 'CredsFileConnectTest|SubscriptionLimitPullTest'` green 10 of 10.
-- **The two `connectIfNeeded()` calls in front of the `scheduled_messages` check lost their tests after #198** (#203).
-  `testSetupConnectsBeforeItLooksAtTheServersVersion` and `testTheFirstDelayedSendConnectsBeforeItLooksAtTheServersVersion`
-  stubbed an account info with no API level, which the code reads without ever asking the connected server's version,
-  so deleting either `connectIfNeeded()` left the whole suite green. Both now stub a refused level read
-  (`PermissionViolationException`) instead, so the server's version decides, and that version is available only once
-  the transport has connected: each test fails again with its own connect deleted. `composer test` green (1753 tests,
-  5238 assertions).
 
 ## [5.13.0] - 2026-12-02
 
