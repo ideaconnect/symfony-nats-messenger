@@ -363,6 +363,55 @@ final class GracefulStopPullTest extends TestCase
     }
 
     /**
+     * With auto_setup, the pull after provisioning again gets the same reading when its 503's question finds the
+     * consumer, the first question or the one asked again after the first went unanswered: an empty batch, as on the
+     * first pull, and nothing is provisioned a third time (#201). The answer shows that the connection works, so the next
+     * pull does not check it first. Before #201 the retry's 503 propagated.
+     *
+     * @param list<NoRespondersCause> $retryCauses
+     */
+    #[DataProvider('retryQuestionsThatFindTheConsumer')]
+    public function testA503OfThePullAfterProvisioningAgainWhoseQuestionFindsTheConsumerIsAnEmptyBatch(array $retryCauses): void
+    {
+        $state = ConnectionState::Idle;
+        $client = $this->client($state);
+        $client->expects(self::never())->method('rtt');
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $client->method('jetStream')->willReturn($jetStream);
+        $pulls = [
+            new JetStreamException(self::PULL_503, 503),
+            new JetStreamException(self::PULL_503, 503),
+            new JetStreamException('JetStream pull request ended with status 408: Request Timeout', 408),
+        ];
+        // Each failed Future made when called, so that a run that stops early leaves none that nobody awaits.
+        $jetStream->expects(self::exactly(3))->method('fetchBatch')->willReturnCallback(static function () use (&$pulls): Future {
+            $pull = array_shift($pulls);
+            self::assertNotNull($pull);
+
+            return Future::error($pull);
+        });
+        // setup() on first use, and again after the first pull's 503: the consumer is missing each time.
+        $jetStream->expects(self::exactly(2))->method('getConsumer')->willReturnCallback(static fn (): Future => Future::error(self::consumerNotFound()));
+        $jetStream->expects(self::exactly(2))->method('addStream')->willReturn(Future::complete());
+        $jetStream->expects(self::exactly(2))->method('addConsumer')->willReturn(Future::complete(self::consumerInfo()));
+        $this->diagnose($jetStream, [NoRespondersCause::ConsumerNotFound, ...$retryCauses]);
+
+        $transport = $this->transport($client, ['auto_setup' => true]);
+
+        self::assertSame([], iterator_to_array($transport->get()));
+        self::assertSame([], iterator_to_array($transport->get()));
+    }
+
+    /**
+     * @return iterable<string, array{list<NoRespondersCause>}>
+     */
+    public static function retryQuestionsThatFindTheConsumer(): iterable
+    {
+        yield 'the first question' => [[NoRespondersCause::ConsumerFound]];
+        yield 'the question asked again' => [[NoRespondersCause::NoAnswer, NoRespondersCause::ConsumerFound]];
+    }
+
+    /**
      * The real client without `reconnect`, over a connection the server closes right after the question went out, as a
      * server that stops gracefully closes it: the pull is an empty batch, and the next one dials a new connection and
      * pulls there. Fails before #106 with the 503.

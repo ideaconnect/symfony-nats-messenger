@@ -1577,11 +1577,11 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
                 // One re-provisioning attempt and one retry. The retry deliberately accepts a narrower
                 // set of codes than the recovery above: setup() just recreated the consumer, so at this
                 // point a 408 is a normal empty pull and a 404 keeps the historical empty-queue read,
-                // but a repeated 503 or 409 no longer means "missing" - it means pulls are failing on a
-                // consumer that verifiably exists, and flattening that into an empty batch would hide
-                // a real outage behind a worker that forever reports nothing to do. A pull the server
-                // ended itself, or whose 503 came from a server going away or a change of the consumer's leader, is as
-                // empty here as on the first try.
+                // but a repeated 409, or a repeated 503 whose question gets a 404, another JetStream error or no
+                // answer twice, propagates: provisioning again did not help, and flattening that into an empty
+                // batch would hide a real outage behind a worker that forever reports nothing to do. A pull the
+                // server ended itself, or whose 503 came from a server going away or from a consumer whose leader
+                // is changing (the question finds the consumer), is as empty here as on the first try.
                 if ($retryException->getCode() === 404 || $retryException->getCode() === 408 || $this->pullEndedByTheServer($retryException) || $this->pullMetAServerGoingAwayOrALeaderChange($retryException)) {
                     return null;
                 }
