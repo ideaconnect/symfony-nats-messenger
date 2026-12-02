@@ -715,7 +715,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
                 ? 'the value read before (' . self::describeMaxDeliver($known['value']) . ')'
                 : 'the max_deliver option (' . self::describeMaxDeliver($this->configuration->maxDeliver()) . ')',
             $failure instanceof PermissionViolationException
-                ? sprintf(' Let this user ask for consumer info ($JS.API.CONSUMER.INFO.%s.%s).', $this->streamName, $this->configuration->consumer())
+                ? sprintf(' Let this user ask for consumer info (%s).', $failure->getSubject())
                 : ' It is asked again at the next retry.',
         ));
     }
