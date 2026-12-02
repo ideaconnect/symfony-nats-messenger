@@ -30,7 +30,7 @@ A Symfony Messenger transport integration for [NATS JetStream](https://docs.nats
   an import (see [JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes))
 - ↩️ **Retries by Symfony or by NATS** - Symfony's retry strategy carried out as a new message or as a NAK with
   Symfony's delay (`retry_via`), or NATS's own redelivery (see [Retry Handler Behavior](#retry-handler-behavior))
-- 🧪 **Thoroughly Tested** - 1752 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
+- 🧪 **Thoroughly Tested** - 1753 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
 
 ## 🚀 This project looks for funding. Love my work? Support it! 💖
 
@@ -379,7 +379,7 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   it". A log alert that matches `The 'scheduled_messages' option requires NATS Server >= 2.12` or `The delayed
   message was not sent` still matches.
 
-> **Tested by:** `testSetupAndADelayedSendGoOnWhenTheJetStreamHasSchedulesThoughTheConnectedServerIsOlder`, `testSetupAndADelayedSendAreRefusedWhenTheJetStreamHasNoSchedules`, `testTheApiLevelIsReadOncePerConnection`, `testARefusedReadOfTheLevelLeavesItToTheVersionOfAnOlderServer`, `testARefusedReadOfTheLevelLeavesItToTheVersionOfANewerServer`, `testALevelReadThatGetsNoAnswerLeavesThisCallToTheVersionAndIsAskedAgain`, `testALevelReadThatFailsOtherwisePropagates`, `testScheduledMessagesAskForTheApiLevelUnderTheDomainOrThePrefix`, the Behat scenario `A transport with scheduled messages on a leaf node older than 2.12 sets up and its delayed messages arrive through the hub` (`nats_leaf_node.feature`), the example `delayed-messages.php`.
+> **Tested by:** `testSetupAndADelayedSendGoOnWhenTheJetStreamHasSchedulesThoughTheConnectedServerIsOlder`, `testSetupAndADelayedSendAreRefusedWhenTheJetStreamHasNoSchedules`, `testTheApiLevelIsReadOncePerConnection`, `testARefusedReadOfTheLevelIsForgottenWithItsConnection`, `testARefusedReadOfTheLevelLeavesItToTheVersionOfAnOlderServer`, `testARefusedReadOfTheLevelLeavesItToTheVersionOfANewerServer`, `testALevelReadThatGetsNoAnswerLeavesThisCallToTheVersionAndIsAskedAgain`, `testALevelReadThatFailsOtherwisePropagates`, `testScheduledMessagesAskForTheApiLevelUnderTheDomainOrThePrefix`, the Behat scenario `A transport with scheduled messages on a leaf node older than 2.12 sets up and its delayed messages arrive through the hub` (`nats_leaf_node.feature`), the example `delayed-messages.php`.
 
 ### Logging
 

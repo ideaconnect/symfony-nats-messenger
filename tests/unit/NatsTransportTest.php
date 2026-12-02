@@ -5735,6 +5735,76 @@ final class NatsTransportTest extends TestCase
     }
 
     /**
+     * A refused read of the level is forgotten with its connection, as the level is: on a server whose INFO reports
+     * 2.11.17, two delayed sends are refused by that version with one read. After close() the next delayed send asks
+     * again and is refused again, and the one after a connection the client closed, which the transport replaced, asks
+     * again, finds level 4 and goes out.
+     */
+    public function testARefusedReadOfTheLevelIsForgottenWithItsConnection(): void
+    {
+        $asked = 0;
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->method('accountInfo')->willReturnCallback(static function () use (&$asked): Future {
+            $asked++;
+
+            return $asked <= 2
+                ? Future::error(new PermissionViolationException('refused', subject: '$JS.API.INFO'))
+                : Future::complete(self::accountInfoOfLevel(4));
+        });
+        $jetStream->expects(self::once())->method('publish')
+            ->with(self::stringStartsWith('test-topic.delayed.'), 'encoded', self::arrayHasKey('Nats-Schedule'))
+            ->willReturn(Future::complete());
+
+        $state = ConnectionState::Open;
+        $client = $this->createStub(NatsClient::class);
+        $client->method('state')->willReturnCallback(static function () use (&$state): ConnectionState {
+            return $state;
+        });
+        $client->method('connect')->willReturnCallback(static function () use (&$state): Future {
+            $state = ConnectionState::Open;
+
+            return Future::complete();
+        });
+        $client->method('disconnect')->willReturnCallback(static function () use (&$state): Future {
+            $state = ConnectionState::Closed;
+
+            return Future::complete();
+        });
+        $client->method('jetStream')->willReturn($jetStream);
+        $client->method('serverInfo')->willReturn(new ServerInfo('SERVERID', 'nats-0', '2.11.17', true, 1048576, true));
+
+        $transport = new RealConnectNatsTransport(self::VALID_DSN, ['scheduled_messages' => true, 'ping_after_idle' => 0], $this->encodingSerializer());
+        $transport->setClient($client);
+        $refusal = "The 'scheduled_messages' option requires NATS Server >= 2.12, but the connected server reports 2.11.17,"
+            . ' and the JetStream API level could not be read (refused). Disable scheduled_messages or upgrade NATS.'
+            . self::DELAYED_MESSAGE_NOT_SENT;
+        $sendADelayedMessage = static function () use ($transport): void {
+            $transport->send(new Envelope(new \stdClass(), [new DelayStamp(5000)]));
+        };
+        $sendARefusedDelayedMessage = static function () use ($sendADelayedMessage, $refusal): void {
+            try {
+                $sendADelayedMessage();
+                self::fail('A delayed message was sent to a server that cannot schedule it.');
+            } catch (TransportException $refused) {
+                self::assertSame($refusal, $refused->getMessage());
+            }
+        };
+
+        $sendARefusedDelayedMessage();
+        $sendARefusedDelayedMessage();
+        self::assertSame(1, $asked, 'two delayed sends on one connection');
+
+        $transport->close();
+        $sendARefusedDelayedMessage();
+        self::assertSame(2, $asked, 'the first delayed send after close()');
+
+        // The server went away: the next operation finds the client closed and dials again.
+        $state = ConnectionState::Closed;
+        $sendADelayedMessage();
+        self::assertSame(3, $asked, 'the first delayed send on the connection that replaced a closed one');
+    }
+
+    /**
      * A user who may not ask for the account info ($JS.API.INFO, or its form under the domain or prefix) gets the
      * request refused at once: the version the connected server gave decides, as up to 5.12.2, and the level is not
      * asked again on that connection, as the permission is the user's. A server before 2.12 is refused, and the
