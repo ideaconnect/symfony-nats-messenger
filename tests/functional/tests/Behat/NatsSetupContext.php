@@ -44,7 +44,8 @@ use IDCT\NatsMessenger\Serializer\IgbinarySerializer;
  * Infrastructure:
  * - Docker Compose manages the NATS containers: plain (4222), TLS (4223), mTLS (4224), a server that drops
  *   idle clients (4225), one in operator mode (4229), one with a token (4230), and a leaf node without JetStream
- *   (4231) with its hub, whose JetStream runs under the domain "hub" (4232).
+ *   (4231) with its hub, whose JetStream runs under the domain "hub" (4232), and a second leaf node of that hub on a
+ *   release older than message schedules (4233).
  * - Connection helpers (`createNatsClient`, `createNatsTlsClient`, `createNatsMtlsClient`, and so on)
  *   route to the correct server based on the `$useTls`/`$useMtls`/... flags.
  *
@@ -3287,6 +3288,49 @@ class NatsSetupContext implements Context
         $this->writeTransportThatLogsInWith(4231, []);
     }
 
+    /**
+     * The second leaf node of the hub, on a release older than message schedules (tests/nats/docker-compose.yaml,
+     * nats-leaf-old, port 4233), once a client on it reaches the hub's JetStream. Its release is checked, so that the
+     * scenario cannot pass on a leaf node that has message schedules itself.
+     */
+    #[Given('the leaf node older than message schedules is running')]
+    public function theLeafNodeOlderThanMessageSchedulesIsRunning(): void
+    {
+        $this->waitForTestServer('nats-leaf-old', 4233, $this->createNatsOldLeafClient(...), 'hub');
+
+        $client = $this->createNatsOldLeafClient();
+        try {
+            $version = (string) $client->serverInfo()?->version;
+        } finally {
+            $client->disconnect()->await();
+        }
+
+        if (!version_compare($version, '2.12.0', '<')) {
+            throw new \RuntimeException(sprintf('The leaf node on port 4233 should run a release before 2.12, it reports %s', $version));
+        }
+    }
+
+    #[Given('I have a messenger transport with scheduled messages on the older leaf node with the hub\'s JetStream domain')]
+    public function iHaveAMessengerTransportWithScheduledMessagesOnTheOlderLeafNodeWithTheHubsJetStreamDomain(): void
+    {
+        $this->writeTransportThatLogsInWith(4233, ['jetstream_domain' => 'hub', 'scheduled_messages' => 'true']);
+    }
+
+    #[Then('the stream on the hub should allow message schedules')]
+    public function theStreamOnTheHubShouldAllowMessageSchedules(): void
+    {
+        $client = $this->createNatsHubClient();
+        try {
+            $config = $client->jetStream()->getStream($this->testStreamName)->await()->raw['config'] ?? [];
+        } finally {
+            $client->disconnect()->await();
+        }
+
+        if (!is_array($config) || ($config['allow_msg_schedules'] ?? false) !== true) {
+            throw new \RuntimeException(sprintf('The stream on the hub does not allow message schedules: %s', json_encode($config)));
+        }
+    }
+
     #[Given('I have a messenger transport on that server with ping_after_idle of :seconds second')]
     #[Given('I have a messenger transport on that server with ping_after_idle of :seconds seconds')]
     public function iHaveAMessengerTransportOnThatServerWithPingAfterIdleOfSeconds(int $seconds): void
@@ -3977,6 +4021,15 @@ class NatsSetupContext implements Context
     private function createNatsLeafClient(): NatsClient
     {
         $client = new NatsClient(new NatsOptions(servers: ['nats://127.0.0.1:4231'], connectTimeoutMs: 5000));
+        $client->connect()->await();
+
+        return $client;
+    }
+
+    /** A client on the leaf node older than message schedules, which reaches the same hub's JetStream with the domain. */
+    private function createNatsOldLeafClient(): NatsClient
+    {
+        $client = new NatsClient(new NatsOptions(servers: ['nats://127.0.0.1:4233'], connectTimeoutMs: 5000));
         $client->connect()->await();
 
         return $client;

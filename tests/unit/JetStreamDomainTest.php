@@ -130,6 +130,44 @@ final class JetStreamDomainTest extends TestCase
     }
 
     /**
+     * With scheduled_messages, setup() asks for the JetStream API level (ADR-44) under the domain or the prefix, from
+     * the JetStream whose stream it sets up, and that level decides: a leaf node whose INFO reports 2.11.17, older than
+     * message schedules, in front of a hub of level 4 sets up. Asked under `$JS.API.`, the level would get no answer on
+     * such a leaf node, the version would decide, and the setup would be refused.
+     *
+     * @param array<string, string> $options
+     */
+    #[DataProvider('domainOrPrefix')]
+    public function testScheduledMessagesAskForTheApiLevelUnderTheDomainOrThePrefix(array $options, string $prefix): void
+    {
+        $server = new SubscriptionLimitNatsServer('orders', 'orders.created', 'worker', $prefix, '2.11.17');
+        $server->answersSetup = true;
+        $server->accountInfoReply = '{"memory":0,"storage":0,"streams":0,"consumers":0,"api":{"level":4,"required":0}}';
+        $server->consumerInfoReply = '{"stream_name":"orders","name":"worker","config":{"durable_name":"worker"}}';
+        $transport = self::transportOver($server, self::DSN, ['scheduled_messages' => 'true'] + $options);
+
+        try {
+            $transport->setup();
+        } finally {
+            $transport->close();
+        }
+
+        self::assertSame(
+            [
+                'PING',
+                'SUB _INBOX',
+                'PUBLISH ' . $prefix . 'INFO',
+                // setup() looks for the stream before it writes it, for the check of delayed messages.
+                'PUBLISH ' . $prefix . 'STREAM.INFO.orders',
+                'PUBLISH ' . $prefix . 'STREAM.CREATE.orders',
+                'PUBLISH ' . $prefix . 'CONSUMER.INFO.orders.worker',
+                'PUBLISH ' . $prefix . 'CONSUMER.CREATE.orders.worker',
+            ],
+            $server->received(),
+        );
+    }
+
+    /**
      * @param array<string, string> $options
      */
     private static function transportOver(SubscriptionLimitNatsServer $server, string $dsn, array $options): ClientInjectedNatsTransport

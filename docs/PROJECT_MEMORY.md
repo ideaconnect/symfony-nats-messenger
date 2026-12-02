@@ -212,9 +212,12 @@ apply only with the option on.
 - **Scheduled messages need a server that has them:** NATS before 2.12 ignores the stream's `allow_msg_schedules`
   setting without rejecting it, so up to 5.8.1 `setup()` succeeded there and every delayed message was stored on
   `<topic>.delayed.<uuid>` and never delivered (measured on 2.9.25, 2.10.29 and 2.11.17). The client's
-  `UnsupportedFeatureException` only comes from a server that rejects the setting, so the transport reads
-  `serverInfo()->version` once connected (`schedulesUnsupportedByTheServer()`) and refuses in `setup()` and in the
-  send of a delayed message. A server that gives no version, or one that cannot be read, is let through.
+  `UnsupportedFeatureException` only comes from a server that rejects the setting, so the transport asks the
+  JetStream API level (`accountInfo()->apiLevel`, client 2.37.0, ADR-44) through its own context, once per connection
+  (`schedulesUnsupportedByTheServer()`, #193), and refuses in `setup()` and in the send of a delayed message below
+  level 2. Up to 5.12.2 it read `serverInfo()->version`, the leaf node's release on a leaf node; that version still
+  decides when the level cannot be read (a refusal for the connection, other failures for one call), and a server
+  that gives no version, or one that cannot be read, is then let through.
 - **Keepalive:** Symfony invokes it from SIGALRM. It queues `inProgress()->ignore()` without
   awaiting, pinging, or connecting, because a signal handler cannot switch fibers (#48).
   The event loop must run for the queued write to leave. Plain blocking PHP work therefore
@@ -814,3 +817,23 @@ These are posted recommendations; the tests and proposed issue-summary edits are
   git did not move its entries into `[5.12.2]` without a conflict marker. Their README bullets go into a new "Upgrading
   from 5.12.2" section, and their lines that say "up to 5.12.1" about a behaviour they change say 5.12.2. #198 planned
   a section "Upgrading from 5.12.1", which is now this release's: its bullets go into "Upgrading from 5.12.2".
+- **5.13.0, a minor release,** ships #193: `schedulesUnsupportedByTheServer()` reads the JetStream API level from
+  `accountInfo()` through the transport's own context, so under `jetstream_domain` or `jetstream_api_prefix`, once per
+  connection (`apiLevelOnThisConnection`, and `apiLevelRefusedOnThisConnection` for a refused read, both reset in
+  `close()` and `dropConnection()`); level 2 or more has message schedules. A refused read leaves the decision to the
+  INFO version for the rest of the connection; a JetStream error, a failure on the connection or a timeout leave it
+  for that call only. The leaf-node cases were measured on loopback with release binaries (the triage of #193 and the
+  review of #198), and CI runs one of them in the Behat scenario on `nats-leaf-old`, pinned to NATS 2.11. A minor, not
+  a patch: the transport sends a request a restricted user must be granted. The changelog cut is on the branch of #198
+  (#193), and the tag is on its merge commit.
+- Its checks, on PR #198's CI (run 46823841909, head d05c472; the cut adds only docs): PHPStan clean; 1753 tests on
+  PHP 8.5 with client 2.42.1 and Symfony Messenger 8.2.0, also stopped at random moments, and 1752, 8 of them skipped,
+  on PHP 8.2 with the lowest releases (client 2.39.1, Messenger 7.4.0); coverage 99.82 % (1677/1680); Infection killed
+  2049 of 2080 mutants: the 30 survivors `docs/TESTS.md` lists, and the removal of the `connectIfNeeded()` that
+  `setup()` calls before it reads the level, which no test sees since the tests of that order stub a level (a
+  follow-up issue asks for the tests); Behat 161 of 161 on both PHP jobs and 152 of 152 on nats-server 2.10.29; 32 of
+  32 examples on the PHP 8.2 job and on the oldest-server job. The PHP 8.5 job stopped at its 40-minute cap in "Run
+  examples" (#178) after 10 examples had passed and none had failed, as `main`'s push run on 58dd3d6 did.
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.13.0]` without a conflict marker. Their README bullets go into a new "Upgrading
+  from 5.13.0" section, and their lines that say "up to 5.12.2" about a behaviour they change say 5.13.0.

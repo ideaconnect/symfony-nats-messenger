@@ -7,6 +7,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.13.0] - 2026-12-02
+
+A **minor** release with one fix that changes what the transport asks of the server. With `scheduled_messages`,
+`setup()` and the send of a delayed message ask the JetStream the transport uses for its API level (ADR-44), once per
+connection and under `jetstream_domain` or `jetstream_api_prefix`, where up to 5.12.2 they went by the release of the
+server the transport is connected to (#193). On a leaf node before 2.12 in front of a hub of 2.12 or later, the setup
+and delayed messages now work; on a leaf node of 2.12 or later in front of an older hub, both are refused before
+anything is written, where the setup failed only after it had written the stream, and delayed messages were stored and
+never delivered. Without a leaf node the decision is the same, and the refusals say what decided after their first
+words. The transport's user now publishes to `$JS.API.INFO`, or to its form under the domain or the prefix; a user
+without that permission gets the version check of 5.12.2, and the client logs one error line for the refused request
+on each connection. The client floor stays `^2.39.1`. Tests and CI: a second leaf node, on NATS 2.11, in front of the
+test hub (#193).
+
+### Fixed
+
+- **`scheduled_messages` follows the JetStream the transport uses, not the release of the server it is connected to**
+  (#193). `setup()` and the send of a delayed message ask that JetStream for its API level (ADR-44), from the account
+  info, through the transport's own context, so under `jetstream_domain` or `jetstream_api_prefix`, once per
+  connection: level 2 or more (NATS 2.12 and later) has message schedules, 0, 1 or none does not. Up to 5.12.2 they
+  went by the version in the connected server's INFO, which on a leaf node is the leaf node's release. A leaf node
+  before 2.12 in front of a hub of 2.12 or later refused the setup and every delayed send, Symfony's delayed retries
+  with `retry_via: copy` among them, although the hub schedules and delivers them; it now sets up and sends. A leaf
+  node of 2.12 or later in front of an older hub let the setup write the stream before the client saw the hub ignore
+  `allow_msg_schedules`, and then every delayed send, which the hub stored and never delivered; both are now refused
+  before anything is written. A read the server refuses (a user without `$JS.API.INFO`) leaves the decision to the
+  INFO version for the rest of the connection, as up to 5.12.2; a JetStream error, a failure on the connection or a
+  timeout leave it to the version for that call, and the next one asks again; any other exception propagates. The
+  refusals keep their first words and then say what decided: `but the JetStream of this account reports API level
+  1, and message schedules need API level 2` (`reports no API level` before 2.11), or `but the connected server
+  reports 2.11.17, and the JetStream API level could not be read (<the client's reason>)`. The refusal of a delayed
+  send ends with `a JetStream without message schedules would store it and never deliver it`, where it said "this
+  server would store it". Measured with the official images (a hub with `domain: hub`, a leaf node without
+  JetStream): on a 2.11.17 leaf node in front of a 2.14.10 hub the setup gives the hub's stream
+  `allow_msg_schedules`, and two messages delayed 2 s arrive; a user there that may not publish to
+  `$JS.hub.API.INFO` is refused with the client's reason, and the client logs one error line for it; on a 2.14.10
+  leaf node in front of a 2.11.17 hub the setup and a delayed send are refused with level 1, and the hub has no
+  stream. `schedulesUnsupportedByTheServer()`.
+
+### Changed
+
+- **With `scheduled_messages`, the transport publishes to `$JS.API.INFO`** (#193), or to its form under the domain or
+  the prefix, once per connection: at the setup and at the first delayed send. "Permissions a Worker Needs" lists it.
+
+### Testing & CI
+
+- **A second leaf node, on NATS 2.11, in front of the test hub (#193):** `nats-leaf-old` (`tests/nats/docker-compose.yaml`,
+  port 4233, `nats-leaf.conf` with `--server_name nats-leaf-old`), pinned to `nats:2.11-alpine` so that `NATS_IMAGE`
+  does not move it. The Behat scenario `A transport with scheduled messages on a leaf node older than 2.12 sets up
+  and its delayed messages arrive through the hub` (`nats_leaf_node.feature`, `@leafnode @delayed`) runs on it, and
+  its step checks the leaf node's release. Both CI start steps wait for port 4233; the oldest-server job skips
+  `@delayed` and leaves the pinned server out of its version check, and its example `delayed-messages.php` still
+  runs the refusal on 2.10. The unit tests stub `accountInfo()` with a level where a `JetStreamContext` double meets
+  `scheduled_messages`, and the scripted server of `JetStreamDomainTest` takes the version of its INFO and answers
+  the account info request (`SubscriptionLimitNatsServer`).
+
 ## [5.12.2] - 2026-12-02
 
 A **patch** release with one fix. A change of the leader of a worker's consumer in a cluster, after a crash of the

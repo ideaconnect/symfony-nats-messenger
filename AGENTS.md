@@ -108,8 +108,10 @@ tests/
 - **Delayed messages on an interest stream**: `setup()` and a worker's first pull refuse `scheduled_messages` on a
   stream with interest retention where no consumer's filter covers the delayed subjects, since NATS would store none
   of the delayed messages (`assertTheStreamKeepsDelayedMessages()`)
-- **Scheduled messages**: `scheduled_messages` flag, `DelayStamp` → NATS schedule headers; refused on a server
-  before NATS 2.12, at `setup()` and at the send of a delayed message
+- **Scheduled messages**: `scheduled_messages` flag, `DelayStamp` → NATS schedule headers; refused at `setup()` and
+  at the send of a delayed message when the JetStream API level (ADR-44) of the JetStream the transport uses, read
+  once per connection under the domain or prefix, is below 2 (NATS before 2.12), or, when it cannot be read, when
+  the connected server's INFO version is before 2.12 (`schedulesUnsupportedByTheServer()`, #193)
 - **Option names**: an option that is not a `TransportOption` case (or `transport_name`) is refused, with the closest one
 - **TLS/mTLS**: full TLS config options including client certificates
 - **Authentication**: username/password, token, NKey (`nkey_seed`), JWT (`jwt` with `nkey_seed`, or `creds_file`: a
