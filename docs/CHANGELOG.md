@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.13.0] - 2026-12-02
+
+A **minor** release with one fix that changes what the transport asks of the server. With `scheduled_messages`,
+`setup()` and the send of a delayed message ask the JetStream the transport uses for its API level (ADR-44), once per
+connection and under `jetstream_domain` or `jetstream_api_prefix`, where up to 5.12.2 they went by the release of the
+server the transport is connected to (#193). On a leaf node before 2.12 in front of a hub of 2.12 or later, the setup
+and delayed messages now work; on a leaf node of 2.12 or later in front of an older hub, both are refused before
+anything is written, where the setup failed only after it had written the stream, and delayed messages were stored and
+never delivered. Without a leaf node the decision is the same, and the refusals say what decided after their first
+words. The transport's user now publishes to `$JS.API.INFO`, or to its form under the domain or the prefix; a user
+without that permission gets the version check of 5.12.2, and the client logs one error line for the refused request
+on each connection. The client floor stays `^2.39.1`. Tests and CI: a second leaf node, on NATS 2.11, in front of the
+test hub (#193).
+
 ### Fixed
 
 - **`scheduled_messages` follows the JetStream the transport uses, not the release of the server it is connected to**
