@@ -8,11 +8,11 @@ for Claude Code. For architecture see [STRUCTURE.md](STRUCTURE.md); for human on
 
 A Symfony Messenger **transport** for NATS JetStream. It implements `TransportInterface`,
 `MessageCountAwareInterface`, and `SetupableTransportInterface`, bridging Symfony's message bus to
-NATS via the async `idct/php-nats-jetstream-client` (`^2.36.1`, amphp-based). It ships
+NATS via the async `idct/php-nats-jetstream-client` (`^2.39.1`, amphp-based). It ships
 `IDCTNatsMessengerBundle` (auto-enabled by Flex), which registers the transport factory
 and the igbinary serializer so projects need no manual wiring.
 
-- **PHP:** `^8.2` · **Symfony:** `^7.3 || ^8` · **NATS:** `^2.9` (`^2.10` for `additional_subjects`, `^2.12` for scheduled messages)
+- **PHP:** `^8.2` · **Symfony:** `^7.3 || ^8` · **NATS:** `^2.9` (`^2.10` for `additional_subjects` and `stream_metadata`, `^2.12` for scheduled messages)
 - Everything NATS-specific lives behind the `IDCT\NATS\…` client; this library is the synchronous adapter.
 
 ## Project memory
@@ -152,12 +152,15 @@ composer nats:stop               # stop NATS
   consumer on a file stream in about 10 ms), and for the whole grace period of lame duck mode (10 s by default), as it
   stops JetStream at once and keeps the connections; 2.14.10 and 2.15.3 close the client connections before they stop
   JetStream and give no such 503. So
-  after a 503 the transport asks the client why (`pullMetAServerGoingAway()`, the client's `diagnoseNoResponders()`,
-  `^2.29`), which asks for the consumer while it watches the connection: a server that stays answers, with the consumer
-  or 404, and the 503 keeps its reading; a server going away leaves the question unanswered (Server.Shutdown() drops
+  after a 503 the transport asks the client why (`pullMetAServerGoingAwayOrALeaderChange()`, the client's
+  `diagnoseNoResponders()`, `^2.29`), which asks for the consumer while it watches the connection: a server that stays
+  answers, and a 404 or another JetStream error keeps the 503's reading, while the consumer itself makes the pull an
+  empty batch (#201); a server going away leaves the question unanswered (Server.Shutdown() drops
   JetStream API replies before it stops the first consumer, lameDuckMode() stops JetStream before it sends the `ldm`
   INFO) and closes the connection or announces lame duck mode: `ServerGoingAway`, an empty batch, and the next
-  operation checks the connection first. `NoAnswer`, on a connection that stays (a user not allowed to ask for consumer
+  operation checks the connection first. `NoAnswer`, on a connection that stays, is asked once more: a cluster leaves a
+  question unanswered while the consumer's leader changes, and answers the next one from the new leader (#201).
+  `NoAnswer` twice (a user not allowed to ask for consumer
   info, whose question the server refuses at once and the client then watches the connection for until
   `request_timeout`), keeps the reading too, so a missing consumer is never hidden. Client 2.30.1 (#131) keeps that watch
   to `request_timeout` with `reconnect: true` as well: 2.30.0 returned only once the reconnect was over. The client, not the transport, ends the wait
@@ -180,11 +183,17 @@ composer nats:stop               # stop NATS
   before it sets `checkBeforeNextUse`, so the next operation is subject only to the usual `ping_after_idle` check.
   The test server's user `nopull` (`tests/nats/nats.conf`) may do everything but pull from a consumer named `worker`;
   its user `failure` may only publish to `fail.messages` and subscribe to `_INBOX.>` (a failure transport's own
-  credentials, `nats_term.feature`).
+  credentials, `nats_term.feature`); its user `own_inbox` may subscribe only under `own_inbox.>`, for `inbox_prefix`
+  (#195, `nats_inbox_prefix.feature`).
 - **`setup()` create-then-update.** On a stream conflict it reads the live config, **merges** subjects,
-  preserves server fields, and updates - it never blindly overwrites an existing stream. An existing consumer keeps
-  its filters too: the configured ones are added to them, never written in their place, except on a server before
-  NATS 2.10, which gets `filter_subject` with the topic alone.
+  preserves server fields, and updates - it never blindly overwrites an existing stream. `stream_metadata`
+  follows the placement options: each entry it names is set in the live `metadata` map, or removed from it when its
+  value is null (which the placement options cannot do, and a DSN cannot say), every other entry stays (the server's
+  `_nats.` ones included, which the builder refuses to set or remove), and a live map that PHP holds as a list goes
+  out as a JSON object. NATS before 2.10 drops the field, so `setup()` refuses the option there
+  (`metadataUnsupportedByTheServer()`), by the connected server's version: 2.9 and 2.10 report no API level. An
+  existing consumer keeps its filters too: the configured ones are added to them, never written in their place,
+  except on a server before NATS 2.10, which gets `filter_subject` with the topic alone.
 - **Retry strategy:** `retry_handler=symfony` (default) → TERM (Symfony's failure transport retries);
   `retry_handler=nats` → NAK (NATS redelivers), and `send()` skips the copy Symfony's retry sends (a received
   envelope with a retry count), so Symfony's `max_retries` has no effect in nats mode. Nats mode TERMs what can

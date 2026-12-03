@@ -16,7 +16,7 @@ Symfony Messenger  ──dispatch──▶  NatsTransportFactory ──▶ NatsT
 - **Symfony side:** the library implements `TransportInterface`, `MessageCountAwareInterface`,
   and `SetupableTransportInterface`, so it plugs into `messenger:consume`, `messenger:setup-transports`,
   and the failure/retry machinery like any first-party transport.
-- **NATS side:** every operation goes through the async `idct/php-nats-jetstream-client` (`^2.36.1`,
+- **NATS side:** every operation goes through the async `idct/php-nats-jetstream-client` (`^2.39.1`,
   amphp-based). Calls return `Amp\Future`; the transport resolves them synchronously with `->await()`
   because Symfony Messenger's transport contract is blocking.
 
@@ -69,7 +69,7 @@ tests/
 │   ├── ComposerScriptsTest.php                 # composer test:functional runs past Composer's process timeout
 │   ├── SubscriptionLimitPullTest.php           # pulls at the subscription limit, real client over a scripted server
 │   ├── UnansweredPullTest.php                  # a pull the server never answered calls for a connection check
-│   ├── GracefulStopPullTest.php                # a pull's 503 from a server going away is an empty batch (#106)
+│   ├── GracefulStopPullTest.php                # a pull's 503 from a server going away or a change of the consumer's leader is an empty batch (#106, #201)
 │   ├── ReconnectModeTest.php                   # reconnect: true, the real client over a connection that fails like a real one
 │   ├── RunTestsWithPausesTest.php              # composer test:unit:paused really stops the tests and keeps PHPUnit's exit code
 │   ├── LoginCombinationsTest.php               # every combination of credentials: refused when built, or through the real client
@@ -87,13 +87,15 @@ tests/
 │   ├── features/*.feature                      # setup, batching, consumer, nak, term, retry_via, retry_copy, delayed,
 │   │                                           # tls, mtls, stream_limits, nkey, jwt, token, pull_permission, ack_sync,
 │   │                                           # auto_setup, deduplicate, idle_connection, keepalive, large_messages,
-│   │                                           # leaf_node, max_deliver, reconnect, stream_placement, subjects, type_coercion
+│   │                                           # leaf_node, max_deliver, reconnect, stream_placement, subjects, type_coercion,
+│   │                                           # stream_metadata
 │   ├── tests/Behat/NatsSetupContext.php        # all step definitions
 │   └── src/, config/, bin/, public/            # a minimal Symfony app exercising the transport end-to-end
 └── nats/                                       # Docker Compose + NATS configs + test TLS certificate generator
                                                 # (nats-cluster*.conf: the three-server cluster "east" for the examples;
                                                 # nats-jwt.conf: the server in operator mode; nats-token.conf: the server
                                                 # with a token; auth/: the generator of the NKey and JWT credentials)
+                                                # consumer-info-proxy.php: drops consumer info requests (#127)
 
 examples/                                       # Runnable scripts, one per behaviour (composer examples)
 ├── _bootstrap.php                              # shared setup: autoloader, server, stream, test cluster and docker helpers
@@ -105,10 +107,11 @@ examples/                                       # Runnable scripts, one per beha
                                                 # connection-checks, jwt-login, nkey-login, token-login, reconnect, cluster-failover,
                                                 # handler-failing-during-failover, handler-succeeding-during-failover, nats-retry-on-a-cluster,
                                                 # stream-placement, delayed-messages, retry-via-nak, retry-via-nak-edge-cases,
-                                                # retry-via-nak-past-max-deliver, retry-via-nak-server-behaviour,
+                                                # retry-via-nak-past-max-deliver, retry-via-nak-consumer-info, retry-via-nak-server-behaviour,
                                                 # retry-via-nak-across-a-restart, retry-via-copy-or-nak,
                                                 # nats-retry-several-handlers, retry-via-copy, nats-retry-backoff, external-signer,
-                                                # serializer-exception, refused-pull, creds-login, leaf-node, per-message-subjects
+                                                # serializer-exception, refused-pull, inbox-prefix, creds-login, leaf-node,
+                                                # stream-metadata, per-message-subjects
 
 scripts/
 ├── run-examples.sh                             # runs examples/*.php, strict mode for CI

@@ -44,7 +44,8 @@ use IDCT\NatsMessenger\Serializer\IgbinarySerializer;
  * Infrastructure:
  * - Docker Compose manages the NATS containers: plain (4222), TLS (4223), mTLS (4224), a server that drops
  *   idle clients (4225), one in operator mode (4229), one with a token (4230), and a leaf node without JetStream
- *   (4231) with its hub, whose JetStream runs under the domain "hub" (4232).
+ *   (4231) with its hub, whose JetStream runs under the domain "hub" (4232), and a second leaf node of that hub on a
+ *   release older than message schedules (4233).
  * - Connection helpers (`createNatsClient`, `createNatsTlsClient`, `createNatsMtlsClient`, and so on)
  *   route to the correct server based on the `$useTls`/`$useMtls`/... flags.
  *
@@ -55,6 +56,9 @@ use IDCT\NatsMessenger\Serializer\IgbinarySerializer;
  */
 class NatsSetupContext implements Context
 {
+    /** The metadata entries NATS wrote itself when a scenario created the stream out-of-band. @var array<string, string> */
+    private array $serversOwnMetadata = [];
+
     /** The serializer service the igbinary steps give a transport's `serializer:` key: the README's value. */
     private const IGBINARY_SERIALIZER = IgbinarySerializer::class;
 
@@ -213,6 +217,143 @@ class NatsSetupContext implements Context
             [$this->testSubject],
             ['placement' => ['cluster' => $cluster, 'tags' => explode(',', $tags)]],
         )->await();
+    }
+
+    /**
+     * Creates the stream out-of-band with metadata, the way an operator's tooling labels a stream
+     * (`nats stream add --metadata`), and notes the entries NATS added itself (`_nats.ver` and others, from
+     * 2.11 on), for {@see theMetadataNatsWritesItselfShouldBeAsItWas()}.
+     *
+     * A STREAM.UPDATE payload that omits `metadata` clears it on the server, so this is the fixture that proves
+     * the transport sends the live map back, with the option set and unset.
+     */
+    #[Given('the NATS stream already exists with metadata :entries')]
+    public function theNatsStreamAlreadyExistsWithMetadata(string $entries): void
+    {
+        if (!$this->shouldNatsBeRunning) {
+            throw new \RuntimeException('NATS must be running to create a stream');
+        }
+
+        $client = $this->createNatsClient();
+        $client->jetStream()->createStream(
+            $this->testStreamName,
+            [$this->testSubject],
+            ['metadata' => self::metadataEntries($entries)],
+        )->await();
+
+        $this->serversOwnMetadata = $this->streamMetadata(true);
+    }
+
+    /**
+     * Configures a transport whose stream metadata arrives through the DSN query string, as
+     * stream_metadata[name]=value for each entry of "name=value,name=value".
+     */
+    #[Given('I have a messenger transport configured with stream metadata :entries')]
+    public function iHaveAMessengerTransportConfiguredWithStreamMetadata(string $entries): void
+    {
+        $query = '';
+        foreach (self::metadataEntries($entries) as $name => $value) {
+            $query .= sprintf('&stream_metadata[%s]=%s', $name, $value);
+        }
+
+        $configContent = sprintf(
+            "framework:\n    messenger:\n        transports:\n            test_transport:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900%s'\n                serializer: 'messenger.transport.native_php_serializer'\n        routing:\n            'App\\Async\\TestMessage': test_transport\n",
+            $this->testStreamName,
+            $this->testSubject,
+            $query
+        );
+
+        file_put_contents(__DIR__ . '/../../config/packages/test_messenger.yaml', $configContent);
+        $this->resetSymfonyCache();
+    }
+
+    /**
+     * Configures a transport whose stream metadata is in its options, where an entry can have the null value that
+     * removes it from the stream: a DSN has no null, `stream_metadata[name]=` being the empty string.
+     */
+    #[Given('I have a messenger transport configured to set the stream metadata :entries and to remove :names')]
+    public function iHaveAMessengerTransportConfiguredToSetTheStreamMetadataAndToRemove(string $entries, string $names): void
+    {
+        $metadata = '';
+        foreach (self::metadataEntries($entries) as $name => $value) {
+            $metadata .= sprintf("                        %s: '%s'\n", $name, $value);
+        }
+        foreach (explode(',', $names) as $name) {
+            $metadata .= sprintf("                        %s: ~\n", $name);
+        }
+
+        $configContent = sprintf(
+            "framework:\n    messenger:\n        transports:\n            test_transport:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900'\n                options:\n                    stream_metadata:\n%s                serializer: 'messenger.transport.native_php_serializer'\n        routing:\n            'App\\Async\\TestMessage': test_transport\n",
+            $this->testStreamName,
+            $this->testSubject,
+            $metadata
+        );
+
+        file_put_contents(__DIR__ . '/../../config/packages/test_messenger.yaml', $configContent);
+        $this->resetSymfonyCache();
+    }
+
+    /**
+     * The stream's metadata without the entries NATS writes itself must be exactly these.
+     */
+    #[Then('the stream should have the metadata :entries')]
+    public function theStreamShouldHaveTheMetadata(string $entries): void
+    {
+        $expected = self::metadataEntries($entries);
+        ksort($expected);
+        $actual = $this->streamMetadata(false);
+
+        if ($actual !== $expected) {
+            throw new \RuntimeException(sprintf('Expected the stream metadata %s, but got %s', json_encode($expected), json_encode($actual)));
+        }
+    }
+
+    #[Then('the metadata NATS writes itself should be as it was')]
+    public function theMetadataNatsWritesItselfShouldBeAsItWas(): void
+    {
+        $actual = $this->streamMetadata(true);
+
+        if ($actual !== $this->serversOwnMetadata) {
+            throw new \RuntimeException(sprintf("Expected NATS's own metadata %s, but got %s", json_encode($this->serversOwnMetadata), json_encode($actual)));
+        }
+    }
+
+    /**
+     * "name=value,name=value" as a map.
+     *
+     * @return array<string, string>
+     */
+    private static function metadataEntries(string $entries): array
+    {
+        $metadata = [];
+        foreach (explode(',', $entries) as $entry) {
+            [$name, $value] = explode('=', $entry, 2);
+            $metadata[$name] = $value;
+        }
+
+        return $metadata;
+    }
+
+    /**
+     * The stored stream metadata, sorted by name: the entries NATS writes itself (names starting with
+     * `_nats.`), or all the others.
+     *
+     * @return array<string, string>
+     */
+    private function streamMetadata(bool $serversOwn): array
+    {
+        $streamInfo = $this->createNatsClient()->jetStream()->getStream($this->testStreamName)->await();
+        $streamConfig = is_array($streamInfo->raw['config'] ?? null) ? $streamInfo->raw['config'] : [];
+
+        $metadata = [];
+        foreach (is_array($streamConfig['metadata'] ?? null) ? $streamConfig['metadata'] : [] as $name => $value) {
+            if (str_starts_with((string) $name, '_nats.') === $serversOwn) {
+                $metadata[(string) $name] = (string) $value;
+            }
+        }
+        ksort($metadata);
+
+        return $metadata;
     }
 
     /**
@@ -1714,7 +1855,9 @@ class NatsSetupContext implements Context
         $statsProcess = new Process($command, __DIR__ . '/../..');
         $statsProcess->run();
 
-        $output = $statsProcess->getErrorOutput() ?: $statsProcess->getOutput();
+        // The table is on stdout (Symfony Messenger 7.4 and later; 6.4 wrote it to stderr), and stderr also carries
+        // what the transports logged, such as the permission error of a user who may not ask for consumer info (#127).
+        $output = $statsProcess->getOutput() . $statsProcess->getErrorOutput();
 
         if (!preg_match('/failed_transport\s+(\d+)/', $output, $matches)) {
             throw new \RuntimeException(
@@ -2260,6 +2403,57 @@ class NatsSetupContext implements Context
     }
 
     /**
+     * The test transport as the user "own_inbox" of tests/nats/nats.conf, who may subscribe only under its own inbox
+     * prefix, "own_inbox.>", and publish anywhere (#195), with inbox_prefix set to that prefix in the options: every
+     * inbox of the transport's client, the request inbox and the pull's, is then under it.
+     */
+    #[Given('I have a messenger transport whose user may subscribe only under its own inbox prefix, with inbox_prefix set to it')]
+    public function iHaveAMessengerTransportWhoseUserMaySubscribeOnlyUnderItsOwnInboxPrefixWithInboxPrefix(): void
+    {
+        $this->writeOwnInboxTransportConfig("                options:\n                    inbox_prefix: 'own_inbox'\n");
+    }
+
+    /**
+     * The same user without inbox_prefix: the client subscribes its request inbox under its own _INBOX, which the server
+     * refuses that user.
+     */
+    #[Given('I have a messenger transport whose user may subscribe only under its own inbox prefix, without inbox_prefix')]
+    public function iHaveAMessengerTransportWhoseUserMaySubscribeOnlyUnderItsOwnInboxPrefixWithoutInboxPrefix(): void
+    {
+        $this->writeOwnInboxTransportConfig('');
+    }
+
+    /**
+     * A send of one message fails, and the error names the reply-inbox wildcard the user would need to subscribe to: the
+     * client's request inbox is refused before the send can read JetStream's acknowledgement.
+     */
+    #[Then('sending a message should fail naming the reply-inbox wildcard :wildcard')]
+    public function sendingAMessageShouldFailNamingTheReplyInboxWildcard(string $wildcard): void
+    {
+        $process = new Process(['php', 'bin/console', 'app:send-test-messages', '1', '--env=test'], __DIR__ . '/../..');
+        $process->setTimeout(60);
+        $process->run();
+
+        $this->assertCommandFailedSaying($process, sprintf(
+            'Grant the account subscribe permission for the reply-inbox wildcard "%s"',
+            $wildcard,
+        ));
+    }
+
+    private function writeOwnInboxTransportConfig(string $options): void
+    {
+        $configContent = sprintf(
+            "framework:\n    messenger:\n        transports:\n            test_transport:\n                dsn: 'nats-jetstream://own_inbox:own_inbox@localhost:4222/%s/%s?stream_max_age=900'\n%s                serializer: 'messenger.transport.native_php_serializer'\n        routing:\n            'App\\Async\\TestMessage': test_transport\n",
+            $this->testStreamName,
+            $this->testSubject,
+            $options,
+        );
+
+        file_put_contents(__DIR__ . '/../../config/packages/test_messenger.yaml', $configContent);
+        $this->resetSymfonyCache();
+    }
+
+    /**
      * No user or password in the DSN: the connection authenticates only with the NKey seed, whose public key is
      * the NKey user in tests/nats/nats.conf. The seed goes in the transport's options, as the README recommends.
      */
@@ -2454,8 +2648,11 @@ class NatsSetupContext implements Context
         $process->start();
 
         $port = null;
-        $process->waitUntil(static function (string $type, string $output) use (&$port): bool {
-            if (preg_match('/listening on (\d+)/', $output, $match) === 1) {
+        // The service writes "listening on <port>\n" with one output call per echo() argument, so the port can
+        // arrive in a chunk of its own, or split across chunks: match the whole output gathered so far, not the
+        // chunk alone, and require the line end so that a port split between two chunks is not matched short.
+        $process->waitUntil(static function (string $type, string $output) use ($process, &$port): bool {
+            if (preg_match('/^listening on (\d+)\n/m', $process->getOutput(), $match) === 1) {
                 $port = $match[1];
 
                 return true;
@@ -2464,7 +2661,12 @@ class NatsSetupContext implements Context
             return false;
         });
         if ($port === null) {
-            throw new \RuntimeException('The signing service did not start: ' . $process->getErrorOutput());
+            throw new \RuntimeException(sprintf(
+                'The signing service did not start: exit code %s. Output: %s. Error: %s',
+                $process->getExitCode() ?? 'null',
+                $process->getOutput(),
+                $process->getErrorOutput()
+            ));
         }
 
         $this->signingService = $process;
@@ -3403,6 +3605,49 @@ class NatsSetupContext implements Context
         $this->writeTransportThatLogsInWith(4231, []);
     }
 
+    /**
+     * The second leaf node of the hub, on a release older than message schedules (tests/nats/docker-compose.yaml,
+     * nats-leaf-old, port 4233), once a client on it reaches the hub's JetStream. Its release is checked, so that the
+     * scenario cannot pass on a leaf node that has message schedules itself.
+     */
+    #[Given('the leaf node older than message schedules is running')]
+    public function theLeafNodeOlderThanMessageSchedulesIsRunning(): void
+    {
+        $this->waitForTestServer('nats-leaf-old', 4233, $this->createNatsOldLeafClient(...), 'hub');
+
+        $client = $this->createNatsOldLeafClient();
+        try {
+            $version = (string) $client->serverInfo()?->version;
+        } finally {
+            $client->disconnect()->await();
+        }
+
+        if (!version_compare($version, '2.12.0', '<')) {
+            throw new \RuntimeException(sprintf('The leaf node on port 4233 should run a release before 2.12, it reports %s', $version));
+        }
+    }
+
+    #[Given('I have a messenger transport with scheduled messages on the older leaf node with the hub\'s JetStream domain')]
+    public function iHaveAMessengerTransportWithScheduledMessagesOnTheOlderLeafNodeWithTheHubsJetStreamDomain(): void
+    {
+        $this->writeTransportThatLogsInWith(4233, ['jetstream_domain' => 'hub', 'scheduled_messages' => 'true']);
+    }
+
+    #[Then('the stream on the hub should allow message schedules')]
+    public function theStreamOnTheHubShouldAllowMessageSchedules(): void
+    {
+        $client = $this->createNatsHubClient();
+        try {
+            $config = $client->jetStream()->getStream($this->testStreamName)->await()->raw['config'] ?? [];
+        } finally {
+            $client->disconnect()->await();
+        }
+
+        if (!is_array($config) || ($config['allow_msg_schedules'] ?? false) !== true) {
+            throw new \RuntimeException(sprintf('The stream on the hub does not allow message schedules: %s', json_encode($config)));
+        }
+    }
+
     #[Given('I have a messenger transport on that server with ping_after_idle of :seconds second')]
     #[Given('I have a messenger transport on that server with ping_after_idle of :seconds seconds')]
     public function iHaveAMessengerTransportOnThatServerWithPingAfterIdleOfSeconds(int $seconds): void
@@ -4107,6 +4352,15 @@ class NatsSetupContext implements Context
         return $client;
     }
 
+    /** A client on the leaf node older than message schedules, which reaches the same hub's JetStream with the domain. */
+    private function createNatsOldLeafClient(): NatsClient
+    {
+        $client = new NatsClient(new NatsOptions(servers: ['nats://127.0.0.1:4233'], connectTimeoutMs: 5000));
+        $client->connect()->await();
+
+        return $client;
+    }
+
     /**
      * Waits until a test server of its own answers JetStream requests, under $domain when one is given. On a stack started
      * before that server was added, port 4222 is up, so startNatsServer() returned at once, and this port is closed:
@@ -4388,6 +4642,172 @@ class NatsSetupContext implements Context
         } finally {
             $client->disconnect()->await();
         }
+    }
+
+    /** The proxy that leaves the transport's consumer info requests unanswered, while a scenario runs it (#127). */
+    private ?Process $consumerInfoProxy = null;
+
+    /** The server and the login the transport of the consumer info scenarios connects with. */
+    private string $consumerInfoServer = 'admin:password@localhost:4222';
+
+    /** @var array{maxDeliver: int, maxRetries: int, requestTimeout: int, ackWait: int} */
+    private array $consumerInfoOptions = ['maxDeliver' => 2, 'maxRetries' => 3, 'requestTimeout' => 1, 'ackWait' => 2];
+
+    /**
+     * The transport of the consumer info scenarios (#127): Symfony's retries carried out by NAKs, with the given
+     * max_deliver, max_retries, request_timeout and ack_wait, and a failure transport. It starts on the main test
+     * server as the admin, so that "the NATS stream is set up" creates the consumer with these options; a later step
+     * moves it behind the proxy or to a user who may not ask for consumer info.
+     */
+    #[Given('I have a messenger transport configured for the consumer info reads with NAK retries, max_deliver :maxDeliver, max_retries :maxRetries, request_timeout :requestTimeout, ack_wait :ackWait and a failure transport')]
+    public function iHaveAMessengerTransportConfiguredForTheConsumerInfoReads(int $maxDeliver, int $maxRetries, int $requestTimeout, int $ackWait): void
+    {
+        $this->consumerInfoServer = 'admin:password@localhost:4222';
+        $this->consumerInfoOptions = ['maxDeliver' => $maxDeliver, 'maxRetries' => $maxRetries, 'requestTimeout' => $requestTimeout, 'ackWait' => $ackWait];
+        $this->writeConsumerInfoTransportConfiguration();
+    }
+
+    /**
+     * Starts tests/nats/consumer-info-proxy.php in front of the main test server, and points the transport at it: the
+     * proxy drops every consumer info request and forwards everything else, so each read of the consumer's max_deliver
+     * runs into request_timeout. The failure transport stays on the server itself.
+     */
+    #[Given('the transport\'s consumer info requests go unanswered')]
+    public function theTransportsConsumerInfoRequestsGoUnanswered(): void
+    {
+        $this->consumerInfoProxy = new Process(['php', __DIR__ . '/../../../nats/consumer-info-proxy.php', '127.0.0.1:4222', '300']);
+        $this->consumerInfoProxy->setTimeout(null);
+        $this->consumerInfoProxy->start();
+
+        $deadline = microtime(true) + 10;
+        while (!preg_match('/^LISTENING (\d+)$/m', $this->consumerInfoProxy->getOutput(), $listening)) {
+            if (!$this->consumerInfoProxy->isRunning() || microtime(true) > $deadline) {
+                throw new \RuntimeException("The consumer info proxy did not start.\nOutput: " . $this->consumerInfoProxy->getOutput() . "\nError: " . $this->consumerInfoProxy->getErrorOutput());
+            }
+            usleep(50000);
+        }
+
+        $this->consumerInfoServer = 'admin:password@127.0.0.1:' . $listening[1];
+        $this->writeConsumerInfoTransportConfiguration();
+    }
+
+    /**
+     * Points the transport at the user of tests/nats/nats.conf who may publish anything but a consumer info request:
+     * the server refuses each read of the consumer's max_deliver at once, for lack of permission.
+     */
+    #[Given('the transport connects as a user who may not ask for consumer info')]
+    public function theTransportConnectsAsAUserWhoMayNotAskForConsumerInfo(): void
+    {
+        $this->consumerInfoServer = 'no_consumer_info:password@localhost:4222';
+        $this->writeConsumerInfoTransportConfiguration();
+    }
+
+    /**
+     * The consumer ran until its message limit and exited with code 0: no read of the consumer info, unanswered or
+     * refused, left the send of a retry and stopped it, as a read that got no answer did up to 5.11.0.
+     */
+    #[Then('the consumer should have run to its limit, not stopped by a consumer info read')]
+    public function theConsumerShouldHaveRunToItsLimitNotStoppedByAConsumerInfoRead(): void
+    {
+        if (!$this->consumerProcess) {
+            throw new \RuntimeException('Consumer process not started');
+        }
+
+        $this->consumerProcess->wait();
+        $output = $this->consumerProcess->getOutput() . $this->consumerProcess->getErrorOutput();
+        if ($this->consumerProcess->getExitCode() !== 0 || str_contains($output, 'TimeoutException') || str_contains($output, 'ConnectionException')) {
+            throw new \RuntimeException(sprintf("Expected the consumer to run to its limit and exit with code 0, it exited with code %s.\nConsumer output: %s", var_export($this->consumerProcess->getExitCode(), true), $output));
+        }
+    }
+
+    /**
+     * The proxy dropped at least one consumer info request of the transport's consumer, and nothing else: without
+     * that the scenario would not have shown a read that got no answer.
+     */
+    #[Then('the transport\'s consumer info requests should have gone unanswered')]
+    public function theTransportsConsumerInfoRequestsShouldHaveGoneUnanswered(): void
+    {
+        if ($this->consumerInfoProxy === null) {
+            throw new \RuntimeException('The consumer info proxy was not started');
+        }
+
+        preg_match_all('/^DROPPED (\S+)$/m', $this->consumerInfoProxy->getOutput(), $dropped);
+        $expected = sprintf('$JS.API.CONSUMER.INFO.%s.client', $this->testStreamName);
+        if ($dropped[1] === [] || array_unique($dropped[1]) !== [$expected]) {
+            throw new \RuntimeException(sprintf('Expected the proxy to drop requests to %s only, it dropped: %s', $expected, json_encode($dropped[1])));
+        }
+
+        echo sprintf("The proxy dropped %d consumer info request(s).\n", count($dropped[1]));
+    }
+
+    /**
+     * The transport warned once per consumer process that the consumer info could not be read and that the
+     * max_deliver option decided, through FrameworkBundle's default logger on the consumer's stderr: with the advice to
+     * let the user ask for consumer info after a refusal, and that it is asked again otherwise.
+     */
+    #[Then('the consumer should have warned once that the consumer info could not be read, so the max_deliver option decided')]
+    public function theConsumerShouldHaveWarnedOnceThatTheConsumerInfoCouldNotBeRead(): void
+    {
+        $this->assertConsumerInfoWarning(' It is asked again at the next retry.');
+    }
+
+    #[Then('the consumer should have warned once that the user may not ask for consumer info, so the max_deliver option decided')]
+    public function theConsumerShouldHaveWarnedOnceThatTheUserMayNotAskForConsumerInfo(): void
+    {
+        $this->assertConsumerInfoWarning(sprintf(' Let this user ask for consumer info ($JS.API.CONSUMER.INFO.%s.client).', $this->testStreamName));
+    }
+
+    private function assertConsumerInfoWarning(string $ending): void
+    {
+        if (!$this->consumerProcess) {
+            throw new \RuntimeException('Consumer process not started');
+        }
+
+        $output = $this->consumerProcess->getOutput() . $this->consumerProcess->getErrorOutput();
+        $pattern = sprintf(
+            '/%s\(.+\), so the max_deliver option \(%d\) tells which delivery is the last one\.%s/',
+            preg_quote(sprintf('retry_via=nak on stream "%s": consumer "client" could not be read for its max_deliver ', $this->testStreamName), '/'),
+            $this->consumerInfoOptions['maxDeliver'],
+            preg_quote($ending, '/'),
+        );
+        $found = preg_match_all($pattern, $output);
+        $any = substr_count($output, 'could not be read for its max_deliver');
+        if ($found !== 1 || $any !== 1) {
+            throw new \RuntimeException(sprintf("Expected the consumer info warning once, ending \"%s\"; found it %d time(s), and %d such warning(s) in all.\nConsumer output: %s", $ending, $found, $any, $output));
+        }
+    }
+
+    #[AfterScenario]
+    public function stopTheConsumerInfoProxy(): void
+    {
+        if ($this->consumerInfoProxy !== null) {
+            $this->consumerInfoProxy->stop(1);
+            $this->consumerInfoProxy = null;
+        }
+        $this->consumerInfoServer = 'admin:password@localhost:4222';
+    }
+
+    /**
+     * The consumer info scenarios' transport on $consumerInfoServer, and its failure transport on the main test server
+     * as the admin. A delivery left unsettled comes back after ack_wait, which setup() writes to the consumer.
+     */
+    private function writeConsumerInfoTransportConfiguration(): void
+    {
+        $configContent = sprintf(
+            "framework:\n    messenger:\n        failure_transport: failed_transport\n        transports:\n            test_transport:\n                dsn: 'nats-jetstream://%s/%s/%s?stream_max_age=900&retry_via=nak&max_deliver=%d&request_timeout=%d&ack_wait=%d'\n                serializer: 'messenger.transport.native_php_serializer'\n                retry_strategy:\n                    max_retries: %d\n                    delay: 100\n                    multiplier: 2\n            failed_transport:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900'\n                serializer: 'messenger.transport.native_php_serializer'\n        routing:\n            'App\\Async\\FailingMessage': test_transport\n",
+            $this->consumerInfoServer,
+            $this->testStreamName,
+            $this->testSubject,
+            $this->consumerInfoOptions['maxDeliver'],
+            $this->consumerInfoOptions['requestTimeout'],
+            $this->consumerInfoOptions['ackWait'],
+            $this->consumerInfoOptions['maxRetries'],
+            $this->failedStreamName,
+            $this->failedSubject,
+        );
+
+        file_put_contents(__DIR__ . '/../../config/packages/test_messenger.yaml', $configContent);
+        $this->resetSymfonyCache();
     }
 
     /**

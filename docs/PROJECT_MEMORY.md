@@ -140,12 +140,14 @@ apply only with the option on.
   attempt and one retried pull; repeated 409/503 propagate. Since 5.7.0, `409 Server Shutdown`
   (which also checks the connection next time) and `409 Leadership Change` are empty batches in
   both modes, on the first and the retried pull; other 409s keep the handling above. Since #106 a 503, on
-  either pull, is first diagnosed by the client (`pullMetAServerGoingAway()` calls `diagnoseNoResponders()`,
-  client `^2.29`, which asks one CONSUMER.INFO while it watches the connection): any answer keeps the handling
-  above; `ServerGoingAway` (no answer, with the connection closed, being recovered or replaced, or its server
-  in lame duck mode) is an empty batch and checks the connection next time; `NoAnswer`, on a connection that
-  stays, keeps the handling above too (a user allowed to pull but not to ask for consumer info must not poll a
-  missing consumer forever) and checks the connection next time. The client's own unanswered-pull
+  either pull, is first diagnosed by the client (`pullMetAServerGoingAwayOrALeaderChange()` calls
+  `diagnoseNoResponders()`, client `^2.29`, which asks one CONSUMER.INFO while it watches the connection): a 404 or
+  another JetStream error keeps the handling above; `ServerGoingAway` (no answer, with the connection closed, being
+  recovered or replaced, or its server in lame duck mode) is an empty batch and checks the connection next time;
+  `NoAnswer`, on a connection that stays, is asked once more (#201: a cluster drops a question that arrives while the
+  consumer's leader changes); the consumer (`ConsumerFound`), from either question, is an empty batch without
+  provisioning; `NoAnswer` twice keeps the handling above too (a user allowed to pull but not to ask for consumer info
+  must not poll a missing consumer forever) and checks the connection next time. The client's own unanswered-pull
   deadline is also a JetStream 408, distinguished by the prefix `No messages received within
   timeout`. It triggers a check next time. A server-answered empty pull counts as connection use.
 - **Delivery identity:** outgoing `TransportMessageIdStamp` is a UUID; incoming it holds the
@@ -210,9 +212,12 @@ apply only with the option on.
 - **Scheduled messages need a server that has them:** NATS before 2.12 ignores the stream's `allow_msg_schedules`
   setting without rejecting it, so up to 5.8.1 `setup()` succeeded there and every delayed message was stored on
   `<topic>.delayed.<uuid>` and never delivered (measured on 2.9.25, 2.10.29 and 2.11.17). The client's
-  `UnsupportedFeatureException` only comes from a server that rejects the setting, so the transport reads
-  `serverInfo()->version` once connected (`schedulesUnsupportedByTheServer()`) and refuses in `setup()` and in the
-  send of a delayed message. A server that gives no version, or one that cannot be read, is let through.
+  `UnsupportedFeatureException` only comes from a server that rejects the setting, so the transport asks the
+  JetStream API level (`accountInfo()->apiLevel`, client 2.37.0, ADR-44) through its own context, once per connection
+  (`schedulesUnsupportedByTheServer()`, #193), and refuses in `setup()` and in the send of a delayed message below
+  level 2. Up to 5.12.2 it read `serverInfo()->version`, the leaf node's release on a leaf node; that version still
+  decides when the level cannot be read (a refusal for the connection, other failures for one call), and a server
+  that gives no version, or one that cannot be read, is then let through.
 - **Consumer filters on a server before NATS 2.10:** it ignores `filter_subjects` and leaves the consumer without a
   filter, reading the whole stream (#112; measured on 2.9.25 with client 2.30.1, while 2.32.0 and later refuse the
   request before sending it). So `setup()` refuses `additional_subjects` there, after connecting, and otherwise
@@ -402,6 +407,13 @@ after it still included the message in 102 of 400 tries in a tight loop, for at 
 After a server rejoins a cluster and answers JetStream requests, creating a stream with three replicas can still fail for a
 moment with `no suitable peers for placement, peer offline`, while the meta leader's `/jsz` shows every peer online and
 current, so `waitForClusterServer()` tries a real placement. That was not seen on 2.15.
+
+Read in the server's source (v2.10.29), not reproduced: while a stream has no leader, a member of its group answers its
+info, with no `leader` field and every peer, a stopped one too, as a replica sorted by name. A probe of 5 creates and 5
+stops on 2.10.29 never got such an answer (#183). Take a leader from that field only (`streamLeader()`,
+`waitForStreamLeader()`, #180). A wait in an example goes through `waitUntil()`, which gives up by the runner's
+`EXAMPLE_DEADLINE` with its message; a loop of its own that waits up to the runner's 60 s limit is stopped there: the
+runner prints `stopped at the 60 s limit` and the last line, but not the example's own message.
 
 Two traps when reading results. `nats:alpine` is whatever this machine last pulled (2.14.2 here on 2026-11-06), so name the
 version when it matters: `NATS_IMAGE=nats:2.15.2-alpine composer nats:start`. `gh run view --log` stops at the Large Messages
@@ -719,7 +731,8 @@ These are posted recommendations; the tests and proposed issue-summary edits are
   server refuses the question (`$refuseConsumerInfo`) and goes away on the watch's next read (`$afterTheRefusal`), and
   the dial is held until the test has seen `get()` return while the client is `Connecting`. Hold a recovery for such a
   test, never time it, and give request_timeout far more than the scripted connection's 10 s dial limit, so that a
-  diagnosis that waits for its deadline fails too.
+  diagnosis that waits for its deadline fails too. From client 2.37.1 a lame-duck notice moves nothing, so the
+  scripted lame duck closes the connection at the read after it, tied to the session that sent it (#191).
 - **5.10.1, a patch release,** ships #122 and #131 the same day, on client 2.30.1. Its checks, on PR #133's CI: PHPStan
   clean; 1334 tests on PHP 8.5 with client 2.30.1 and Symfony Messenger 8.1.11, also stopped at random moments, and 1333
   on PHP 8.2 with the lowest releases (client 2.30.1, Messenger 7.4.0); coverage 99.79 % (1402/1405); Infection killed
@@ -742,3 +755,115 @@ These are posted recommendations; the tests and proposed issue-summary edits are
   on each.
 - Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
   git did not move its entries into `[5.11.0]` without a conflict marker.
+
+## Dated snapshot: 2026-11-30
+
+- **5.11.1, a patch release,** ships what was merged since 5.11.0: the fixes #130 (a pull refused for lack of
+  permission fails `get()` with a `TransportException` naming the subject to grant, on client `^2.36.1`) and #127 (with
+  `retry_via: nak`, a consumer read that fails on the connection or times out decides as a JetStream error does); and
+  the tests and docs of #124, #126, #129, #170 and #179. The changelog cut is on the branch of #164 (#127), and the tag
+  is on its merge commit.
+- Its checks, on PR #164's CI: PHPStan clean; 1692 tests on PHP 8.5 with client 2.36.2 and Symfony Messenger 8.2.0,
+  also stopped at random moments, and 1691, 8 of them skipped, on PHP 8.2 with the lowest releases (client 2.36.1,
+  Messenger 7.4.0); coverage 99.81 % (1630/1633); Infection killed 2008 of 2037 mutants, the 29 survivors
+  `docs/TESTS.md` lists; Behat 158 of 158 on both PHP jobs and 150 of 150 on nats-server 2.10.29; 31 of 31 examples
+  on each.
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.11.1]` without a conflict marker. Their README bullets go into a new "Upgrading
+  from 5.11.1" section, and their lines that say "up to 5.11.0" about a behaviour they change say 5.11.1.
+
+## Dated snapshot: 2026-12-01
+
+- **5.12.0, a minor release,** ships `inbox_prefix` (#195: every inbox of the transport's client under the option's
+  prefix, checked when the transport is built; client `^2.39.1`, the first release whose pull inbox follows the
+  prefix) and the tests and CI changes merged since 5.11.1 (#185, #188, #180, #191). The changelog cut is on the
+  branch of #197 (#195), and the tag is on its merge commit.
+- Its checks, on PR #197's CI (run 46629076126, head 4a62691): PHPStan clean; 1710 tests on PHP 8.5 with client
+  2.42.0 and Symfony Messenger 8.2.0, and 1709, 8 of them skipped, on PHP 8.2 with the lowest releases
+  (client 2.39.1, Messenger 7.4.0); coverage 99.81 % (1644/1647); Infection killed 2015 of 2045 mutants,
+  the 30 survivors `docs/TESTS.md` lists; Behat 160 of 160 on both PHP jobs and 152 of 152 on nats-server 2.10.29;
+  32 of 32 examples on PHP 8.2 and on 2.10.29. On PHP 8.5 the job's 40-minute cap stopped "Run examples" after 20
+  had passed, `inbox-prefix.php` among them, as on `main`'s push run of 2876bdd (#178).
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.12.0]` without a conflict marker. Their README bullets go into a new "Upgrading
+  from 5.12.0" section, and their lines that say "up to 5.11.1" about a behaviour they change say 5.12.0.
+- **5.12.1, a patch release,** ships #194: with `jetstream_domain` or `jetstream_api_prefix`, the warning about a
+  consumer the user may not read names the subject the server refused (`$failure->getSubject()`), and the README names
+  the grants under either option, on a leaf node and through an account import. The changelog cut is on the branch of
+  #196 (#194), and the tag is on its merge commit.
+- Its checks, on PR #196's CI (run 46666205091, head b2075f7): PHPStan clean; 1713 tests on PHP 8.5 with client
+  2.42.0 and Symfony Messenger 8.2.0, also stopped at random moments, and 1712, 8 of them skipped, on PHP 8.2 with the
+  lowest releases (client 2.39.1, Messenger 7.4.0); coverage 99.81 % (1644/1647); Infection killed 2015 of 2045
+  mutants, the 30 survivors `docs/TESTS.md` lists; Behat 160 of 160 on both PHP jobs and 152 of 152 on nats-server
+  2.10.29; 32 of 32 examples on each.
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.12.1]` without a conflict marker. Their README bullets go into a new "Upgrading
+  from 5.12.1" section, and their lines that say "up to 5.12.0" about a behaviour they change say 5.12.1.
+
+## Dated snapshot: 2026-12-02
+
+- **5.12.1 is tagged on the merge commit of #196 (`783bec2`).** The cut's own PHP 8.5 leg (run 46673347853) stopped at
+  the job's 40-minute cap in "Run examples" twice (#178), the second time after 26 of 32 examples had passed and none
+  had failed; everything before that step passed. The cut adds only docs to b2075f7, whose run 46666205091 is green on
+  every job.
+- **5.12.2, a patch release,** ships #201: after a pull's 503 the transport asks the client's `diagnoseNoResponders()`
+  once more when the first question goes unanswered (`NoAnswer`), and reads `ConsumerFound`, from either question, as
+  an empty batch (`pullMetAServerGoingAwayOrALeaderChange()`), so a change of the leader of a worker's consumer in a
+  cluster no longer ends the worker. The cause and the fix were measured on loopback with three release binaries of
+  nats-server 2.10.29 and of 2.15.3 (the triage of #201 and the review of #202), not in Docker or CI: a live guard was
+  left out at triage, as the PHP 8.5 job runs close to its 40-minute cap. The changelog cut is on the branch of #202
+  (#201), and the tag is on its merge commit.
+- Its checks, on PR #202's CI (run 46807702555, head 222834e, before `main` with #196 was merged in): PHPStan clean;
+  1720 tests on PHP 8.5 with client 2.42.1 and Symfony Messenger 8.2.0, also stopped at random moments, and 1719, 8 of
+  them skipped, on PHP 8.2 with the lowest releases (client 2.39.1, Messenger 7.4.0); coverage 99.81 % (1646/1649);
+  Infection killed 2019 of 2049 mutants, the 30 survivors `docs/TESTS.md` lists; Behat 160 of 160 on both PHP jobs and
+  152 of 152 on nats-server 2.10.29; 32 of 32 examples on each, `handler-succeeding-during-failover` among them. On the
+  tree with #196 merged in, locally (PHP 8.5.13, client 2.42.1): PHPStan clean, 1723 tests, also stopped at random
+  moments.
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.12.2]` without a conflict marker. Their README bullets go into a new "Upgrading
+  from 5.12.2" section, and their lines that say "up to 5.12.1" about a behaviour they change say 5.12.2. #198 planned
+  a section "Upgrading from 5.12.1", which is now this release's: its bullets go into "Upgrading from 5.12.2".
+- **5.13.0, a minor release,** ships #193: `schedulesUnsupportedByTheServer()` reads the JetStream API level from
+  `accountInfo()` through the transport's own context, so under `jetstream_domain` or `jetstream_api_prefix`, once per
+  connection (`apiLevelOnThisConnection`, and `apiLevelRefusedOnThisConnection` for a refused read, both reset in
+  `close()` and `dropConnection()`); level 2 or more has message schedules. A refused read leaves the decision to the
+  INFO version for the rest of the connection; a JetStream error, a failure on the connection or a timeout leave it
+  for that call only. The leaf-node cases were measured on loopback with release binaries (the triage of #193 and the
+  review of #198), and CI runs one of them in the Behat scenario on `nats-leaf-old`, pinned to NATS 2.11. A minor, not
+  a patch: the transport sends a request a restricted user must be granted. The changelog cut is on the branch of #198
+  (#193), and the tag is on its merge commit.
+- Its checks, on PR #198's CI (run 46823841909, head d05c472; the cut adds only docs): PHPStan clean; 1753 tests on
+  PHP 8.5 with client 2.42.1 and Symfony Messenger 8.2.0, also stopped at random moments, and 1752, 8 of them skipped,
+  on PHP 8.2 with the lowest releases (client 2.39.1, Messenger 7.4.0); coverage 99.82 % (1677/1680); Infection killed
+  2049 of 2080 mutants: the 30 survivors `docs/TESTS.md` lists, and the removal of the `connectIfNeeded()` that
+  `setup()` calls before it reads the level, which no test sees since the tests of that order stub a level (a
+  follow-up issue asks for the tests); Behat 161 of 161 on both PHP jobs and 152 of 152 on nats-server 2.10.29; 32 of
+  32 examples on the PHP 8.2 job and on the oldest-server job. The PHP 8.5 job stopped at its 40-minute cap in "Run
+  examples" (#178) after 10 examples had passed and none had failed, as `main`'s push run on 58dd3d6 did.
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.13.0]` without a conflict marker. Their README bullets go into a new "Upgrading
+  from 5.13.0" section, and their lines that say "up to 5.12.2" about a behaviour they change say 5.13.0.
+- **5.14.0, a minor release,** ships `stream_metadata` (#139, by Petar Fedorovsky: entries set in the stream's metadata,
+  an entry given null removed, every other entry kept, refused before NATS 2.10) and its fix of `setup()` on a stream
+  whose metadata names are `0`, `1`, ... in that order, which went back to the server as a JSON list; and the test fix
+  of #199. The team's rounds on #139 ended at `904d8c5`; a merge of `main` was then refused by the automation's rule on
+  workflow changes to a contributor's branch, so the maintainer had the branch brought up to date outside it (the
+  merge of `main` at `fbb91b8`, the README's "Upgrading from 5.13.0", the PR record, the cut), pushed to the
+  contributor's fork as a fast-forward. The changelog cut is on the branch of #139, and the tag is on its merge commit.
+  #100 is still open: the maintainer had first tied this release to it, then asked for 5.14.0 without it.
+- Its checks, on PR #139's CI (run 46856111331, head 189f146, the cut included): PHPStan clean; 1860 tests on PHP 8.5
+  with client 2.42.1 and Symfony Messenger 8.2.0, also stopped at random moments, and 1859, 8 of them skipped, on PHP
+  8.2 with the lowest releases (client 2.39.1, Messenger 7.4.0); coverage 99.83 % (1767/1770); Infection killed 2146
+  of 2177 mutants, the same 31 survivors as on `main` (none on a line #139 adds); Behat 166 of 166 on both PHP jobs and
+  157 of 157 on nats-server 2.10.29; 33 of 33 examples on each job. The PHP 8.5 job finished in 36 minutes.
+- `stream_metadata` decides by the connected server's version, as `scheduled_messages` did up to 5.12.2: the API level
+  cannot tell 2.9 from 2.10, which both report none. On a leaf node under `jetstream_domain` that is the leaf node's
+  release (#204).
+- Running the unit suite in a container as root fails one data set of `CredsFileOptionTest` (an unreadable file is
+  accepted: root reads it); run it as the user (`podman run --userns=keep-id`). No user here is in the `docker` group,
+  so Behat and the examples are CI's unless the fixtures run under podman.
+
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.14.0]` without a conflict marker. Their README bullets go into a new "Upgrading
+  from 5.14.0" section, and their lines that say "up to 5.13.0" about a behaviour they change say 5.14.0.

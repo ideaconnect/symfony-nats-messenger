@@ -12,6 +12,7 @@ use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\JetStream\Configuration\ConsumerConfiguration;
 use IDCT\NATS\JetStream\Configuration\StreamConfiguration;
 use IDCT\NATS\JetStream\JetStreamContext;
+use IDCT\NATS\JetStream\Models\AccountInfo;
 use IDCT\NATS\JetStream\Models\ConsumerInfo;
 use IDCT\NATS\JetStream\Models\StreamInfo;
 use IDCT\NATS\Protocol\ServerInfo;
@@ -20,6 +21,7 @@ use IDCT\NatsMessenger\Stamp\NatsReceivedSubjectStamp;
 use IDCT\NatsMessenger\Stamp\NatsSubjectStamp;
 use IDCT\NatsMessenger\Tests\Support\JetStreamInjectedNatsTransport;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\MockObject\Stub;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\DependencyInjection\ServiceLocator;
 use Symfony\Component\Messenger\Envelope;
@@ -218,6 +220,7 @@ final class SubjectRoutingTest extends TestCase
                     && str_starts_with((string) ($headers['Nats-Schedule'] ?? ''), '@at ')),
             )
             ->willReturn(Future::complete());
+        self::answerTheApiLevel($jetStream);
         $transport = $this->transport($jetStream, ['scheduled_messages' => true]);
 
         $transport->send(new Envelope(new \stdClass(), [new NatsSubjectStamp('test-topic.updated.42'), new DelayStamp(5000)]));
@@ -235,6 +238,7 @@ final class SubjectRoutingTest extends TestCase
                     && str_starts_with((string) ($headers['Nats-Schedule'] ?? ''), '@at ')),
             )
             ->willReturn(Future::complete());
+        self::answerTheApiLevel($jetStream);
         $transport = $this->transport($jetStream, ['scheduled_messages' => true]);
 
         $transport->send(new Envelope(new \stdClass(), [new NatsSubjectStamp('other-topic.updated.1'), new DelayStamp(5000)]));
@@ -300,7 +304,9 @@ final class SubjectRoutingTest extends TestCase
      */
     public function testSendNamesTheScheduleTargetInTheMessageIdOfADelayedStampedMessage(): void
     {
-        $transport = $this->transport($this->jetStreamRecordingMessageIds($messageIds), ['scheduled_messages' => true]);
+        $jetStream = $this->jetStreamRecordingMessageIds($messageIds);
+        self::answerTheApiLevel($jetStream);
+        $transport = $this->transport($jetStream, ['scheduled_messages' => true]);
 
         $transport->send(new Envelope(new \stdClass(), [
             new DeduplicationIdStamp('order-42'),
@@ -386,6 +392,7 @@ final class SubjectRoutingTest extends TestCase
                     && !array_key_exists('filter_subject', $options);
             }))
             ->willReturn(Future::complete($this->consumerInfo(['filter_subjects' => [self::EXTRA, 'test-topic']])));
+        self::answerTheApiLevel($jetStream);
         $transport = $this->transport($jetStream, ['scheduled_messages' => true]);
 
         $transport->setup();
@@ -460,17 +467,20 @@ final class SubjectRoutingTest extends TestCase
     }
 
     /**
-     * additional_subjects does not take over the message of another feature the server lacks.
+     * additional_subjects does not take over the message of another feature the server lacks: on NATS 2.11, whose
+     * JetStream reports API level 1, scheduled_messages is refused with its own message.
      */
     public function testSetupKeepsTheScheduledMessagesRefusalWithAdditionalSubjects(): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
-        $jetStream->expects(self::never())->method(self::anything());
+        self::answerTheApiLevel($jetStream, 1);
+        $jetStream->expects(self::never())->method('addStream');
+        $jetStream->expects(self::never())->method('addConsumer');
         $transport = $this->transport($jetStream, ['scheduled_messages' => true]);
         $transport->setClient($this->clientOfAServerReporting('2.11.17'));
 
         $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage("The 'scheduled_messages' option requires NATS Server >= 2.12, but the connected server reports 2.11.17. Disable scheduled_messages or upgrade NATS.");
+        $this->expectExceptionMessage("The 'scheduled_messages' option requires NATS Server >= 2.12, but the JetStream of this account reports API level 1, and message schedules need API level 2. Disable scheduled_messages or upgrade NATS.");
 
         $transport->setup();
     }
@@ -725,6 +735,18 @@ final class SubjectRoutingTest extends TestCase
         );
 
         return $jetStream;
+    }
+
+    /**
+     * Gives a JetStream double the account info of a JetStream of that API level (ADR-44), by default 4 (NATS 2.14),
+     * which has message schedules: setup() and a delayed send() with scheduled_messages ask for it.
+     */
+    private static function answerTheApiLevel(JetStreamContext $jetStream, int $level = 4): void
+    {
+        self::assertInstanceOf(Stub::class, $jetStream);
+        $jetStream->method('accountInfo')->willReturnCallback(static fn (): Future => Future::complete(
+            AccountInfo::fromArray(['memory' => 0, 'storage' => 0, 'streams' => 0, 'consumers' => 0, 'api' => ['level' => $level, 'required' => 0]]),
+        ));
     }
 
     private function clientOfAServerReporting(?string $version): NatsClient
