@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   consumer's max_deliver, filters, replay policy and description and the stream's retention, replicas and
   cluster (#129).
 
+### Documentation
+
+- **README, "Keeping a message Symfony gives up on"**: a new part of "Retry Handler Behavior" on the two setups that
+  keep a message Symfony gives up on, which #119's `give_up_via: nak` would have kept on a work-queue or interest
+  stream: a failure transport on a NATS stream of its own, with what Symfony's commands do on it (`messenger:stats`
+  counts it and `messenger:consume` handles it; `messenger:failed:retry` without ids takes one message per run, in an
+  interactive terminal; `messenger:failed:show`, `messenger:failed:remove` and a retry by id refuse it), and a stream
+  with limits retention. The "Rejected Alternatives" entry of `docs/PRs/PR-113-symfony-retry-via.md` points to it
+  (#128).
+
 ## [5.15.0] - 2026-12-03
 
 A **minor** release with per-message subjects (#100, by Adrian Brajković): a `NatsSubjectStamp` publishes one
