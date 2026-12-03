@@ -218,6 +218,11 @@ apply only with the option on.
   level 2. Up to 5.12.2 it read `serverInfo()->version`, the leaf node's release on a leaf node; that version still
   decides when the level cannot be read (a refusal for the connection, other failures for one call), and a server
   that gives no version, or one that cannot be read, is then let through.
+- **Consumer filters on a server before NATS 2.10:** it ignores `filter_subjects` and leaves the consumer without a
+  filter, reading the whole stream (#112; measured on 2.9.25 with client 2.30.1, while 2.32.0 and later refuse the
+  request before sending it). So `setup()` refuses `additional_subjects` there, after connecting, and otherwise
+  sends `filter_subject` with the topic, which 2.9.25 takes as a change of the filter. On 2.10 and later it writes
+  the union of the configured filters and the live consumer's, with or without the option (#111, PR #100).
 - **Keepalive:** Symfony invokes it from SIGALRM. It queues `inProgress()->ignore()` without
   awaiting, pinging, or connecting, because a signal handler cannot switch fibers (#48).
   The event loop must run for the queued write to leave. Plain blocking PHP work therefore
@@ -229,8 +234,10 @@ apply only with the option on.
   own bookkeeping once it stops, so none of them is ACKed, NAKed, TERMed or kept alive, on any release.
 - **Deduplication:** `deduplicate` adds a sendable `DeduplicationIdStamp` before encoding.
   An application-supplied stamp works with the option off too. Wire ID is
-  `<id>:<topic>:<retry count>`, plus `:failed:<original receiver>` for a failure copy. JetStream
-  deduplicates per stream; subject and original receiver prevent legitimate copies being dropped.
+  `<id>:<subject>:<retry count>`, plus `:failed:<original receiver>` for a failure copy. The subject is
+  the resolved publish subject (topic, `NatsSubjectStamp`, or the received subject on a retry; the
+  schedule target for a delayed message, never `{topic}.delayed.{uuid}`). JetStream deduplicates per
+  stream; subject and original receiver prevent legitimate copies being dropped.
   Automatic stamps cannot deduplicate a newly constructed envelope after an uncertain publish;
   applications must retain a stable ID for that. The 5.4.1 ID change matters in rolling upgrades.
 - **Scheduling:** enabled positive delays publish to `{topic}.delayed.{uuid}`, with `Nats-Schedule`
@@ -860,3 +867,29 @@ These are posted recommendations; the tests and proposed issue-summary edits are
 - Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
   git did not move its entries into `[5.14.0]` without a conflict marker. Their README bullets go into a new "Upgrading
   from 5.14.0" section, and their lines that say "up to 5.13.0" about a behaviour they change say 5.14.0.
+
+## Dated snapshot: 2026-12-03
+
+- **5.15.0, a minor release,** ships per-message subjects (#100, by Adrian Brajković): `NatsSubjectStamp`, the
+  `additional_subjects` option (the stream's subjects and the one consumer's `filter_subjects`, refused before NATS
+  2.10 by the connected server's release), `NatsReceivedSubjectStamp` for Symfony's retry, `Nats-Msg-Id` naming the
+  delivered subject, and `setup()` keeping the filters of an existing consumer for every transport; the test fix
+  (#203); and CI's time caps, raised by #178. The review's issues #110, #111 and #112 were answered on the
+  contributor's branch. The team's merges of `main` into that branch waited for the automation's rule on workflow
+  files, which since 2026-12-03 lets a merge of the base through when the pushed head's workflow files are exactly the
+  base's; the last merges are `5745d23` (`main` at `2543ae7`) and, after the cut, the one of `main` at `d8f736a`
+  (#178). The changelog cut is on the branch of #100, and the tag is on its merge commit.
+- Its checks, on PR #100's CI (run 47033401387, head 61a51af; the cut adds only docs): PHPStan clean; 1956 tests on
+  PHP 8.5 with client 2.42.1 and Symfony Messenger 8.2.0, also stopped at random moments, and 1955, 8 of them skipped,
+  on PHP 8.2 with the lowest releases (client 2.39.1, Messenger 7.4.0); coverage 99.84 % (1891/1894); Infection killed
+  2331 of 2361 mutants, the same 30 survivors as `main`'s push run of 2543ae7 (none on a line #100 adds); Behat 173 of
+  173 on PHP 8.2 and 163 of 163 on nats-server 2.10.29; 34 of 34 examples on both. The PHP 8.5 job stopped at its
+  40-minute cap inside Behat, in `nats_term.feature`, after `nats_subjects.feature` had passed and with nothing
+  failed; #178 then raised that cap to 50 minutes, and `main` with that change was merged into the branch before the
+  release.
+- `additional_subjects` decides by the connected server's version, as `stream_metadata` does: on a leaf node under
+  `jetstream_domain` that is the leaf node's release. #204 changes that for `stream_metadata`; the same change for
+  this check is an issue of its own once both are merged.
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.15.0]` without a conflict marker. Their README bullets go into a new "Upgrading
+  from 5.15.0" section, and their lines that say "up to 5.14.0" about a behaviour they change say 5.15.0.

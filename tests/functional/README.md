@@ -152,6 +152,7 @@ scenario-to-test mapping, see [`docs/TESTS.md`](../../docs/TESTS.md) in the repo
 | `nats_retry_via.feature` | `retry_via: nak`: Symfony's retries carried out by NATS as NAKs with Symfony's delay: giving up with one failure copy, an unrecoverable failure, the consumer's last delivery with and without `max_deliver` in the options, a delivery nobody settled, a delay cut for the server, `stream_max_age`, a consumer's backoff, a server restart, and a message that cannot be decoded |
 | `nats_stream_metadata.feature` | `stream_metadata`: the metadata set up from the DSN, the configured entries set on an existing stream and its other entries kept, an existing stream's metadata kept when the option is unset, an entry given null removed, and a name NATS keeps for itself refused |
 | `nats_stream_placement.feature` | `stream_placement_cluster` and `stream_placement_tags`: the placement set up from tags in the DSN, applied at an update of an existing stream, and the parts of an existing placement the options do not set kept |
+| `nats_subjects.feature` | Per-message subjects (`NatsSubjectStamp`, `additional_subjects`): one consumer reading the topic and a stamped subject, a delayed stamped message, Symfony's retry keeping its subject, a stamped message routed to two transports, and the filters of an existing consumer widened, kept and not replayed |
 | `nats_type_coercion.feature` | Numeric options given in the DSN query string are coerced and applied |
 
 ## Test Architecture

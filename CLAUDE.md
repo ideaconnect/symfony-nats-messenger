@@ -12,7 +12,7 @@ NATS via the async `idct/php-nats-jetstream-client` (`^2.39.1`, amphp-based). It
 `IDCTNatsMessengerBundle` (auto-enabled by Flex), which registers the transport factory
 and the igbinary serializer so projects need no manual wiring.
 
-- **PHP:** `^8.2` · **Symfony:** `^7.3 || ^8` · **NATS:** `^2.9` (`^2.10` for `stream_metadata`, `^2.12` for scheduled messages)
+- **PHP:** `^8.2` · **Symfony:** `^7.3 || ^8` · **NATS:** `^2.9` (`^2.10` for `additional_subjects` and `stream_metadata`, `^2.12` for scheduled messages)
 - Everything NATS-specific lives behind the `IDCT\NATS\…` client; this library is the synchronous adapter.
 
 ## Project memory
@@ -191,7 +191,9 @@ composer nats:stop               # stop NATS
   value is null (which the placement options cannot do, and a DSN cannot say), every other entry stays (the server's
   `_nats.` ones included, which the builder refuses to set or remove), and a live map that PHP holds as a list goes
   out as a JSON object. NATS before 2.10 drops the field, so `setup()` refuses the option there
-  (`metadataUnsupportedByTheServer()`), by the connected server's version: 2.9 and 2.10 report no API level.
+  (`metadataUnsupportedByTheServer()`), by the connected server's version: 2.9 and 2.10 report no API level. An
+  existing consumer keeps its filters too: the configured ones are added to them, never written in their place,
+  except on a server before NATS 2.10, which gets `filter_subject` with the topic alone.
 - **Retry strategy:** `retry_handler=symfony` (default) → TERM (Symfony's failure transport retries);
   `retry_handler=nats` → NAK (NATS redelivers), and `send()` skips the copy Symfony's retry sends (a received
   envelope with a retry count), so Symfony's `max_retries` has no effect in nats mode. Nats mode TERMs what can
@@ -228,8 +230,9 @@ composer nats:stop               # stop NATS
 - **`keepalive()` queues, never waits.** Symfony calls it from a SIGALRM handler, where fibers cannot switch,
   so it queues `inProgress()->ignore()`, which goes out the next time the event loop runs.
 - **Duplicate protection:** a `DeduplicationIdStamp`, added on the first send with `deduplicate` or by the
-  application, becomes `Nats-Msg-Id` = `<id>:<topic>:<retry count>`, plus `:failed:<receiver>` on a
-  failure-transport copy. JetStream deduplicates per stream, whatever the subject.
+  application, becomes `Nats-Msg-Id` = `<id>:<subject>:<retry count>`, plus `:failed:<receiver>` on a
+  failure-transport copy. The subject is the resolved publish subject (the schedule target for a delayed
+  message, not `{topic}.delayed.{uuid}`). JetStream deduplicates per stream, whatever the subject.
 - **Serializers strip non-sendable stamps** (`NonSendableStampInterface`, such as the worker's `AckStamp`,
   which holds a closure) before encoding, as Symfony's own serializers do.
 - **`scheduled_messages` on a stream with interest retention (5.9.1).** NATS stores nothing published to a subject no
@@ -242,6 +245,17 @@ composer nats:stop               # stop NATS
   `{topic}.delayed.{uuid}` with `Nats-Schedule` headers; otherwise the delay is ignored. A server before 2.12
   ignores the stream setting without rejecting it, so `setup()` and the send of a delayed message read the
   server's version from the connection and refuse (`schedulesUnsupportedByTheServer()`).
+- **Publish subject:** a `NatsSubjectStamp` (non-sendable) wins when the transport's consumer reads its subject
+  (the topic, or a match of an `additional_subjects` pattern), as Symfony hands every transport a message is routed
+  to the same envelope; then, for Symfony's retry, the subject `get()`
+  recorded in `NatsReceivedSubjectStamp`, always (the consumer delivered it from there); then the topic. One
+  rule, `isSymfonyRetry()`, says what a retry is for the subject and for the copy nats mode leaves out: a
+  `ReceivedStamp` from the worker and a retry count above 0. A failure-transport copy has a retry count of 0
+  (Symfony's listener appends a `RedeliveryStamp(0)`), so it goes to the topic without a stamp check; a message
+  retried on the failure transport is a retry like any other.
+  The consumer filters on the topic plus `additional_subjects`, and on the filters the live consumer had:
+  `filter_subjects` whenever that union has more than one entry (a renamed topic too), `filter_subject` otherwise;
+  a server before NATS 2.10 always gets `filter_subject` with the topic.
 - **Serializer security:** the default `IgbinarySerializer` `unserialize()`s payloads - unsafe on
   untrusted subjects. Don't weaken the README security warnings.
 - **The bundle registers each service under one id, its class name.** An application's own entry under that id
