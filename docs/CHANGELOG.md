@@ -9,10 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing & CI
 
-- A unit test for the generic fallback text `describeUnsupportedFeature()` uses for a `metadata` refusal the
-  transport did not decide itself, which no supported client release reaches today; and a cast
-  (`assertTheStreamKeptItsMetadata()`) that no test could detect, since `implode()` turns an integer array key
-  into the same string either way (#211).
+- **A test for the fallback text of a `metadata` refusal the transport did not make, and one cast less (#211).**
+  `testSetupDescribesAStreamMetadataRefusalItDidNotMake` checks the whole message `describeUnsupportedFeature()`
+  builds from the exception's server version for such a refusal, which no supported client release raises yet. The
+  `(string)` cast in `assertTheStreamKeptItsMetadata()` is gone: `implode()` turns an integer name into the same
+  string, so no test could tell it was there.
 
 ## [5.16.0] - 2026-12-03
 
