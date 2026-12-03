@@ -52,7 +52,7 @@ foreach (['symfony', 'nats'] as $retryHandler) {
     $setup->close();
 
     // The worker connects to the server that leads the stream, the one its handler stops.
-    $leader = streamPeers(clusterStreamInfo($stream))[0];
+    $leader = waitForStreamLeader($stream);
     $logger = new ExampleLogger();
     $worker = new NatsTransport(
         clusterDsn($leader, $stream, $query),
@@ -88,9 +88,8 @@ foreach (['symfony', 'nats'] as $retryHandler) {
         });
         (new Worker(['nats' => $worker], $bus, $dispatcher))->run(['sleep' => 100000]);
 
-        $info = clusterStreamInfo($stream, $leader === 'nats_cluster_1' ? 'nats_cluster_2' : 'nats_cluster_1');
-        $newLeader = streamPeers($info)[0] ?? 'none';
-        $consumer = withClusterJetStream($newLeader === 'none' ? 'nats_cluster_1' : $newLeader, static fn (JetStreamContext $jetStream): array => $jetStream->getConsumer($stream, 'client')->await()->raw);
+        $newLeader = waitForStreamLeader($stream, $stopped);
+        $consumer = withClusterJetStream($newLeader, static fn (JetStreamContext $jetStream): array => $jetStream->getConsumer($stream, 'client')->await()->raw);
 
         if (count($handled) !== 1 || ($consumer['num_ack_pending'] ?? null) !== 0 || ($consumer['num_pending'] ?? null) !== 0 || !$logger->logged('Reconnected')) {
             throw new RuntimeException(sprintf(

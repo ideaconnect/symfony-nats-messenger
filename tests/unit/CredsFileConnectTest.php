@@ -101,8 +101,10 @@ final class CredsFileConnectTest extends TestCase
 
     /**
      * The server ends the connection at the expiry of the JWT it logged in with, during a pull, while the file already
-     * holds a renewed JWT. The pull is an empty batch, and the next get() runs on a connection that logged in with the
-     * renewed JWT and receives the message sent before the expiry.
+     * holds a renewed JWT. The pull is an empty batch, the server's delayed close of the expired connection has run
+     * before the next get() runs (the client closed that connection itself on the -ERR), and that next get() runs
+     * on a connection that logged in with the renewed JWT, stays open, and receives the message sent before the
+     * expiry.
      */
     #[DataProvider('reconnectModes')]
     public function testAWorkerKeepsPullingThroughTheExpiryOfItsJwtWhenTheFileWasRenewed(bool $reconnect): void
@@ -118,13 +120,17 @@ final class CredsFileConnectTest extends TestCase
             $server->errorAndCloseOnNextWriteContaining('$JS.API.CONSUMER.MSG.NEXT', self::EXPIRED);
 
             self::assertSame([], iterator_to_array($transport->get(), false), 'the pull the expiry ended is an empty batch');
+            $server->serverClose()->await();
             $received = iterator_to_array($transport->get(), false);
         } finally {
             $transport->close();
         }
 
         self::assertCount(1, $received, 'the message sent before the expiry');
-        self::assertSame(2, $server->sessions());
+        self::assertSame(2, $server->sessions(), implode("\n", array_map(
+            static fn (int $session): string => 'session ' . $session . ': ' . implode(', ', $server->received($session)),
+            range(0, $server->sessions() - 1),
+        )));
         self::assertLoggedInAs('test-user', $server->connects()[0]);
         self::assertLoggedInAs('renewed-user', $server->connects()[1]);
     }
