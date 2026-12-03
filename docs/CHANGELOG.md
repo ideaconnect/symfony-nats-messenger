@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and is delivered to the stamped subject. `setup()` adds the patterns to an existing durable consumer as well and
   keeps the filters it finds there, as it keeps the stream's subjects, so a process whose configuration lacks a
   pattern does not narrow the consumer. A removed pattern stays on the consumer and the stream; the README describes
-  draining it first and removing it by hand. Upgrade note: a process of 5.11.0 or older that runs `setup()` writes the topic as
+  draining it first and removing it by hand. Upgrade note: a process of 5.14.0 or older that runs `setup()` writes the topic as
   the consumer's only filter, and messages stamped meanwhile are never delivered, so roll the option out before the
   code that stamps messages and back out in reverse (README, "Rolling it out and back"). The entries are checked
   when the transport is built: one that is not a subject pattern, or that overlaps the topic, another entry or the
@@ -43,9 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Messages without a stamp keep the ids they had.
 - **`setup()` keeps the filters of a durable consumer that exists, for every transport, with `additional_subjects`
   or without.** It writes the union of the configured filters and the live consumer's, so a topic renamed in the
-  DSN, with the stream and the consumer name kept, is added beside the old one on NATS 2.10 and later, where 5.11.0
+  DSN, with the stream and the consumer name kept, is added beside the old one on NATS 2.10 and later, where 5.14.0
   replaced it; the old filter stays until it is removed with `nats consumer edit` (README, "Removing a pattern").
-  A server that reports a release before NATS 2.10 gets `filter_subject` with the topic, as from 5.11.0: its
+  A server that reports a release before NATS 2.10 gets `filter_subject` with the topic, as from 5.14.0: its
   consumer has one filter at most, and it takes a changed one. The union there would have needed
   `filter_subjects`, which such a server ignores: measured on nats-server 2.9.25, client 2.30.1 left the consumer
   without a filter, reading the whole stream, and client 2.33.0 refused the request, so `setup()` failed (the

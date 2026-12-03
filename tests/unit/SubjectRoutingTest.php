@@ -486,7 +486,7 @@ final class SubjectRoutingTest extends TestCase
     }
 
     /**
-     * A server before NATS 2.10 gets `filter_subject` with the topic, as from 5.11.0, whatever filter its consumer
+     * A server before NATS 2.10 gets `filter_subject` with the topic, as from 5.14.0, whatever filter its consumer
      * has: it ignores `filter_subjects`, which the union with the live filter would need, and would leave the
      * consumer unfiltered (measured on nats-server 2.9.25 with client 2.30.1), and it takes a changed filter.
      */
@@ -511,7 +511,7 @@ final class SubjectRoutingTest extends TestCase
 
     /**
      * Without additional_subjects too: a topic renamed in the DSN, the stream and the consumer name kept, is added
-     * beside the old one on NATS 2.10 and later, where 5.11.0 replaced it. The old filter stays until someone removes
+     * beside the old one on NATS 2.10 and later, where 5.14.0 replaced it. The old filter stays until someone removes
      * it (README, "Removing a pattern").
      */
     public function testSetupAddsARenamedTopicBesideTheOldOneOnAnExistingConsumer(): void

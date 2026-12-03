@@ -691,7 +691,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * another configuration does not narrow it. A filter that another one covers is left out, as JetStream refuses
      * overlapping filters.
      *
-     * A server before NATS 2.10 gets the configured filter alone, the topic, as 5.11.0 sent it: setup() refuses
+     * A server before NATS 2.10 gets the configured filter alone, the topic, as 5.14.0 sent it: setup() refuses
      * additional_subjects there, its consumer has one filter at most, and it takes a changed one. The union could
      * have two entries, in `filter_subjects`, which such a server ignores: on nats-server 2.9.25 client 2.30.1 left
      * the consumer unfiltered, and client 2.32.0 and later refuse the request before sending it.
@@ -1550,7 +1550,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             // A setup() that changed stream_replicas reaches the consumer while NATS may still be moving it.
             $existingConsumer = $this->whileTheClusterSettles($this->getExistingConsumer(...));
 
-            // The filter follows the durable name, as in the request of 5.11.0.
+            // The filter follows the durable name, as in the request of 5.14.0.
             $consumerConfiguration = ConsumerConfiguration::create()->durable($this->configuration->consumer());
             $filterSubjects = $this->filterSubjectsKeepingThoseOf($existingConsumer);
             if (count($filterSubjects) === 1) {
