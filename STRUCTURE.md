@@ -219,7 +219,11 @@ NatsTransportConfiguration  ← immutable, typed accessors apply clamping/unit c
 A `final` class of pure, `public static` `mixed → int|float|string` helpers. DSN query params arrive
 as strings (`parse_str`) while YAML config is already typed, and JetStream JSON responses are loosely
 typed; this class centralizes safe casting so every call site behaves the same. Used by the transport,
-the configuration, and the builder, and covered by its own unit tests plus a functional scenario.
+the configuration, and the builder, and covered by its own unit tests plus a functional scenario. The
+fields the client's own readers already type — a consumer's `max_deliver`, `filter_subjects` and
+`replay_policy` and its `description`, and a stream's `retention`, `replicas` and `cluster` — come
+through `ConsumerInfo::maxDeliver()`, `filterSubjects()`, `replayPolicy()`, `description()` and
+`StreamInfo::retention()`, `replicas()`, `clusterName()` instead of this class.
 
 ## Data flow examples
 

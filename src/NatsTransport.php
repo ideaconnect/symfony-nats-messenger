@@ -22,6 +22,7 @@ use IDCT\NATS\JetStream\Enum\AckPolicy;
 use IDCT\NATS\JetStream\Enum\DeliverPolicy;
 use IDCT\NATS\JetStream\Enum\NoRespondersCause;
 use IDCT\NATS\JetStream\Enum\ReplayPolicy;
+use IDCT\NATS\JetStream\Enum\RetentionPolicy;
 use IDCT\NATS\JetStream\JetStreamContext;
 use IDCT\NATS\JetStream\Models\ConsumerInfo;
 use IDCT\NATS\JetStream\Models\JsMessageMetadata;
@@ -828,11 +829,8 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      */
     private function rememberConsumersMaxDeliver(ConsumerInfo $consumerInfo): void
     {
-        $config = self::configOf($consumerInfo);
-        $maxDeliver = $config['max_deliver'] ?? null;
-
         $this->consumersMaxDeliver = [
-            'value' => is_int($maxDeliver) && $maxDeliver > 0 ? $maxDeliver : null,
+            'value' => $consumerInfo->maxDeliver(),
             'at' => $this->monotonicSeconds(),
         ];
     }
@@ -2339,13 +2337,9 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             return $this->configuration->replayPolicy();
         }
 
-        /** @var array<string, mixed> $config */
-        $config = self::configOf($existingConsumer);
-        $currentPolicy = $config['replay_policy'] ?? null;
-
         // A consumer reporting no replay policy is on the server default, so leaving the field out
         // matches it and avoids sending a value an older server might not understand.
-        return $currentPolicy === null ? null : ReplayPolicy::tryFrom(TypeCoercion::stringValue($currentPolicy));
+        return $existingConsumer->replayPolicy();
     }
 
     /**
@@ -2403,8 +2397,8 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             $consumerConfiguration->set('metadata', array_is_list($metadata) ? (object) $metadata : $metadata);
         }
 
-        $description = $config['description'] ?? null;
-        if (is_string($description) && $description !== '') {
+        $description = $existingConsumer->description();
+        if ($description !== null) {
             $consumerConfiguration->description($description);
         }
     }
@@ -2484,16 +2478,14 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             return;
         }
 
-        $config = self::configOf($stream);
-        $cluster = is_array($stream->raw['cluster'] ?? null) ? $stream->raw['cluster'] : [];
-        $retention = is_string($config['retention'] ?? null) ? $config['retention'] : 'limits';
-        $replicas = is_int($config['num_replicas'] ?? null) ? $config['num_replicas'] : 1;
+        $retention = $stream->retention();
+        $replicas = $stream->replicas();
         $version = $this->client->serverInfo()?->version;
 
         $when = match (true) {
-            $retention === 'interest' && isset($cluster['name']) => 'a stream with interest retention on a clustered server',
-            $retention === 'interest' && (!self::serverVersionIsAtLeast($version, '2.12.9') || (self::serverVersionIsAtLeast($version, '2.14.0') && !self::serverVersionIsAtLeast($version, '2.14.1'))) => 'a stream with interest retention, at a restart of the server',
-            $retention === 'workqueue' && $replicas > 1 && !self::serverVersionIsAtLeast($version, '2.12.5') => sprintf('a work-queue stream with %d replicas', $replicas),
+            $retention === RetentionPolicy::Interest && $stream->clusterName() !== null => 'a stream with interest retention on a clustered server',
+            $retention === RetentionPolicy::Interest && (!self::serverVersionIsAtLeast($version, '2.12.9') || (self::serverVersionIsAtLeast($version, '2.14.0') && !self::serverVersionIsAtLeast($version, '2.14.1'))) => 'a stream with interest retention, at a restart of the server',
+            $retention === RetentionPolicy::WorkQueue && $replicas > 1 && !self::serverVersionIsAtLeast($version, '2.12.5') => sprintf('a work-queue stream with %d replicas', $replicas),
             default => null,
         };
         if ($when === null) {
@@ -2572,8 +2564,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
 
         try {
             $stream ??= $this->awaitOnConnection(fn (): Future => $this->jetStream()->getStream($this->streamName));
-            $config = self::configOf($stream);
-            if (($config['retention'] ?? 'limits') !== 'interest') {
+            if ($stream->retention() !== RetentionPolicy::Interest) {
                 $this->delayedMessagesChecked = true;
 
                 return;
@@ -2671,16 +2662,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      */
     private static function consumerFiltersMatch(ConsumerInfo $consumer, string $subject): bool
     {
-        $config = self::configOf($consumer);
-        $filters = [];
-        if (is_string($config['filter_subject'] ?? null) && $config['filter_subject'] !== '') {
-            $filters[] = $config['filter_subject'];
-        }
-        foreach (is_array($config['filter_subjects'] ?? null) ? $config['filter_subjects'] : [] as $filter) {
-            if (is_string($filter) && $filter !== '') {
-                $filters[] = $filter;
-            }
-        }
+        $filters = $consumer->filterSubjects();
 
         if ($filters === []) {
             return true;
