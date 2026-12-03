@@ -20,7 +20,7 @@ jobs:
     # name of the check.
     name: test (${{ matrix.php-version }}, ${{ matrix.client }})
     runs-on: ubuntu-latest
-    timeout-minutes: 40  # Whole-job cap: install + analysis + unit/coverage + mutation (8.5) + functional + benchmark
+    timeout-minutes: 50  # Whole-job cap: install + analysis + unit/coverage + mutation (8.5) + functional + benchmark
 
     # The oldest PHP runs against the lowest client release the transport allows, the newest PHP against
     # the latest client release, so CI tests the client versions users install (#52). The oldest PHP also
@@ -194,7 +194,7 @@ jobs:
         [ "$APP" = "$ROOT" ] || { echo "::error::The functional test app runs client $APP, the unit tests ran $ROOT"; exit 1; }
 
     - name: Run functional tests
-      timeout-minutes: 25  # Behat suite runs the full matrix (plain/TLS/mTLS/operator mode/token) incl. high-volume, large-message and scheduled scenarios
+      timeout-minutes: 30  # Behat suite runs the full matrix (plain/TLS/mTLS/operator mode/token) incl. high-volume, large-message and scheduled scenarios
       run: composer test:functional
 
     # Every examples/*.php must run and pass against the servers started above, the three-server cluster
@@ -265,8 +265,9 @@ jobs:
   functional-oldest-nats:
     runs-on: ubuntu-latest
     # The functional suite took 800 s and the examples 102 s of a 952 s job before the retry scenarios of #123,
-    # which add about three minutes; 20 minutes left too little for a slow runner.
-    timeout-minutes: 25
+    # which add about three minutes; 20 minutes left too little for a slow runner. Green runs took 20.1 to 21.6
+    # minutes from 2026-11-30 to 2026-12-02, so 25 left too little as well (#178).
+    timeout-minutes: 30
 
     # Job-level, not step-level: the Behat context starts NATS itself with a plain
     # `docker compose up -d` whenever it finds port 4222 closed. Without NATS_IMAGE in the

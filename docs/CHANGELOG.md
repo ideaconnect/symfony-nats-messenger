@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`PermissionViolationException`) instead, so the server's version decides, and that version is available only once
   the transport has connected: each test fails again with its own connect deleted. `composer test` green (1860 tests,
   5435 assertions).
+- **CI's time caps are raised** (#178): the `test` job may run 50 minutes instead of 40, and the Behat step and the
+  oldest-NATS job 30 instead of 25. Since 2026-11-30 the PHP 8.5 leg ran into its 40-minute cap in 10 of 26 runs,
+  and every green oldest-NATS run ended within 5 minutes of its cap.
 
 ## [5.14.0] - 2026-12-02
 
