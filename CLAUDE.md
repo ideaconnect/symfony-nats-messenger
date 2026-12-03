@@ -191,9 +191,12 @@ composer nats:stop               # stop NATS
   value is null (which the placement options cannot do, and a DSN cannot say), every other entry stays (the server's
   `_nats.` ones included, which the builder refuses to set or remove), and a live map that PHP holds as a list goes
   out as a JSON object. NATS before 2.10 drops the field, so `setup()` refuses the option there
-  (`metadataUnsupportedByTheServer()`), by the connected server's version: 2.9 and 2.10 report no API level. An
-  existing consumer keeps its filters too: the configured ones are added to them, never written in their place,
-  except on a server before NATS 2.10, which gets `filter_subject` with the topic alone.
+  (`metadataUnsupportedByTheServer()`): by the connected server's version first, and before it refuses a version
+  before 2.10 by the JetStream API level, read once per connection with `scheduled_messages` (`jetStreamApiLevel()`),
+  where 1 or more (2.11+) lets a leaf node of 2.9 through; 2.9 and 2.10 report none. After the write it compares the
+  returned stream's `metadata` with the entries set (`assertTheStreamKeptItsMetadata()`), for a hub before 2.10
+  behind a newer leaf node (#204). An existing consumer keeps its filters too: the configured ones are added to them,
+  never written in their place, except on a server before NATS 2.10, which gets `filter_subject` with the topic alone.
 - **Retry strategy:** `retry_handler=symfony` (default) → TERM (Symfony's failure transport retries);
   `retry_handler=nats` → NAK (NATS redelivers), and `send()` skips the copy Symfony's retry sends (a received
   envelope with a retry count), so Symfony's `max_retries` has no effect in nats mode. Nats mode TERMs what can

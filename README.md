@@ -32,7 +32,7 @@ A Symfony Messenger transport integration for [NATS JetStream](https://docs.nats
   an import (see [JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes))
 - ↩️ **Retries by Symfony or by NATS** - Symfony's retry strategy carried out as a new message or as a NAK with
   Symfony's delay (`retry_via`), or NATS's own redelivery (see [Retry Handler Behavior](#retry-handler-behavior))
-- 🧪 **Thoroughly Tested** - 1956 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
+- 🧪 **Thoroughly Tested** - 1976 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
 
 ## 🚀 This project looks for funding. Love my work? Support it! 💖
 
@@ -407,6 +407,21 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   topic, as before.
 
 > **Tested by:** `testSetupAddsARenamedTopicBesideTheOldOneOnAnExistingConsumer`, `testSetupSendsTheTopicAloneToAServerBeforeNats210`.
+
+### Upgrading from 5.15.0
+
+- **`stream_metadata` on a leaf node under `jetstream_domain` follows the hub's JetStream where it can** (#204). A
+  leaf node before 2.10 in front of a hub of 2.11 or later now sets the stream up, where 5.15.0 refused it: before it
+  refuses a connected server before 2.10, the setup asks for the JetStream API level (`$JS.<domain>.API.INFO`, once
+  per connection). A connected server of 2.10 or later gets no such request. A hub before 2.10 behind a leaf node of
+  2.10 or later, where 5.15.0 set the stream up without its entries, now fails `setup()` after the write (`... but
+  after the create the stream '<stream>' lacks the entries it sets (...)`), and so does every setup after it: remove
+  `stream_metadata` or upgrade the hub. A leaf node of 2.9 in front of a hub of 2.10 is still refused. On a server
+  before 2.10 without a leaf node the setup is still refused, after that one request, and the message now says what
+  the level read gave (`... which would drop it, and the JetStream of this account reports no API level ...`); a log
+  alert that matches its first words, `The 'stream_metadata' option requires NATS Server >= 2.10`, still matches.
+
+> **Tested by:** `testSetupGoesOnWithStreamMetadataWhenTheJetStreamReportsALevelThoughTheConnectedServerIsOlder`, `testSetupRefusesStreamMetadataOnAServerWithoutIt`, `testSetupRefusesStreamMetadataOnAnOlderServerWhenTheLevelCannotBeRead`, `testStreamMetadataAndScheduledMessagesReadTheApiLevelOncePerConnection`, `testARefusedReadOfTheLevelIsSharedByStreamMetadataAndScheduledMessages`, `testSetupGoesOnWhenTheServerMayHoldStreamMetadataOrNoneIsSet`, `testSetupFailsWhenTheWrittenStreamLacksTheEntriesStreamMetadataSets`, `testSetupGoesOnWhenTheWrittenStreamHasTheEntriesStreamMetadataSets`.
 
 ### Logging
 
@@ -1940,6 +1955,9 @@ A worker's NATS user therefore needs, besides the subscribe permission for the c
   delay among them. Without it, the client logs an error line for the refusal once per connection, and the release
   of the server the worker is connected to decides instead, as up to 5.12.2 (see
   [Delayed / Scheduled Messages](#delayed--scheduled-messages));
+- with `stream_metadata`, on a connected server before 2.10 only (a leaf node in front of a newer hub), publish to
+  `$JS.API.INFO` as well: the setup asks for the level there before it refuses the option. Without it the setup is
+  refused, as it was up to 5.15.0 (see [Stream Metadata](#stream-metadata));
 - with `scheduled_messages`, publish to `$JS.API.STREAM.INFO.<stream>`, and on a stream with interest retention to
   `$JS.API.CONSUMER.LIST.<stream>`, for the check that the stream keeps the delayed messages (see
   [Delayed / Scheduled Messages](#delayed--scheduled-messages)). A worker makes it before its first pull, in the setup
@@ -2422,14 +2440,28 @@ dsn: 'nats-jetstream://localhost:4222/my-stream/my-topic?stream_metadata[group]=
   The entries of an existing stream are sent back as they are, whatever their names.
 - **NATS before 2.10 has no stream metadata** and drops the field without a word. `messenger:setup-transports`,
   and with `auto_setup` the first send or get, fail there with `The 'stream_metadata' option requires NATS Server
-  >= 2.10, ...` instead of setting up a stream without the entries. The check reads the release of the server the
-  transport is connected to, as `scheduled_messages` did up to 5.12.2. On a leaf node with `jetstream_domain` that
-  is the leaf node's release, not the one of the hub that holds the stream: a leaf node before 2.10 is refused in
-  front of a newer hub, and a hub before 2.10 drops the entries behind a newer leaf node. The JetStream API level
-  that `scheduled_messages` asks for cannot tell the two apart, as neither 2.9 nor 2.10 reports one.
+  >= 2.10, ...` instead of leaving a stream without the entries. On a leaf node with `jetstream_domain` the hub's
+  JetStream holds the stream, and its release can differ from the leaf node's (#204):
+  - The release of the server the transport is connected to is read first. 2.10 or later, and a version the
+    transport cannot read, go on without another request.
+  - Before 2.10 the transport asks for the JetStream API level of the JetStream it uses, as `scheduled_messages` does
+    (under the domain or the prefix, once per connection for both options), before it refuses. A level of 1 or more
+    is NATS 2.11 or later, which keeps the entries: a leaf node of 2.9 in front of a hub of 2.11 or later sets the
+    stream up.
+  - No level is refused, as 2.9 and 2.10 both report none. So a leaf node of 2.9 in front of a hub of 2.10 stays
+    refused (`... and the JetStream of this account reports no API level ...`): run the leaf node on 2.10 or later.
+    A level the server refuses to tell, or one that gets no answer, is refused as well, and the message says why
+    (`... and the JetStream API level could not be read (...)`).
+  - A hub before 2.10 behind a leaf node of 2.10 or later passes that check and drops the entries. The transport
+    compares the stream the create or the update returns with the entries it sets, and fails the setup when one is
+    missing: `... but after the create the stream 'my-stream' lacks the entries it sets (group, team): the JetStream
+    that holds it (on a leaf node under jetstream_domain, the hub's) is older than 2.10 and dropped them.` The stream
+    exists by then, as a setup without the option leaves it, and the next setup fails the same way. Remove
+    `stream_metadata` or upgrade the hub. Entries given null are not checked: a stream without metadata has nothing to
+    remove them from.
 - On a cluster the metadata belongs to the stream, so every replica reports it. Changing it moves nothing.
 
-> **Tested by:** `testBuildAcceptsStreamMetadata`, `testBuildAcceptsStreamMetadataEntriesToRemove`, `testBuildWithInvalidStreamMetadataThrowsException`, `testBuildRefusesStreamMetadataWhoseNamesAreExactlyZeroOneInOrder`, `testBuildRefusesAStreamMetadataNameNatsKeepsForItself`, `testBuildRefusesToRemoveAStreamMetadataNameNatsKeepsForItself`, `testBuildRefusesStreamMetadataLargerThanTheServerAllows`, `testStreamMetadataAccessorReadsTheMapAndTreatsAnythingElseAsUnset`, `testStreamMetadataRemovalsAccessorReadsTheNamesGivenNull`, `testStringMapValue`, `testSetupPassesStreamMetadataOnCreate`, `testSetupUpdateSetsTheConfiguredEntriesInTheLiveMetadata`, `testSetupRefusesStreamMetadataOnAServerWithoutIt`, `testSetupRefusesAStreamMetadataRemovalOnAServerWithoutStreamMetadata`, `testSetupGoesOnWhenTheServerMayHoldStreamMetadataOrNoneIsSet`, `testSetupConnectsToReadTheVersionBeforeItRefusesStreamMetadata`, the Behat scenarios of `nats_stream_metadata.feature`, and `examples/stream-metadata.php` (the test server and a stream with three replicas on the test cluster)
+> **Tested by:** `testBuildAcceptsStreamMetadata`, `testBuildAcceptsStreamMetadataEntriesToRemove`, `testBuildWithInvalidStreamMetadataThrowsException`, `testBuildRefusesStreamMetadataWhoseNamesAreExactlyZeroOneInOrder`, `testBuildRefusesAStreamMetadataNameNatsKeepsForItself`, `testBuildRefusesToRemoveAStreamMetadataNameNatsKeepsForItself`, `testBuildRefusesStreamMetadataLargerThanTheServerAllows`, `testStreamMetadataAccessorReadsTheMapAndTreatsAnythingElseAsUnset`, `testStreamMetadataRemovalsAccessorReadsTheNamesGivenNull`, `testStringMapValue`, `testSetupPassesStreamMetadataOnCreate`, `testSetupUpdateSetsTheConfiguredEntriesInTheLiveMetadata`, `testSetupRefusesStreamMetadataOnAServerWithoutIt`, `testSetupRefusesAStreamMetadataRemovalOnAServerWithoutStreamMetadata`, `testSetupGoesOnWhenTheServerMayHoldStreamMetadataOrNoneIsSet`, `testSetupConnectsToReadTheVersionBeforeItRefusesStreamMetadata`, `testSetupGoesOnWithStreamMetadataWhenTheJetStreamReportsALevelThoughTheConnectedServerIsOlder`, `testSetupRefusesStreamMetadataOnAnOlderServerWhenTheLevelCannotBeRead`, `testStreamMetadataAndScheduledMessagesReadTheApiLevelOncePerConnection`, `testARefusedReadOfTheLevelIsSharedByStreamMetadataAndScheduledMessages`, `testSetupFailsWhenTheWrittenStreamLacksTheEntriesStreamMetadataSets`, `testSetupGoesOnWhenTheWrittenStreamHasTheEntriesStreamMetadataSets`, the Behat scenarios of `nats_stream_metadata.feature`, and `examples/stream-metadata.php` (the test server and a stream with three replicas on the test cluster). A leaf node and a hub on different releases were measured by hand (#204), not tested: the test hub and its leaf node run one release.
 
 ## Using a NATS Cluster
 
@@ -2714,6 +2746,10 @@ Two things are different on a leaf node, measured on nats-server 2.10.29, 2.11.1
   the stream, and the delayed messages it sends are stored on the hub and never delivered. Nats mode's warning about
   a stream that loses what `max_deliver` stops still reads the release of the leaf node, not of the hub: for that
   warning, run the leaf node on the hub's release.
+- **`stream_metadata` follows the hub where the level can tell** (#204): a leaf node before 2.10 asks the hub's
+  JetStream for its API level and sets the stream up when it is 1 or more (a hub of 2.11 or later), and a hub before
+  2.10 behind a newer leaf node fails the setup after the write, as it drops the entries. A leaf node of 2.9 in front
+  of a hub of 2.10 is refused, as neither reports a level (see [Stream Metadata](#stream-metadata)).
 
 > **Tested by:** `testBuildAcceptsAJetStreamDomainOrApiPrefixFromTheOptionsAndTheDsnQuery`, `testBuildRefusesAJetStreamDomainOrApiPrefixTheClientWouldRefuse`, `testTheContextOfARealConnectHasTheApiPrefixOfTheDomainOrThePrefix`, `testSetupGetAndTheMessageCountSendTheirRequestsUnderTheDomainOrThePrefix`, `testReadmeLeafNodeOptionsAreAccepted`, the Behat scenarios `A transport on the leaf node with the hub's JetStream domain sets up, sends, counts and consumes` and `A transport on the leaf node without a JetStream domain meets no JetStream responder` (`nats_leaf_node.feature`), the example `leaf-node.php` (on the test hub and leaf node, `tests/nats/nats-hub.conf` and `nats-leaf.conf`); for `scheduled_messages` on a leaf node older than its hub, `testScheduledMessagesAskForTheApiLevelUnderTheDomainOrThePrefix` and the Behat scenario `A transport with scheduled messages on a leaf node older than 2.12 sets up and its delayed messages arrive through the hub` (on a second leaf node of the test hub, pinned to NATS 2.11). The first difference on a leaf node, nats mode's warning there and the account import are measured, not tested.
 
@@ -2918,9 +2954,9 @@ $bus->dispatch(new Envelope(new OrderUpdated($orderId), [
   stream. `messenger:setup-transports`, and with `auto_setup` the first send or get, fail there with `The
   'additional_subjects' option requires NATS Server >= 2.10, ...` before the setup changes the stream or the
   consumer. The check reads the release of the server the transport is connected to, as the one for
-  `stream_metadata` does. On a leaf node with `jetstream_domain` that is the leaf node's release, not the one of the
-  hub that holds the stream and the consumer: a leaf node before 2.10 is refused in front of a newer hub, and a hub
-  before 2.10 behind a newer leaf node is not refused by this check. The JetStream API level that
+  `stream_metadata` did up to 5.15.0. On a leaf node with `jetstream_domain` that is the leaf node's release, not the
+  one of the hub that holds the stream and the consumer: a leaf node before 2.10 is refused in front of a newer hub,
+  and a hub before 2.10 behind a newer leaf node is not refused by this check. The JetStream API level that
   `scheduled_messages` asks for cannot tell the two apart, as neither 2.9 nor 2.10 reports one.
 - **The stamp checks its subject.** A subject a message cannot be published to, one that is empty, contains
   whitespace or an empty token, or has a `*` or `>` in a token, is refused with an `InvalidArgumentException` when

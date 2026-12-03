@@ -176,6 +176,12 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     /** The first NATS server release whose streams have a `metadata` map; an earlier one drops the field. */
     private const METADATA_SINCE = '2.10';
 
+    /**
+     * The first JetStream API level (ADR-44), the one NATS 2.11.0 reports: a JetStream that reports it is 2.11 or later
+     * and keeps a stream's `metadata` ({@see metadataUnsupportedByTheServer()}). NATS 2.9 and 2.10 report none.
+     */
+    private const METADATA_API_LEVEL = 1;
+
     /** The first NATS server release with a consumer's `filter_subjects`, which additional_subjects needs. */
     private const FILTER_SUBJECTS_SINCE = '2.10';
 
@@ -223,24 +229,25 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
 
     /**
      * The JetStream API level (ADR-44) the account info reported on the current connection, null for a server before
-     * 2.11, which reports none; false while it was not read on this connection ({@see schedulesUnsupportedByTheServer()}).
+     * 2.11, which reports none; false while it was not read on this connection ({@see jetStreamApiLevel()}).
      */
     private int|false|null $apiLevelOnThisConnection = false;
 
     /**
      * Why the server refused to tell the JetStream API level on the current connection, which is then not asked again
-     * until the connection is replaced or closed ({@see schedulesUnsupportedByTheServer()}); null while it did not.
+     * until the connection is replaced or closed ({@see jetStreamApiLevel()}); null while it did not.
      */
     private ?string $apiLevelRefusedOnThisConnection = null;
 
     /**
-     * What decided each refusal of scheduled_messages that {@see schedulesUnsupportedByTheServer()} made, for
-     * {@see describeUnsupportedFeature()}: the client's own refusal of the stream setting is not among them. Weak, so a
+     * What decided each refusal of scheduled_messages ({@see schedulesUnsupportedByTheServer()}) and of stream_metadata
+     * ({@see metadataUnsupportedByTheServer()}, {@see assertTheStreamKeptItsMetadata()}) the transport made, for
+     * {@see describeUnsupportedFeature()}: the client's own refusal of a stream setting is not among them. Weak, so a
      * refusal nobody holds any more leaves nothing behind.
      *
      * @var \WeakMap<UnsupportedFeatureException, string>
      */
-    private \WeakMap $whatRefusedSchedules;
+    private \WeakMap $whatDecidedRefusals;
 
     /**
      * Whether the stream was found to keep the delayed messages scheduled_messages publishes, or could not be checked
@@ -273,7 +280,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     public function __construct(#[\SensitiveParameter] string $dsn, #[\SensitiveParameter] array $options, ?SerializerInterface $serializer = null, ?LoggerInterface $logger = null, ?ContainerInterface $nonceSigners = null)
     {
         $this->logger = $logger;
-        $this->whatRefusedSchedules = new \WeakMap();
+        $this->whatDecidedRefusals = new \WeakMap();
 
         if ($serializer !== null) {
             $this->serializer = $serializer;
@@ -1514,6 +1521,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
 
             try {
                 $streamInfo = $this->awaitOnConnection(fn (): Future => $this->jetStream()->addStream($streamConfiguration));
+                $written = 'create';
             } catch (UnsupportedFeatureException $unsupportedFeature) {
                 // A version-gated feature (e.g. allow_msg_schedules) was rejected by an older server.
                 // That is not a pre-existing-stream conflict, so skip the existence check and surface
@@ -1537,7 +1545,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
 
                 $updatedConfiguration = $this->buildUpdatedStreamConfiguration($existingStream, $managedOptions, $subjects);
                 $streamInfo = $this->awaitOnConnection(fn (): Future => $this->jetStream()->updateStream($this->streamName, $updatedConfiguration));
+                $written = 'update';
             }
+
+            $this->assertTheStreamKeptItsMetadata($streamInfo, $written);
 
             // The live stream: an update leaves an existing stream's retention as it was.
             if ($this->setupWarnsTheOperator) {
@@ -2715,29 +2726,14 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * then failed on the hub's reply, after it had written the stream without schedules, whose delayed messages
      * were stored and never delivered. In a cluster the meta leader answers the account info, with its own level.
      *
-     * The level is read once per connection. When it cannot be read, that version decides, as up to 5.12.2, and a
-     * server that gave none, or one this cannot read, is let through, for the server to decide. As for the consumer
-     * read of {@see consumersMaxDeliver()}, only a refusal stops the asking on the connection, as the permission is the
-     * user's: a JetStream error, a read that fails on the connection, and one that gets no answer within
-     * request_timeout leave the decision to the version for this call only, and the next one asks again. Any other
-     * exception propagates.
+     * The level is read once per connection ({@see jetStreamApiLevel()}). When it cannot be read, that version
+     * decides, as up to 5.12.2, and a server that gave none, or one this cannot read, is let through, for the server to
+     * decide.
      */
     private function schedulesUnsupportedByTheServer(): ?UnsupportedFeatureException
     {
         $version = $this->client->serverInfo()?->version;
-        $level = $this->apiLevelOnThisConnection;
-        $unreadable = $this->apiLevelRefusedOnThisConnection;
-        if ($level === false && $unreadable === null) {
-            try {
-                $level = $this->awaitOnConnection(fn (): Future => $this->jetStream()->accountInfo())->apiLevel;
-                $this->apiLevelOnThisConnection = $level;
-            } catch (PermissionViolationException $refused) {
-                $unreadable = $refused->getMessage();
-                $this->apiLevelRefusedOnThisConnection = $unreadable;
-            } catch (JetStreamException|ConnectionException|TimeoutException $unanswered) {
-                $unreadable = $unanswered->getMessage();
-            }
-        }
+        [$level, $unreadable] = $this->jetStreamApiLevel();
 
         if ($level !== false) {
             if ($level !== null && $level >= self::SCHEDULES_API_LEVEL) {
@@ -2765,15 +2761,60 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     }
 
     /**
-     * The reason the connected server cannot hold stream metadata, or null when it can.
+     * The JetStream API level (ADR-44) of the JetStream the transport uses, as its account info reports it, read
+     * through the transport's own context, so under jetstream_domain or jetstream_api_prefix: [level, null] once read,
+     * with a level of null for a JetStream before 2.11, which reports none; [false, why] when it could not be read.
+     * NATS 2.11 reports level 1, 2.12.0 level 2. In a cluster the meta leader answers, with its own level.
+     *
+     * The one read of the level for {@see schedulesUnsupportedByTheServer()} and
+     * {@see metadataUnsupportedByTheServer()}, so that their rules cannot drift apart: it is read once per connection,
+     * whichever asks first. As for the consumer read of {@see consumersMaxDeliver()}, only a refusal stops the asking on
+     * the connection, as the permission is the user's: a JetStream error, a read that fails on the connection, and one
+     * that gets no answer within request_timeout leave the decision to the version for this call only, and the next one
+     * asks again. Any other exception propagates.
+     *
+     * @return array{int|false|null, string|null}
+     */
+    private function jetStreamApiLevel(): array
+    {
+        if ($this->apiLevelOnThisConnection !== false) {
+            return [$this->apiLevelOnThisConnection, null];
+        }
+
+        if ($this->apiLevelRefusedOnThisConnection !== null) {
+            return [false, $this->apiLevelRefusedOnThisConnection];
+        }
+
+        try {
+            $level = $this->awaitOnConnection(fn (): Future => $this->jetStream()->accountInfo())->apiLevel;
+            $this->apiLevelOnThisConnection = $level;
+
+            return [$level, null];
+        } catch (PermissionViolationException $refused) {
+            $this->apiLevelRefusedOnThisConnection = $refused->getMessage();
+
+            return [false, $refused->getMessage()];
+        } catch (JetStreamException|ConnectionException|TimeoutException $unanswered) {
+            return [false, $unanswered->getMessage()];
+        }
+    }
+
+    /**
+     * The reason the JetStream the transport uses cannot hold stream metadata, or null when it may.
      *
      * NATS before 2.10 has no `metadata` on a stream, and says nothing about it: it drops the field, so setup()
      * would succeed there and leave a stream without the entries stream_metadata names (measured on nats-server
-     * 2.9.25). The transport reads the version the server gave when the connection opened, as it did for message
-     * schedules up to 5.12.2, and lets a version it cannot read through. The JetStream API level that
-     * {@see schedulesUnsupportedByTheServer()} asks for cannot decide here: NATS 2.9 and 2.10 both report none. So on
-     * a leaf node under jetstream_domain the leaf node's release decides, not the release of the hub that holds the
-     * stream.
+     * 2.9.25). The transport reads the version the server gave when the connection opened, and lets 2.10 or later
+     * through, and a version it cannot read, without another request.
+     *
+     * On a leaf node under jetstream_domain that is the leaf node's release, not the one of the hub that holds the
+     * stream. So before it refuses a version before 2.10, the transport asks for the JetStream API level of the
+     * JetStream it uses ({@see jetStreamApiLevel()}, once per connection, shared with scheduled_messages): a level of
+     * 1 or more proves 2.11 or later, which keeps the entries (measured: a leaf node of 2.9.25 in front of a hub of
+     * 2.11.17 reads level 1, of 2.15.3 level 5). No level cannot tell 2.9 from 2.10, which both report none, so a
+     * leaf node before 2.10 in front of a 2.10 hub stays refused, and a refusal says what the level read gave. The
+     * reverse, a hub before 2.10 behind a newer leaf node, passes this check: {@see assertTheStreamKeptItsMetadata()}
+     * fails the setup after the write.
      */
     private function metadataUnsupportedByTheServer(): ?UnsupportedFeatureException
     {
@@ -2783,12 +2824,81 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             return null;
         }
 
-        return new UnsupportedFeatureException(
+        [$level, $unreadable] = $this->jetStreamApiLevel();
+        if (is_int($level) && $level >= self::METADATA_API_LEVEL) {
+            return null;
+        }
+
+        $whatDecided = sprintf('the connected server reports %s, which would drop it, and ', $version) . match (true) {
+            $level === false => sprintf('the JetStream API level could not be read (%s)', rtrim((string) $unreadable, '.')),
+            $level === null => sprintf('the JetStream of this account reports no API level (%d or more shows NATS 2.11 or later)', self::METADATA_API_LEVEL),
+            default => sprintf('the JetStream of this account reports API level %d (%d or more shows NATS 2.11 or later)', $level, self::METADATA_API_LEVEL),
+        };
+        $refusal = new UnsupportedFeatureException(
             'metadata',
             self::METADATA_SINCE,
             $version,
-            sprintf('Stream metadata requires NATS server %s+, but the connected server reports %s.', self::METADATA_SINCE, $version),
+            sprintf('Stream metadata requires NATS server %s+, but %s.', self::METADATA_SINCE, $whatDecided),
         );
+        $this->whatDecidedRefusals[$refusal] = $whatDecided;
+
+        return $refusal;
+    }
+
+    /**
+     * Fails setup() when the stream that the JetStream returned for the create or the update lacks an entry
+     * stream_metadata sets, or has another value for it: the JetStream that holds the stream dropped the field, as
+     * NATS before 2.10 does without a word.
+     *
+     * {@see metadataUnsupportedByTheServer()} reads the connected server, which on a leaf node under jetstream_domain
+     * is the leaf node, so a leaf node of 2.10 or later in front of a hub before 2.10 passes it. Only the reply of the
+     * write tells (measured: leaf nodes of 2.10.29, 2.11.17 and 2.15.3 in front of a hub of 2.9.25 get no `metadata`
+     * in the reply of the create, nor on the stream). By then the stream exists, as a setup without the option would
+     * leave it, and the setup fails rather than go on without the entries. The next setup fails the same way: the hub
+     * answers its create with the stream as it is, which the create would make again (measured on 2.9.25).
+     *
+     * Only the names the option sets are compared: the server writes `_nats.` entries of its own from 2.11 on, and
+     * other tools write theirs. An entry given null is not checked, as a JetStream without metadata has nothing to
+     * remove it from.
+     *
+     * @param string $written "create" or "update", the request that returned $stream
+     */
+    private function assertTheStreamKeptItsMetadata(?StreamInfo $stream, string $written): void
+    {
+        $wanted = $this->configuration->streamMetadata();
+        if ($wanted === null) {
+            return;
+        }
+
+        $kept = $stream === null ? null : (self::configOf($stream)['metadata'] ?? null);
+        $kept = is_array($kept) ? $kept : [];
+        $dropped = [];
+        foreach ($wanted as $name => $value) {
+            if (($kept[$name] ?? null) !== $value) {
+                $dropped[] = (string) $name;
+            }
+        }
+
+        if ($dropped === []) {
+            return;
+        }
+
+        $whatDecided = sprintf(
+            "after the %s the stream '%s' lacks the entries it sets (%s): the JetStream that holds it (on a leaf node under jetstream_domain, the hub's) is older than %s and dropped them",
+            $written,
+            $this->streamName,
+            implode(', ', $dropped),
+            self::METADATA_SINCE,
+        );
+        $refusal = new UnsupportedFeatureException(
+            'metadata',
+            self::METADATA_SINCE,
+            null,
+            sprintf('Stream metadata requires NATS server %s+, but %s.', self::METADATA_SINCE, $whatDecided),
+        );
+        $this->whatDecidedRefusals[$refusal] = $whatDecided;
+
+        throw $refusal;
     }
 
     /**
@@ -2852,15 +2962,15 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             return sprintf(
                 "The 'scheduled_messages' option requires NATS Server >= %s, but %s. Disable scheduled_messages or upgrade NATS.",
                 $exception->requiredVersion,
-                $this->whatRefusedSchedules[$exception] ?? 'the connected server reports ' . $serverVersion,
+                $this->whatDecidedRefusals[$exception] ?? 'the connected server reports ' . $serverVersion,
             );
         }
 
         if ($exception->feature === 'metadata') {
             return sprintf(
-                "The 'stream_metadata' option requires NATS Server >= %s, but the connected server reports %s, which would drop it. Remove stream_metadata or upgrade NATS.",
+                "The 'stream_metadata' option requires NATS Server >= %s, but %s. Remove stream_metadata or upgrade NATS.",
                 $exception->requiredVersion,
-                $serverVersion,
+                $this->whatDecidedRefusals[$exception] ?? 'the connected server reports ' . $serverVersion . ', which would drop it',
             );
         }
 
@@ -2888,7 +2998,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             $version,
             sprintf('Message schedules require NATS server %s+, but %s.', self::SCHEDULES_SINCE, $whatDecided),
         );
-        $this->whatRefusedSchedules[$refusal] = $whatDecided;
+        $this->whatDecidedRefusals[$refusal] = $whatDecided;
 
         return $refusal;
     }

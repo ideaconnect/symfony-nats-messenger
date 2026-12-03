@@ -7,11 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.16.0] - 2026-12-03
+
+A **minor** release with one fix that changes when `setup()` refuses `stream_metadata` and what it asks of the server
+(#204). On a leaf node under `jetstream_domain`, the release of the hub that holds the stream now decides where it
+can. Before it refuses a connected server older than 2.10, `setup()` asks the JetStream the transport uses for its API
+level (ADR-44), once per connection and shared with `scheduled_messages`, and goes on at level 1 or more (NATS 2.11
+or later): a leaf node of 2.9 in front of a hub of 2.11 or later now sets the stream up. After the create or the
+update, `setup()` fails when the stream it gets back lacks an entry the option sets: a hub before 2.10 behind a leaf
+node of 2.10 or later drops them, and 5.15.0 set such a stream up without them. A leaf node of 2.9 in front of a hub
+of 2.10 is still refused. On a connected server before 2.10 the transport's user now publishes to `$JS.API.INFO`, or
+its form under the domain or the prefix; without that permission the setup is refused, as in 5.15.0. A connected
+server of 2.10 or later gets no new request (README, "Upgrading from 5.15.0"). The client floor stays `^2.39.1`. Also
+in this release: JetStream answers are read through the client's typed readers (#129, no behavior change), the
+`leaf-node.php` example waits for its count (#182), and the README and the lists of feature files gain what #128 and
+#186 asked for.
+
 ### Changed
 
 - **JetStream answers are read through the client's typed readers** (internal, no behavior change): the
   consumer's max_deliver, filters, replay policy and description and the stream's retention, replicas and
   cluster (#129).
+
+### Fixed
+
+- **`stream_metadata` on a leaf node under `jetstream_domain` follows the hub's JetStream where it can (#204).** On a
+  connected server before 2.10, `setup()` now asks for the JetStream API level of the JetStream it uses before it
+  refuses the option, and goes on at level 1 or more (NATS 2.11 or later): a leaf node of 2.9 in front of a newer hub
+  was refused. The level is read once per connection, shared with `scheduled_messages`, and a refusal says what the
+  read gave. After the create or the update, `setup()` now fails when the stream it gets back lacks an entry the option
+  sets: a hub before 2.10 behind a leaf node of 2.10 or later dropped them, and the setup succeeded. A leaf node of 2.9
+  in front of a hub of 2.10 is still refused, as neither reports a level.
 
 ### Testing & CI
 
