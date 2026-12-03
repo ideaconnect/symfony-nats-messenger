@@ -903,3 +903,28 @@ These are posted recommendations; the tests and proposed issue-summary edits are
 - Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
   git did not move its entries into `[5.15.0]` without a conflict marker. Their README bullets go into a new "Upgrading
   from 5.15.0" section, and their lines that say "up to 5.14.0" about a behaviour they change say 5.15.0.
+- **5.16.0, a minor release,** ships #204 (PR #210): before it refuses `stream_metadata` on a connected server before
+  2.10, `metadataUnsupportedByTheServer()` asks for the JetStream API level (`jetStreamApiLevel()`, the one read per
+  connection it shares with `scheduled_messages`), and `assertTheStreamKeptItsMetadata()` fails `setup()` when the
+  stream the create or the update returns lacks an entry the option sets. A minor, not a patch, as 5.13.0 was: on a
+  connected server before 2.10 the transport sends a request a restricted user must be granted, and a setup that
+  succeeded behind a leaf node of 2.10 or later in front of a hub before 2.10 now fails. It also ships what was merged
+  after 5.15.0 without a release: #129's typed reads, #182's example fix and the docs of #128 and #186. The changelog
+  cut is on the branch of #210, and the tag is on its merge commit.
+- Its checks, on PR #210's CI (run 47193150730, head 897a1f9; the cut adds only docs): PHPStan clean; 1976 tests on
+  PHP 8.5 with client 2.42.1 and Symfony Messenger 8.2.0, also stopped at random moments, and 1975, 8 of them skipped,
+  on PHP 8.2 with the lowest releases (client 2.39.1, Messenger 7.4.0); coverage 99.84 % (1919/1922); Infection killed
+  2339 of 2374 mutants: the 29 survivors of `main`'s push run of 26ef662, and 6 on lines #210 adds, which change
+  nothing today (the `(string)` cast of a missing entry's name, which `implode()` makes anyway, and 5 in the fallback
+  text for a `metadata` refusal the transport did not make, which no client release makes yet; a follow-up issue asks
+  for the cast's removal and a test of that text); Behat 173 of 173 on both PHP jobs and 163 of 163 on nats-server
+  2.10.29; 34 of 34 examples on each job. The PHP 8.5 job finished in 38 minutes.
+- The leaf node and hub pairs, measured at the review on release binaries (leaf node / hub, two setups each): 2.9.25 /
+  2.11.17 and 2.9.25 / 2.15.3 set the stream up with its entry; 2.9.25 / 2.10.29 and 2.9.25 / 2.9.25 are refused before
+  the write, saying that no API level was reported; leaf nodes of 2.10.29, 2.11.17 and 2.15.3 in front of 2.9.25 fail
+  after the create, and 2.11.17 / 2.9.25 after the update of a stream that existed; a user who may not publish to
+  `$JS.hub.API.INFO` is refused with the client's reason. A leaf node of 2.9.25 got one `$JS.hub.API.INFO` request per
+  connection, and a leaf node of 2.10 or later none.
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.16.0]` without a conflict marker. Their README bullets go into a new "Upgrading
+  from 5.16.0" section, and their lines that say "up to 5.15.0" about a behaviour they change say 5.16.0.
