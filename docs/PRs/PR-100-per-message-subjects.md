@@ -3,9 +3,9 @@
 - **Author:** [Brajk19](https://github.com/ideaconnect/symfony-nats-messenger/pull/100) (Adrian Brajković)
 - **Branch:** `dynamic-subjects` (contributor fork) → `ideaconnect:main`
 - **PR:** https://github.com/ideaconnect/symfony-nats-messenger/pull/100
-- **Status:** Open. The review opened #110, #111 and #112, which the contributor answered on the branch
-  (`ece1b53`, `b99bf0d`, `75c27e0`). A maintainer round on the same branch then merged `main` (`752772e`) and added
-  the commits listed below; the contributor's commits stay as they are.
+- **Status:** released in 5.15.0. The review opened #110, #111 and #112, which the contributor answered on the
+  branch (`ece1b53`, `b99bf0d`, `75c27e0`). Maintainer rounds on the same branch then merged `main`, the last time
+  at `2543ae7` (after 5.14.0), and added the commits listed below; the contributor's commits stay as they are.
 
 ## What the PR Proposed
 
