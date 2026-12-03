@@ -2868,6 +2868,14 @@ $bus->dispatch(new Envelope(new OrderUpdated($orderId), [
   consumers" below). A transport uses the stamp only for a subject its
   consumer reads, the topic or one a pattern matches, and publishes any other stamped message to its topic, so a
   message routed to several transports reaches each of them once.
+- **NATS before 2.10 has no `filter_subjects`**: it ignores the field and leaves the consumer reading the whole
+  stream. `messenger:setup-transports`, and with `auto_setup` the first send or get, fail there with `The
+  'additional_subjects' option requires NATS Server >= 2.10, ...` before the setup changes the stream or the
+  consumer. The check reads the release of the server the transport is connected to, as the one for
+  `stream_metadata` does. On a leaf node with `jetstream_domain` that is the leaf node's release, not the one of the
+  hub that holds the stream and the consumer: a leaf node before 2.10 is refused in front of a newer hub, and a hub
+  before 2.10 behind a newer leaf node is not refused by this check. The JetStream API level that
+  `scheduled_messages` asks for cannot tell the two apart, as neither 2.9 nor 2.10 reports one.
 - **The stamp checks its subject.** A subject a message cannot be published to, one that is empty, contains
   whitespace or an empty token, or has a `*` or `>` in a token, is refused with an `InvalidArgumentException` when
   the stamp is made, at dispatch, instead of breaking the connection's protocol frame later.
