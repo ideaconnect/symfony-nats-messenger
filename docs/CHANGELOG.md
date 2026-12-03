@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   interactive terminal; `messenger:failed:show`, `messenger:failed:remove` and a retry by id refuse it), and a stream
   with limits retention. The "Rejected Alternatives" entry of `docs/PRs/PR-113-symfony-retry-via.md` points to it
   (#128).
+- **The lists of feature files name `nats_retry_via_consumer_info.feature` and `nats_inbox_prefix.feature`** (#186):
+  the feature file 5.11.1 added for #127 is now in `STRUCTURE.md`'s list of feature files and in the table of
+  `tests/functional/README.md`, and the one 5.12.0 added for #195 is in `STRUCTURE.md`'s list as well.
 
 ## [5.15.0] - 2026-12-03
 
