@@ -57,6 +57,11 @@
 | `3867aba` | `examples/per-message-subjects.php`, the example the rule on retry paths asks for, and its rows in the README, `examples/README.md`, `docs/TESTS.md`, `STRUCTURE.md` and the changelog |
 | `8c12887` | The README's unit-test count after the merge, 1783, and the rows of this round above |
 | `90a9291` | Merge of `main` (`6b715bd`: #181, then #169). One conflict, the list of examples in `STRUCTURE.md`: `main`'s line, then `per-message-subjects`. #179 made the lists of feature files in `STRUCTURE.md` and `tests/functional/README.md` complete, so both gain `nats_subjects.feature`; #124 took the numbers out of `infection.json5`'s comment, so "Left Open" no longer lists them |
+| `5c3eb32` | The rows of `8c12887` and `90a9291` above |
+| `5745d23` | Merge of `main` (`2543ae7`: 5.11.1, 5.12.0 to 5.12.2, 5.13.0, 5.14.0, then #205). Ten conflicts, each two features added at one place, both kept, `main`'s first: `ADDITIONAL_SUBJECTS` beside `STREAM_METADATA`, `FILTER_SUBJECTS_SINCE` beside `METADATA_SINCE`, both options' accessors, defaults, normalizers and checks, `describeUnsupportedFeature()`'s docblock naming the three features; `main`'s sentences in `AGENTS.md`, `CLAUDE.md` and `docs/PROJECT_MEMORY.md`, then the branch's; both sides' names in `STRUCTURE.md`'s lists; the changelog, `main`'s file with the branch's items under `[Unreleased]`; the README's requirements line naming both options for 2.10. Outside the conflicts, `SubjectRoutingTest`'s five tests with `scheduled_messages` answer the JetStream API level that #193 reads, 4, or 1 for the refusal on NATS 2.11 |
+| `2e5fcdc` | 5.14.0 in place of 5.11.0 where a line means the last release without per-message subjects; the README's two items move from "Upgrading from 5.11.0" to a new "Upgrading from 5.14.0" with their two tests |
+| `54c83f2` | "Per-Message Subjects": the refusal before NATS 2.10 reads the connected server's release, the leaf node's on a leaf node with `jetstream_domain` |
+| `8dcb8bf` | The README's unit-test count after the merge, 1956 |
 
 ## What Was Measured
 
