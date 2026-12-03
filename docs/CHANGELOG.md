@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **JetStream answers are read through the client's typed readers** (internal, no behavior change): the
+  consumer's max_deliver, filters, replay policy and description and the stream's retention, replicas and
+  cluster (#129).
+
 ## [5.15.0] - 2026-12-03
 
 A **minor** release with per-message subjects (#100, by Adrian Brajković): a `NatsSubjectStamp` publishes one
