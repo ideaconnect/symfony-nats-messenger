@@ -16,8 +16,8 @@ order. With the option, `setup()` needs NATS 2.10 or later, and the option is ro
 messages (README, "Upgrading from 5.14.0"). Without the option, one change shows on an existing deployment: `setup()`
 keeps the filters of a durable consumer that exists, so a topic renamed in the DSN is added beside the old one on
 NATS 2.10 and later instead of replacing it. Messages without a stamp keep their `Nats-Msg-Id`. The review's issues
-#110, #111 and #112 are answered on the branch. Tests: the two `connectIfNeeded()` calls in front of the
-`scheduled_messages` check have tests again (#203).
+#110, #111 and #112 are answered on the branch. Tests and CI: the two `connectIfNeeded()` calls in front of the
+`scheduled_messages` check have tests again (#203), and CI's time caps are raised (#178).
 
 ### Added
 
@@ -70,6 +70,9 @@ NATS 2.10 and later instead of replacing it. Messages without a stamp keep their
   (`PermissionViolationException`) instead, so the server's version decides, and that version is available only once
   the transport has connected: each test fails again with its own connect deleted. `composer test` green (1860 tests,
   5435 assertions).
+- **CI's time caps are raised** (#178): the `test` job may run 50 minutes instead of 40, and the Behat step and the
+  oldest-NATS job 30 instead of 25. Since 2026-11-30 the PHP 8.5 leg ran into its 40-minute cap in 10 of 26 runs,
+  and every green oldest-NATS run ended within 5 minutes of its cap.
 - **The tests of per-message subjects close the gaps the mutation run showed:** the first `setup()` of a transport
   that has not connected refuses `additional_subjects` on NATS 2.9, a server that reports no release is let
   through, the `scheduled_messages` refusal keeps its own message next to `additional_subjects`, the builder
