@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   consumer's max_deliver, filters, replay policy and description and the stream's retention, replicas and
   cluster (#129).
 
+### Testing & CI
+
+- **The `leaf-node.php` example no longer fails now and then (#182).** It read the queue depth right after the plain ACKs,
+  which nothing waits for. It now waits for the count to reach 0, and a lost ACK still fails it.
+
 ### Documentation
 
 - **README, "Keeping a message Symfony gives up on"**: a new part of "Retry Handler Behavior" on the two setups that

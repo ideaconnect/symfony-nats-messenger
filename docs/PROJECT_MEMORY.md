@@ -404,6 +404,9 @@ for longer than a short budget: `ReconnectModeTest` failed that way at load 7 an
 
 Two findings from the examples, measured on NATS 2.10.29. A plain ACK is not applied when `ack()` returns: the count read right
 after it still included the message in 102 of 400 tries in a tight loop, for at most 3 ms, and in none of 400 with `ack_sync`.
+Through a leaf node with `jetstream_domain`, the count still included the message in 18, 22 and 10 of 2000 tries (2.10.29,
+2.12.15, 2.15.3) against 0, 1 and 1 on the hub directly, each for under 1 ms (loopback, release binaries, #182), and
+`leaf-node.php` waits for that reason.
 After a server rejoins a cluster and answers JetStream requests, creating a stream with three replicas can still fail for a
 moment with `no suitable peers for placement, peer offline`, while the meta leader's `/jsz` shows every peer online and
 current, so `waitForClusterServer()` tries a real placement. That was not seen on 2.15.
