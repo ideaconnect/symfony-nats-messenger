@@ -873,18 +873,20 @@ These are posted recommendations; the tests and proposed issue-summary edits are
 - **5.15.0, a minor release,** ships per-message subjects (#100, by Adrian Brajković): `NatsSubjectStamp`, the
   `additional_subjects` option (the stream's subjects and the one consumer's `filter_subjects`, refused before NATS
   2.10 by the connected server's release), `NatsReceivedSubjectStamp` for Symfony's retry, `Nats-Msg-Id` naming the
-  delivered subject, and `setup()` keeping the filters of an existing consumer for every transport; and the test fix
-  of #203. The review's issues #110, #111 and #112 were answered on the contributor's branch. The team's merges of
-  `main` into that branch waited for the automation's rule on workflow files, which since 2026-12-03 lets a merge of
-  the base through when the pushed head's workflow files are exactly the base's; the last merge is `5745d23` (`main`
-  at `2543ae7`). The changelog cut is on the branch of #100, and the tag is on its merge commit.
+  delivered subject, and `setup()` keeping the filters of an existing consumer for every transport; the test fix
+  (#203); and CI's time caps, raised by #178. The review's issues #110, #111 and #112 were answered on the
+  contributor's branch. The team's merges of `main` into that branch waited for the automation's rule on workflow
+  files, which since 2026-12-03 lets a merge of the base through when the pushed head's workflow files are exactly the
+  base's; the last merges are `5745d23` (`main` at `2543ae7`) and, after the cut, the one of `main` at `d8f736a`
+  (#178). The changelog cut is on the branch of #100, and the tag is on its merge commit.
 - Its checks, on PR #100's CI (run 47033401387, head 61a51af; the cut adds only docs): PHPStan clean; 1956 tests on
   PHP 8.5 with client 2.42.1 and Symfony Messenger 8.2.0, also stopped at random moments, and 1955, 8 of them skipped,
   on PHP 8.2 with the lowest releases (client 2.39.1, Messenger 7.4.0); coverage 99.84 % (1891/1894); Infection killed
   2331 of 2361 mutants, the same 30 survivors as `main`'s push run of 2543ae7 (none on a line #100 adds); Behat 173 of
   173 on PHP 8.2 and 163 of 163 on nats-server 2.10.29; 34 of 34 examples on both. The PHP 8.5 job stopped at its
-  40-minute cap inside Behat (#178), in `nats_term.feature`, after `nats_subjects.feature` had passed and with nothing
-  failed.
+  40-minute cap inside Behat, in `nats_term.feature`, after `nats_subjects.feature` had passed and with nothing
+  failed; #178 then raised that cap to 50 minutes, and `main` with that change was merged into the branch before the
+  release.
 - `additional_subjects` decides by the connected server's version, as `stream_metadata` does: on a leaf node under
   `jetstream_domain` that is the leaf node's release. #204 changes that for `stream_metadata`; the same change for
   this check is an issue of its own once both are merged.
