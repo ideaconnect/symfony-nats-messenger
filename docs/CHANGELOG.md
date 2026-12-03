@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   consumer's max_deliver, filters, replay policy and description and the stream's retention, replicas and
   cluster (#129).
 
+### Fixed
+
+- **`stream_metadata` on a leaf node under `jetstream_domain` follows the hub's JetStream where it can (#204).** On a
+  connected server before 2.10, `setup()` now asks for the JetStream API level of the JetStream it uses before it
+  refuses the option, and goes on at level 1 or more (NATS 2.11 or later): a leaf node of 2.9 in front of a newer hub
+  was refused. The level is read once per connection, shared with `scheduled_messages`, and a refusal says what the
+  read gave. After the create or the update, `setup()` now fails when the stream it gets back lacks an entry the option
+  sets: a hub before 2.10 behind a leaf node of 2.10 or later dropped them, and the setup succeeded. A leaf node of 2.9
+  in front of a hub of 2.10 is still refused, as neither reports a level.
+
 ### Testing & CI
 
 - **The `leaf-node.php` example no longer fails now and then (#182).** It read the queue depth right after the plain ACKs,

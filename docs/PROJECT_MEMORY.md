@@ -862,7 +862,13 @@ These are posted recommendations; the tests and proposed issue-summary edits are
   157 of 157 on nats-server 2.10.29; 33 of 33 examples on each job. The PHP 8.5 job finished in 36 minutes.
 - `stream_metadata` decides by the connected server's version, as `scheduled_messages` did up to 5.12.2: the API level
   cannot tell 2.9 from 2.10, which both report none. On a leaf node under `jetstream_domain` that is the leaf node's
-  release (#204).
+  release (#204). Since #204 (after 5.15.0): a connected server before 2.10 is refused only after the JetStream API
+  level was read and is not 1 or more (a hub of 2.11 or later lets a leaf node of 2.9 through), one read per
+  connection shared with `scheduled_messages` (`jetStreamApiLevel()`); a hub before 2.10 behind a newer leaf node
+  fails the setup after the write, by the `metadata` of the returned stream (`assertTheStreamKeptItsMetadata()`). A
+  leaf node of 2.9 in front of a hub of 2.10 is still refused. Measured on release binaries (leaf node / hub, level
+  read through the leaf node): 2.9.25 / 2.11.17 level 1, 2.9.25 / 2.15.3 level 5, 2.9.25 / 2.10.29 none; leaf nodes of
+  2.10.29, 2.11.17 and 2.15.3 in front of a 2.9.25 hub get no `metadata` in the reply of the create.
 - Running the unit suite in a container as root fails one data set of `CredsFileOptionTest` (an unreadable file is
   accepted: root reads it); run it as the user (`podman run --userns=keep-id`). No user here is in the `docker` group,
   so Behat and the examples are CI's unless the fixtures run under podman.
@@ -890,9 +896,10 @@ These are posted recommendations; the tests and proposed issue-summary edits are
   40-minute cap inside Behat, in `nats_term.feature`, after `nats_subjects.feature` had passed and with nothing
   failed; #178 then raised that cap to 50 minutes, and `main` with that change was merged into the branch before the
   release.
-- `additional_subjects` decides by the connected server's version, as `stream_metadata` does: on a leaf node under
-  `jetstream_domain` that is the leaf node's release. #204 changes that for `stream_metadata`; the same change for
-  this check is an issue of its own once both are merged.
+- `additional_subjects` decides by the connected server's version, as `stream_metadata` did up to 5.15.0: on a leaf
+  node under `jetstream_domain` that is the leaf node's release. #204 changed that for `stream_metadata` (the level
+  before a refusal, the check after the write); the same change for this check is an issue of its own once both are
+  merged.
 - Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
   git did not move its entries into `[5.15.0]` without a conflict marker. Their README bullets go into a new "Upgrading
   from 5.15.0" section, and their lines that say "up to 5.14.0" about a behaviour they change say 5.15.0.
