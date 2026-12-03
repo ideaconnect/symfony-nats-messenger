@@ -2875,7 +2875,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
         $dropped = [];
         foreach ($wanted as $name => $value) {
             if (($kept[$name] ?? null) !== $value) {
-                $dropped[] = (string) $name;
+                $dropped[] = $name;
             }
         }
 
