@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Testing & CI
+
+- A unit test for the generic fallback text `describeUnsupportedFeature()` uses for a `metadata` refusal the
+  transport did not decide itself, which no supported client release reaches today; and a cast
+  (`assertTheStreamKeptItsMetadata()`) that no test could detect, since `implode()` turns an integer array key
+  into the same string either way (#211).
+
 ## [5.16.0] - 2026-12-03
 
 A **minor** release with one fix that changes when `setup()` refuses `stream_metadata` and what it asks of the server

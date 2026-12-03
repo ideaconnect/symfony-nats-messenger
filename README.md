@@ -421,7 +421,7 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   the level read gave (`... which would drop it, and the JetStream of this account reports no API level ...`); a log
   alert that matches its first words, `The 'stream_metadata' option requires NATS Server >= 2.10`, still matches.
 
-> **Tested by:** `testSetupGoesOnWithStreamMetadataWhenTheJetStreamReportsALevelThoughTheConnectedServerIsOlder`, `testSetupRefusesStreamMetadataOnAServerWithoutIt`, `testSetupRefusesStreamMetadataOnAnOlderServerWhenTheLevelCannotBeRead`, `testStreamMetadataAndScheduledMessagesReadTheApiLevelOncePerConnection`, `testARefusedReadOfTheLevelIsSharedByStreamMetadataAndScheduledMessages`, `testSetupGoesOnWhenTheServerMayHoldStreamMetadataOrNoneIsSet`, `testSetupFailsWhenTheWrittenStreamLacksTheEntriesStreamMetadataSets`, `testSetupGoesOnWhenTheWrittenStreamHasTheEntriesStreamMetadataSets`.
+> **Tested by:** `testSetupGoesOnWithStreamMetadataWhenTheJetStreamReportsALevelThoughTheConnectedServerIsOlder`, `testSetupRefusesStreamMetadataOnAServerWithoutIt`, `testSetupRefusesStreamMetadataOnAnOlderServerWhenTheLevelCannotBeRead`, `testStreamMetadataAndScheduledMessagesReadTheApiLevelOncePerConnection`, `testARefusedReadOfTheLevelIsSharedByStreamMetadataAndScheduledMessages`, `testSetupGoesOnWhenTheServerMayHoldStreamMetadataOrNoneIsSet`, `testSetupFailsWhenTheWrittenStreamLacksTheEntriesStreamMetadataSets`, `testSetupGoesOnWhenTheWrittenStreamHasTheEntriesStreamMetadataSets`, `testSetupDescribesAStreamMetadataRefusalItDidNotMake`.
 
 ### Logging
 
