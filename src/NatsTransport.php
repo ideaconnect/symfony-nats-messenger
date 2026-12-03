@@ -22,6 +22,7 @@ use IDCT\NATS\JetStream\Enum\AckPolicy;
 use IDCT\NATS\JetStream\Enum\DeliverPolicy;
 use IDCT\NATS\JetStream\Enum\NoRespondersCause;
 use IDCT\NATS\JetStream\Enum\ReplayPolicy;
+use IDCT\NATS\JetStream\Enum\RetentionPolicy;
 use IDCT\NATS\JetStream\JetStreamContext;
 use IDCT\NATS\JetStream\Models\ConsumerInfo;
 use IDCT\NATS\JetStream\Models\JsMessageMetadata;
@@ -33,6 +34,8 @@ use IDCT\NatsMessenger\Options\RetryHandler;
 use IDCT\NatsMessenger\Options\RetryVia;
 use IDCT\NatsMessenger\Serializer\IgbinarySerializer;
 use IDCT\NatsMessenger\Stamp\DeduplicationIdStamp;
+use IDCT\NatsMessenger\Stamp\NatsReceivedSubjectStamp;
+use IDCT\NatsMessenger\Stamp\NatsSubjectStamp;
 use IDCT\NatsMessenger\Stamp\ReceivedInNatsModeStamp;
 use IDCT\NatsMessenger\Stamp\UnrecoverableFailureStamp;
 use LogicException;
@@ -94,7 +97,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     /** Lazily initialized JetStream context; null until {@see connectIfNeeded()} runs. */
     protected ?JetStreamContext $jetStream = null;
 
-    /** JetStream subject name that messages are published to and consumed from. */
+    /** JetStream subject messages are published to unless a {@see NatsSubjectStamp} names another */
     protected string $topic;
 
     /** JetStream stream name that backs the transport subject. */
@@ -161,8 +164,20 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      */
     private const MAX_NAK_DELAY_MS = 9_223_372_036_854;
 
+    /**
+     * The first JetStream API level (ADR-44) with message schedules, the one NATS 2.12.0 reports, which
+     * scheduled_messages needs ({@see schedulesUnsupportedByTheServer()}).
+     */
+    private const SCHEDULES_API_LEVEL = 2;
+
     /** The first NATS server release with message schedules, which scheduled_messages needs. */
     private const SCHEDULES_SINCE = '2.12';
+
+    /** The first NATS server release whose streams have a `metadata` map; an earlier one drops the field. */
+    private const METADATA_SINCE = '2.10';
+
+    /** The first NATS server release with a consumer's `filter_subjects`, which additional_subjects needs. */
+    private const FILTER_SUBJECTS_SINCE = '2.10';
 
     /**
      * The delivery token (reply subject) of each received message whose retry copy {@see send()} left out, in nats
@@ -207,6 +222,27 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     private bool $consumerUnreadableOnThisConnection = false;
 
     /**
+     * The JetStream API level (ADR-44) the account info reported on the current connection, null for a server before
+     * 2.11, which reports none; false while it was not read on this connection ({@see schedulesUnsupportedByTheServer()}).
+     */
+    private int|false|null $apiLevelOnThisConnection = false;
+
+    /**
+     * Why the server refused to tell the JetStream API level on the current connection, which is then not asked again
+     * until the connection is replaced or closed ({@see schedulesUnsupportedByTheServer()}); null while it did not.
+     */
+    private ?string $apiLevelRefusedOnThisConnection = null;
+
+    /**
+     * What decided each refusal of scheduled_messages that {@see schedulesUnsupportedByTheServer()} made, for
+     * {@see describeUnsupportedFeature()}: the client's own refusal of the stream setting is not among them. Weak, so a
+     * refusal nobody holds any more leaves nothing behind.
+     *
+     * @var \WeakMap<UnsupportedFeatureException, string>
+     */
+    private \WeakMap $whatRefusedSchedules;
+
+    /**
      * Whether the stream was found to keep the delayed messages scheduled_messages publishes, or could not be checked
      * ({@see assertTheStreamKeepsDelayedMessages()}): then neither setup() nor a pull checks it again.
      */
@@ -237,6 +273,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     public function __construct(#[\SensitiveParameter] string $dsn, #[\SensitiveParameter] array $options, ?SerializerInterface $serializer = null, ?LoggerInterface $logger = null, ?ContainerInterface $nonceSigners = null)
     {
         $this->logger = $logger;
+        $this->whatRefusedSchedules = new \WeakMap();
 
         if ($serializer !== null) {
             $this->serializer = $serializer;
@@ -313,14 +350,15 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * Sends a messenger envelope to JetStream.
      *
      * Assigns a UUID v4 transport message ID, serializes the envelope, and publishes
-     * the payload (with any envelope headers) to the configured subject via
-     * {@see JetStreamContext::publish()}, which validates the JetStream publish
-     * acknowledgement and fails closed on an error or malformed response.
+     * the payload (with any envelope headers) via {@see JetStreamContext::publish()},
+     * which validates the JetStream publish acknowledgement and fails closed on an
+     * error or malformed response. The subject is the topic, or the one
+     * {@see resolvePublishSubject()} picks from the envelope's stamps.
      *
      * When scheduled messages are enabled and the envelope carries a {@see DelayStamp},
-     * the message is published to a unique delayed subject with NATS schedule headers,
-     * causing JetStream to hold it until the scheduled time before delivering it to
-     * the original topic.
+     * the message is published to a unique delayed subject under the topic with NATS
+     * schedule headers, causing JetStream to hold it until the scheduled time before
+     * delivering it to the resolved subject.
      *
      * With retry_handler=nats, the copy Symfony's retry sends of a message this transport received is not
      * published ({@see isRetryNatsRedeliversItself()}): the delivery it belongs to is remembered instead, so that
@@ -385,7 +423,8 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
 
         $payload = TypeCoercion::stringValue($encodedMessage['body']);
         $headers = is_array($encodedMessage['headers'] ?? null) ? $encodedMessage['headers'] : [];
-        $topic = $this->topic;
+        $targetSubject = $this->resolvePublishSubject($envelope);
+        $publishSubject = $targetSubject;
 
         $delayMs = $envelope->last(DelayStamp::class)?->getDelay();
         if ($delayMs > 0 && !$this->configuration->isScheduledMessagesEnabled()) {
@@ -393,11 +432,11 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
         }
 
         if ($delayMs > 0 && $this->configuration->isScheduledMessagesEnabled()) {
-            // The server's version is known once connected, and an older server would store the message for good.
+            // A JetStream without message schedules would store the message for good.
             $this->connectIfNeeded();
             $unsupported = $this->schedulesUnsupportedByTheServer();
             if ($unsupported !== null) {
-                throw new TransportException($this->describeUnsupportedFeature($unsupported) . ' The delayed message was not sent: this server would store it and never deliver it.', 0, $unsupported);
+                throw new TransportException($this->describeUnsupportedFeature($unsupported) . ' The delayed message was not sent: a JetStream without message schedules would store it and never deliver it.', 0, $unsupported);
             }
 
             $deliverAt = $this->deliveryTime($delayMs);
@@ -409,8 +448,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
                 $deliverAt = $deliverAt->modify('+1 second');
             }
             $headers['Nats-Schedule'] = Schedule::at($deliverAt);
-            $headers['Nats-Schedule-Target'] = $this->topic;
-            $topic = $this->topic . '.delayed.' . $uuid;
+            $headers['Nats-Schedule-Target'] = $targetSubject;
+            // Under the topic whatever the target, so the stream needs only the one delayed pattern and the
+            // consumer, which never reads it, takes the message once it is delivered to its target.
+            $publishSubject = $this->topic . '.delayed.' . $uuid;
         }
 
         $normalizedHeaders = [];
@@ -422,9 +463,9 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
         // messages. JetStreamContext::publish() retries transient 503 "no responders" and parses
         // the PubAck, throwing JetStreamException on an empty/malformed reply or a reported error -
         // so the publish fails closed instead of silently accepting an invalid acknowledgement.
-        $messageId = $deduplicationStamp === null ? null : $this->natsMessageId($deduplicationStamp, $envelope);
+        $messageId = $deduplicationStamp === null ? null : $this->natsMessageId($deduplicationStamp, $envelope, $targetSubject);
         try {
-            $this->awaitOnConnection(fn (): Future => $this->jetStream()->publish($topic, $payload, $normalizedHeaders, msgId: $messageId));
+            $this->awaitOnConnection(fn (): Future => $this->jetStream()->publish($publishSubject, $payload, $normalizedHeaders, msgId: $messageId));
         } catch (JetStreamException $reply) {
             if (!$this->reprovisionedForThePublishAfterReconnect($reply)) {
                 throw $reply;
@@ -433,7 +474,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             // The same frame once more: the same subject (the scheduled one of a delayed message), payload, headers
             // and Nats-Msg-Id. A second pass through send() would mint another id and, for a delayed message,
             // another schedule.
-            $this->awaitOnConnection(fn (): Future => $this->jetStream()->publish($topic, $payload, $normalizedHeaders, msgId: $messageId));
+            $this->awaitOnConnection(fn (): Future => $this->jetStream()->publish($publishSubject, $payload, $normalizedHeaders, msgId: $messageId));
         }
 
         return $envelope;
@@ -528,26 +569,36 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     /**
      * The Nats-Msg-Id JetStream deduplicates a publish by.
      *
-     * The envelope's deduplication id, then this transport's subject, then Symfony's retry count, and on the
-     * copy for a failure transport, which Symfony sends with a retry count of 0, a marker with the transport
-     * the message failed on. JetStream deduplicates per stream, whatever the subject, and Symfony hands each
-     * transport a message is routed to the envelope the one before returned, stamp included: the subject keeps
-     * apart the copies of transports that share a stream, the retry count keeps each retry a message of its
-     * own, and the marker keeps the failure copies apart from the original and from each other. A copy sent
-     * again, such as the retry of a message NATS redelivered because the worker stopped after a retry send
-     * that timed out, gets the same id as before and is dropped.
+     * The envelope's deduplication id, then the subject the message is delivered to, then Symfony's retry count,
+     * and on the copy for a failure transport, which Symfony sends with a retry count of 0, a marker with the
+     * transport the message failed on. JetStream deduplicates per stream, whatever the subject, and Symfony hands
+     * each transport a message is routed to the envelope the one before returned, stamp included: the subject
+     * keeps apart the copies of transports that share a stream and the copies one transport publishes to
+     * different stamped subjects, the retry count keeps each retry a message of its own, and the marker keeps the
+     * failure copies apart from the original and from each other. The subject is the one the message is
+     * delivered to, the schedule's target for a delayed message, not the `{topic}.delayed.{uuid}` it waits on,
+     * whose fresh uuid would make every id unique. A copy sent again, such as the retry of a message NATS
+     * redelivered because the worker stopped after a retry send that timed out, gets the same id as before and is
+     * dropped, and so does a copy two transports publish to the same stamped subject.
      */
-    private function natsMessageId(DeduplicationIdStamp $stamp, Envelope $envelope): string
+    private function natsMessageId(DeduplicationIdStamp $stamp, Envelope $envelope, string $subject): string
     {
-        $id = sprintf('%s:%s:%d', $stamp->id, $this->topic, RedeliveryStamp::getRetryCountFromEnvelope($envelope));
+        $id = sprintf('%s:%s:%d', $stamp->id, $subject, RedeliveryStamp::getRetryCountFromEnvelope($envelope));
         $failure = $envelope->last(SentToFailureTransportStamp::class);
 
         return $failure === null ? $id : sprintf('%s:failed:%s', $id, $failure->getOriginalReceiverName());
     }
 
+    private function isSymfonyRetry(Envelope $envelope): bool
+    {
+        return $envelope->last(ReceivedStamp::class) !== null
+            && RedeliveryStamp::getRetryCountFromEnvelope($envelope) > 0;
+    }
+
     /**
-     * Whether the envelope is the copy Symfony's retry sends of a message this transport received, while
-     * NATS handles redelivery (retry_handler=nats), or one that a NAK carries instead (retry_via=nak).
+     * Whether the envelope is the copy Symfony's retry sends of a message this transport received
+     * ({@see isSymfonyRetry()}), while NATS handles redelivery (retry_handler=nats), or one that a NAK carries
+     * instead (retry_via=nak).
      *
      * Symfony's retry listener runs for every transport with a retry strategy, and FrameworkBundle gives each
      * one a strategy by default. It re-sends the failed message with a retry count, and the worker then settles
@@ -573,7 +624,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      */
     private function isRetryNatsRedeliversItself(Envelope $envelope): bool
     {
-        if ($envelope->last(ReceivedStamp::class) === null || RedeliveryStamp::getRetryCountFromEnvelope($envelope) <= 0) {
+        if (!$this->isSymfonyRetry($envelope)) {
             return false;
         }
 
@@ -588,6 +639,100 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
         $delivery = $envelope->last(TransportMessageIdStamp::class);
 
         return $delivery !== null && !$this->isTheLastDelivery(TypeCoercion::stringValue($delivery->getId()));
+    }
+
+    private function resolvePublishSubject(Envelope $envelope): string
+    {
+        $stamp = $envelope->last(NatsSubjectStamp::class);
+        if ($stamp !== null && $this->consumerReads($stamp->subject)) {
+            return $stamp->subject;
+        }
+
+        $received = $envelope->last(NatsReceivedSubjectStamp::class);
+        if ($received !== null && $this->isSymfonyRetry($envelope)) {
+            return $received->subject;
+        }
+
+        return $this->topic;
+    }
+
+    /**
+     * The durable consumer's filters: the topic, then `additional_subjects`.
+     *
+     * @return non-empty-list<string>
+     */
+    private function consumerFilterSubjects(): array
+    {
+        return [$this->topic, ...$this->configuration->additionalSubjects()];
+    }
+
+    private function consumerReads(string $subject): bool
+    {
+        return self::matchedByOneOf($this->consumerFilterSubjects(), $subject);
+    }
+
+    /**
+     * Whether one of the filters matches $subject, which may be a filter itself ({@see subjectMatches()}).
+     *
+     * @param array<string> $filters
+     */
+    private static function matchedByOneOf(array $filters, string $subject): bool
+    {
+        foreach ($filters as $filter) {
+            if (self::subjectMatches($filter, $subject)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The filters setup() writes: the configured ones and those the consumer already has, so that a process with
+     * another configuration does not narrow it. A filter that another one covers is left out, as JetStream refuses
+     * overlapping filters.
+     *
+     * A server before NATS 2.10 gets the configured filter alone, the topic, as 5.14.0 sent it: setup() refuses
+     * additional_subjects there, its consumer has one filter at most, and it takes a changed one. The union could
+     * have two entries, in `filter_subjects`, which such a server ignores: on nats-server 2.9.25 client 2.30.1 left
+     * the consumer unfiltered, and client 2.32.0 and later refuse the request before sending it.
+     *
+     * @return list<string>
+     */
+    private function filterSubjectsKeepingThoseOf(?ConsumerInfo $existingConsumer): array
+    {
+        $filters = $this->consumerFilterSubjects();
+        if ($existingConsumer === null || $this->serverVersionBeforeFilterSubjects() !== null) {
+            return $filters;
+        }
+
+        $filters = array_unique([...$filters, ...self::filterSubjectsOf($existingConsumer)]);
+
+        return array_values(array_filter($filters, static function (string $filter) use ($filters): bool {
+            foreach ($filters as $other) {
+                if ($other !== $filter && self::subjectMatches($other, $filter)) {
+                    return false;
+                }
+            }
+
+            return true;
+        }));
+    }
+
+    /**
+     * @return array<string>
+     */
+    private static function filterSubjectsOf(ConsumerInfo $consumerInfo): array
+    {
+        $config = is_array($consumerInfo->raw['config'] ?? null) ? $consumerInfo->raw['config'] : [];
+        $filterSubjects = $config['filter_subjects'] ?? null;
+        if (is_array($filterSubjects) && $filterSubjects !== []) {
+            return array_map(TypeCoercion::stringValue(...), $filterSubjects);
+        }
+
+        $filterSubject = TypeCoercion::stringValue($config['filter_subject'] ?? '');
+
+        return $filterSubject === '' ? [] : [$filterSubject];
     }
 
     /**
@@ -684,11 +829,8 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      */
     private function rememberConsumersMaxDeliver(ConsumerInfo $consumerInfo): void
     {
-        $config = self::configOf($consumerInfo);
-        $maxDeliver = $config['max_deliver'] ?? null;
-
         $this->consumersMaxDeliver = [
-            'value' => is_int($maxDeliver) && $maxDeliver > 0 ? $maxDeliver : null,
+            'value' => $consumerInfo->maxDeliver(),
             'at' => $this->monotonicSeconds(),
         ];
     }
@@ -715,7 +857,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
                 ? 'the value read before (' . self::describeMaxDeliver($known['value']) . ')'
                 : 'the max_deliver option (' . self::describeMaxDeliver($this->configuration->maxDeliver()) . ')',
             $failure instanceof PermissionViolationException
-                ? sprintf(' Let this user ask for consumer info ($JS.API.CONSUMER.INFO.%s.%s).', $this->streamName, $this->configuration->consumer())
+                ? sprintf(' Let this user ask for consumer info (%s).', $failure->getSubject())
                 : ' It is asked again at the next retry.',
         ));
     }
@@ -844,8 +986,9 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * all three) first triggers one re-provisioning attempt and a second pull. A 409 with which the
      * server ended the pull itself, "Server Shutdown" or "Leadership Change", is an empty batch
      * instead, in either mode ({@see pullEndedByTheServer()}). So is a 503 from a server that is going
-     * away, in a graceful stop or lame duck mode, which the client's diagnosis of the 503 tells from a
-     * missing consumer ({@see pullMetAServerGoingAway()}, #106).
+     * away, in a graceful stop or lame duck mode, or from a cluster while the consumer's leader changes,
+     * which the client's diagnosis of the 503 tells from a missing consumer
+     * ({@see pullMetAServerGoingAwayOrALeaderChange()}, #106, #201).
      * With creds_file, a pull the server ended at the expiry of the JWT the connection logged in with
      * (`User Authentication Expired`) is an empty batch too while the file holds a JWT that has not expired, which the
      * next connection logs in with ({@see pullEndedByAnExpiryTheFileRenewed()}).
@@ -932,6 +1075,9 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
 
             // The stamps go on in one with(), which clones the envelope once for every delivery.
             $stamps = [new TransportMessageIdStamp($replyTo)];
+            if ($this->configuration->additionalSubjects() !== []) {
+                $stamps[] = new NatsReceivedSubjectStamp($message->subject);
+            }
             if ($this->configuration->retryHandler() === RetryHandler::NATS) {
                 // Only nats mode reads what AddUnrecoverableFailureStampListener says about a failure of the handlers,
                 // so the listener classifies the deliveries marked so, and leaves other receivers' envelopes alone.
@@ -1261,6 +1407,8 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
         $this->lastUsedAt = null;
         $this->checkBeforeNextUse = false;
         $this->consumerUnreadableOnThisConnection = false;
+        $this->apiLevelOnThisConnection = false;
+        $this->apiLevelRefusedOnThisConnection = null;
 
         // The next operation reconnects lazily, so let auto_setup verify provisioning once more on the
         // reopened connection. Without this the flag would stay latched for the lifetime of the object
@@ -1341,8 +1489,18 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     public function setup(): void
     {
         try {
+            $this->assertServerKnowsFilterSubjects();
+
             $subjects = $this->buildDesiredSubjects();
             $streamConfiguration = $this->buildManagedStreamConfiguration($subjects);
+
+            if ($this->configuration->streamMetadata() !== null || $this->configuration->streamMetadataRemovals() !== []) {
+                $this->connectIfNeeded();
+                $unsupported = $this->metadataUnsupportedByTheServer();
+                if ($unsupported !== null) {
+                    throw $unsupported;
+                }
+            }
 
             if ($this->configuration->isScheduledMessagesEnabled()) {
                 $this->connectIfNeeded();
@@ -1387,9 +1545,19 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
                 $this->warnIfNakDelayHasNoEffect();
             }
 
-            $consumerConfiguration = ConsumerConfiguration::create()
-                ->durable($this->configuration->consumer())
-                ->filterSubject($this->topic)
+            // A setup() that changed stream_replicas reaches the consumer while NATS may still be moving it.
+            $existingConsumer = $this->whileTheClusterSettles($this->getExistingConsumer(...));
+
+            // The filter follows the durable name, as in the request of 5.14.0.
+            $consumerConfiguration = ConsumerConfiguration::create()->durable($this->configuration->consumer());
+            $filterSubjects = $this->filterSubjectsKeepingThoseOf($existingConsumer);
+            if (count($filterSubjects) === 1) {
+                $consumerConfiguration->filterSubject($filterSubjects[0]);
+            } else {
+                $consumerConfiguration->filterSubjects($filterSubjects);
+            }
+
+            $consumerConfiguration
                 ->ackPolicy(AckPolicy::Explicit)
                 ->deliverPolicy(DeliverPolicy::All);
 
@@ -1419,8 +1587,6 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
                 $consumerConfiguration->inactiveThreshold($inactiveThresholdMs);
             }
 
-            // A setup() that changed stream_replicas reaches the consumer while NATS may still be moving it.
-            $existingConsumer = $this->whileTheClusterSettles($this->getExistingConsumer(...));
             $replayPolicy = $this->resolveReplayPolicy($existingConsumer);
             if ($replayPolicy !== null) {
                 $consumerConfiguration->replayPolicy($replayPolicy);
@@ -1546,9 +1712,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * "JetStream pull request ended with status 503". 409 is what a consumer deleted mid-pull reports.
      * A 404 reports a pull that found no messages, but re-provisioning on it as well is harmless when
      * the resources exist, so all three are treated as a sign that the consumer or stream it pulls from
-     * may not be there. A 503 is that sign only from a server that stays: one that is going away sends the
-     * same 503 for a consumer it has already stopped, and that pull is an empty batch
-     * ({@see pullMetAServerGoingAway()}).
+     * may not be there. Not every 503 is that sign: a server that is going away sends the same 503 for a consumer it
+     * has already stopped, and a cluster for a consumer whose leader is changing. The client's diagnosis of the 503
+     * tells them from a missing consumer, and such a pull is an empty batch, with auto_setup without provisioning again
+     * ({@see pullMetAServerGoingAwayOrALeaderChange()}, #106, #201).
      *
      * @return list<NatsMessage>|null
      */
@@ -1562,7 +1729,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             return null;
         }
 
-        if ($this->pullEndedByTheServer($exception) || $this->pullMetAServerGoingAway($exception)) {
+        if ($this->pullEndedByTheServer($exception) || $this->pullMetAServerGoingAwayOrALeaderChange($exception)) {
             return null;
         }
 
@@ -1575,11 +1742,12 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
                 // One re-provisioning attempt and one retry. The retry deliberately accepts a narrower
                 // set of codes than the recovery above: setup() just recreated the consumer, so at this
                 // point a 408 is a normal empty pull and a 404 keeps the historical empty-queue read,
-                // but a repeated 503 or 409 no longer means "missing" - it means pulls are failing on a
-                // consumer that verifiably exists, and flattening that into an empty batch would hide
-                // a real outage behind a worker that forever reports nothing to do. A pull the server
-                // ended itself, or whose 503 came from a server going away, is as empty here as on the first try.
-                if ($retryException->getCode() === 404 || $retryException->getCode() === 408 || $this->pullEndedByTheServer($retryException) || $this->pullMetAServerGoingAway($retryException)) {
+                // but a repeated 409, or a repeated 503 whose question gets a 404, another JetStream error or no
+                // answer twice, propagates: provisioning again did not help, and flattening that into an empty
+                // batch would hide a real outage behind a worker that forever reports nothing to do. A pull the
+                // server ended itself, or whose 503 came from a server going away or from a consumer whose leader
+                // is changing (the question finds the consumer), is as empty here as on the first try.
+                if ($retryException->getCode() === 404 || $retryException->getCode() === 408 || $this->pullEndedByTheServer($retryException) || $this->pullMetAServerGoingAwayOrALeaderChange($retryException)) {
                     return null;
                 }
 
@@ -1629,20 +1797,25 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     }
 
     /**
-     * Whether a pull's 503 came from a server that is going away, rather than from a missing consumer, and arms the
-     * connection check when it may have (#106).
+     * Whether a pull's 503 came from a server that is going away or from a change of the consumer's leader, rather than
+     * from a missing consumer, and arms the connection check when it may have met a server going away (#106, #201).
      *
      * nats-server answers a pull with 503 (no responders) whenever nothing is subscribed to the consumer's pull subject:
      * when the consumer does not exist, and also while a server that is going away has stopped the consumer and not yet
      * closed the connection, on a server released before nats-server 2.14.10 and 2.15.3 (those two close the client
      * connections before they stop JetStream, and give no 503 from a stop). In a graceful stop that moment lasts about
      * 10 ms for each durable consumer on a file stream on NATS 2.15; in lame duck mode it lasts the whole grace period
-     * (10 s by default), since such a server stops JetStream at once and keeps the connections open. The pull alone
-     * cannot tell them apart. The
+     * (10 s by default), since such a server stops JetStream at once and keeps the connections open. In a cluster a
+     * pull gets it too while the consumer's leader changes: for seconds after a crash of the server that led it, on
+     * any release, and for tens of milliseconds after a stop of it on 2.15.3 (measured on loopback, #201). The pull
+     * alone cannot tell them apart. The
      * client's diagnoseNoResponders() (client 2.29) does: it asks for the consumer while it watches the connection. A
      * server that stays answers; one that is going away answers nothing, and closes the connection or announces lame
      * duck mode, which ends the wait without request_timeout, also when the client keeps the question across its
-     * reconnect. A user allowed to pull but not to ask for consumer info gets no answer either: nats-server refuses
+     * reconnect. A question that arrives while the consumer's leader changes goes unanswered on a connection that
+     * stays: a member of the consumer's group that is not its leader drops it once the group has had a leader, and the
+     * next question reaches the new leader. A user allowed to pull but not to ask for consumer info gets no answer
+     * either: nats-server refuses
      * that user's question at once, with a permissions violation, a server going away as well as one that stays, and
      * the client then watches the connection for the rest of the question's budget (request_timeout) all the same. From
      * client 2.30.1 that watch keeps to the budget with `reconnect: true` too: ServerGoingAway once the connection is
@@ -1650,25 +1823,31 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * reconnecting, where 2.30.0 returned only once the reconnect was over and held get() for as long (#131).
      *
      * ServerGoingAway is an empty batch, and the operation after it checks the connection first, as after
-     * `409 Server Shutdown` (a recovery the client runs is left to it). Any answer - the consumer, a 404 or another
-     * JetStream error - comes from a server that stays, and the 503 keeps its reading as a missing consumer: with
-     * auto_setup the consumer is provisioned again and pulled from once more, without it the 503 propagates. So does
-     * NoAnswer, at the end of request_timeout on a connection that stays (a refused question, a server too busy to
-     * answer): reading it as empty would hide a missing consumer behind a worker that never stops polling. The
-     * operation after it checks the connection first, as after any that failed on it.
+     * `409 Server Shutdown` (a recovery the client runs is left to it). NoAnswer, at the end of request_timeout on a
+     * connection that stays, is asked once more, with the same budget. ConsumerFound, the answer to either question,
+     * is an empty batch as well: the consumer exists, and nothing served its pulls for a moment; with auto_setup
+     * nothing is provisioned again. Any other answer - a 404 or another JetStream error - comes from a server that
+     * stays, and the 503 keeps its reading as a missing consumer: with auto_setup the consumer is provisioned again
+     * and pulled from once more, without it the 503 propagates. So does NoAnswer to the question asked again (a
+     * refused question, a server too busy to answer), after twice request_timeout: reading it as empty would hide a
+     * missing consumer behind a worker that never stops polling. The operation after it checks the connection first,
+     * as after any that failed on it.
      */
-    private function pullMetAServerGoingAway(JetStreamException $exception): bool
+    private function pullMetAServerGoingAwayOrALeaderChange(JetStreamException $exception): bool
     {
         if ($exception->getCode() !== 503 || $this->jetStream === null) {
             return false;
         }
 
         $cause = $this->jetStream->diagnoseNoResponders($this->streamName, $this->configuration->consumer())->await();
+        if ($cause === NoRespondersCause::NoAnswer) {
+            $cause = $this->jetStream->diagnoseNoResponders($this->streamName, $this->configuration->consumer())->await();
+        }
         if ($cause === NoRespondersCause::ServerGoingAway || $cause === NoRespondersCause::NoAnswer) {
             $this->checkBeforeNextUse = true;
         }
 
-        return $cause === NoRespondersCause::ServerGoingAway;
+        return $cause === NoRespondersCause::ServerGoingAway || $cause === NoRespondersCause::ConsumerFound;
     }
 
     /**
@@ -1972,6 +2151,8 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
         $this->lastUsedAt = null;
         $this->checkBeforeNextUse = false;
         $this->consumerUnreadableOnThisConnection = false;
+        $this->apiLevelOnThisConnection = false;
+        $this->apiLevelRefusedOnThisConnection = null;
         // As after close(): auto_setup verifies provisioning again on the new connection, where a stream
         // removed during the outage is recreated instead of being trusted from the latched flag.
         $this->autoSetupDone = false;
@@ -2046,6 +2227,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
 
     /**
      * Verifies that the configured durable consumer was created with the expected pull settings.
+     *
+     * JetStream's consumer create is an update when the durable exists, so the reply normally carries what
+     * {@see setup()} just wrote. The filter check is a guard for a server that ignored the request's
+     * `filter_subjects` (NATS before 2.10 does not know the field and creates the consumer unfiltered).
      */
     private function assertConsumerMatchesConfiguration(ConsumerInfo $consumerInfo): void
     {
@@ -2064,8 +2249,19 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             throw new RuntimeException('Consumer deliver policy must be all.');
         }
 
-        if (($config['filter_subject'] ?? null) !== $this->topic) {
-            throw new RuntimeException('Consumer filter subject does not match the configured topic.');
+        $expectedFilters = $this->consumerFilterSubjects();
+        $actualFilters = self::filterSubjectsOf($consumerInfo);
+
+        foreach ($expectedFilters as $expectedFilter) {
+            if (!self::matchedByOneOf($actualFilters, $expectedFilter)) {
+                throw new RuntimeException(count($expectedFilters) === 1
+                    ? 'Consumer filter subject does not match the configured topic.'
+                    : sprintf(
+                        'Consumer filter subjects [%s] do not match the topic and additional_subjects [%s].',
+                        implode(', ', $actualFilters),
+                        implode(', ', $expectedFilters),
+                    ));
+            }
         }
 
         if ($consumerInfo->push) {
@@ -2141,13 +2337,9 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             return $this->configuration->replayPolicy();
         }
 
-        /** @var array<string, mixed> $config */
-        $config = self::configOf($existingConsumer);
-        $currentPolicy = $config['replay_policy'] ?? null;
-
         // A consumer reporting no replay policy is on the server default, so leaving the field out
         // matches it and avoids sending a value an older server might not understand.
-        return $currentPolicy === null ? null : ReplayPolicy::tryFrom(TypeCoercion::stringValue($currentPolicy));
+        return $existingConsumer->replayPolicy();
     }
 
     /**
@@ -2205,8 +2397,8 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             $consumerConfiguration->set('metadata', array_is_list($metadata) ? (object) $metadata : $metadata);
         }
 
-        $description = $config['description'] ?? null;
-        if (is_string($description) && $description !== '') {
+        $description = $existingConsumer->description();
+        if ($description !== null) {
             $consumerConfiguration->description($description);
         }
     }
@@ -2286,16 +2478,14 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             return;
         }
 
-        $config = self::configOf($stream);
-        $cluster = is_array($stream->raw['cluster'] ?? null) ? $stream->raw['cluster'] : [];
-        $retention = is_string($config['retention'] ?? null) ? $config['retention'] : 'limits';
-        $replicas = is_int($config['num_replicas'] ?? null) ? $config['num_replicas'] : 1;
+        $retention = $stream->retention();
+        $replicas = $stream->replicas();
         $version = $this->client->serverInfo()?->version;
 
         $when = match (true) {
-            $retention === 'interest' && isset($cluster['name']) => 'a stream with interest retention on a clustered server',
-            $retention === 'interest' && (!self::serverVersionIsAtLeast($version, '2.12.9') || (self::serverVersionIsAtLeast($version, '2.14.0') && !self::serverVersionIsAtLeast($version, '2.14.1'))) => 'a stream with interest retention, at a restart of the server',
-            $retention === 'workqueue' && $replicas > 1 && !self::serverVersionIsAtLeast($version, '2.12.5') => sprintf('a work-queue stream with %d replicas', $replicas),
+            $retention === RetentionPolicy::Interest && $stream->clusterName() !== null => 'a stream with interest retention on a clustered server',
+            $retention === RetentionPolicy::Interest && (!self::serverVersionIsAtLeast($version, '2.12.9') || (self::serverVersionIsAtLeast($version, '2.14.0') && !self::serverVersionIsAtLeast($version, '2.14.1'))) => 'a stream with interest retention, at a restart of the server',
+            $retention === RetentionPolicy::WorkQueue && $replicas > 1 && !self::serverVersionIsAtLeast($version, '2.12.5') => sprintf('a work-queue stream with %d replicas', $replicas),
             default => null,
         };
         if ($when === null) {
@@ -2374,8 +2564,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
 
         try {
             $stream ??= $this->awaitOnConnection(fn (): Future => $this->jetStream()->getStream($this->streamName));
-            $config = self::configOf($stream);
-            if (($config['retention'] ?? 'limits') !== 'interest') {
+            if ($stream->retention() !== RetentionPolicy::Interest) {
                 $this->delayedMessagesChecked = true;
 
                 return;
@@ -2473,16 +2662,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      */
     private static function consumerFiltersMatch(ConsumerInfo $consumer, string $subject): bool
     {
-        $config = self::configOf($consumer);
-        $filters = [];
-        if (is_string($config['filter_subject'] ?? null) && $config['filter_subject'] !== '') {
-            $filters[] = $config['filter_subject'];
-        }
-        foreach (is_array($config['filter_subjects'] ?? null) ? $config['filter_subjects'] : [] as $filter) {
-            if (is_string($filter) && $filter !== '') {
-                $filters[] = $filter;
-            }
-        }
+        $filters = $consumer->filterSubjects();
 
         if ($filters === []) {
             return true;
@@ -2499,6 +2679,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
 
     /**
      * Whether the NATS subject filter $filter matches $subject: "*" takes one token, a final ">" one or more.
+     * $subject may be a filter itself, which matches when $filter covers it.
      */
     private static function subjectMatches(string $filter, string $subject): bool
     {
@@ -2509,7 +2690,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
                 return count($subjectTokens) > $position;
             }
 
-            if (!isset($subjectTokens[$position]) || ($token !== '*' && $token !== $subjectTokens[$position])) {
+            if (!isset($subjectTokens[$position]) || $subjectTokens[$position] === '>' || ($token !== '*' && $token !== $subjectTokens[$position])) {
                 return false;
             }
         }
@@ -2518,45 +2699,166 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     }
 
     /**
-     * The reason the connected server cannot schedule messages, or null when it can.
+     * The reason the JetStream of this account cannot schedule messages, or null when it can.
      *
      * NATS before 2.12 has no message schedules, and says nothing about it: it ignores the stream's
      * allow_msg_schedules setting, so setup() succeeded there, and it stores a message published with the
      * Nats-Schedule headers on its delayed subject and never delivers it (measured on nats-server 2.9.25, 2.10.29
      * and 2.11.17). The client reports a feature as unsupported only when the server rejects the setting, which
-     * those servers do not, so the transport reads the version the server gave when the connection opened. A
-     * server that gave none, or one this cannot read, is let through, for the server to decide.
+     * those servers do not, so the transport asks the JetStream it uses: the JetStream API level (ADR-44) of the
+     * account info, read through the transport's own context, so under jetstream_domain or jetstream_api_prefix.
+     * NATS 2.12.0 reports level 2, 2.11 level 1, and a server before 2.11 none.
+     *
+     * Up to 5.12.2 the version the connected server gave when the connection opened decided. On a leaf node that is
+     * the leaf node's release, not the one of the hub whose JetStream holds the stream: a leaf node before 2.12 in
+     * front of a newer hub was refused, and a newer leaf node in front of a hub before 2.12 let a setup through that
+     * then failed on the hub's reply, after it had written the stream without schedules, whose delayed messages
+     * were stored and never delivered. In a cluster the meta leader answers the account info, with its own level.
+     *
+     * The level is read once per connection. When it cannot be read, that version decides, as up to 5.12.2, and a
+     * server that gave none, or one this cannot read, is let through, for the server to decide. As for the consumer
+     * read of {@see consumersMaxDeliver()}, only a refusal stops the asking on the connection, as the permission is the
+     * user's: a JetStream error, a read that fails on the connection, and one that gets no answer within
+     * request_timeout leave the decision to the version for this call only, and the next one asks again. Any other
+     * exception propagates.
      */
     private function schedulesUnsupportedByTheServer(): ?UnsupportedFeatureException
     {
         $version = $this->client->serverInfo()?->version;
+        $level = $this->apiLevelOnThisConnection;
+        $unreadable = $this->apiLevelRefusedOnThisConnection;
+        if ($level === false && $unreadable === null) {
+            try {
+                $level = $this->awaitOnConnection(fn (): Future => $this->jetStream()->accountInfo())->apiLevel;
+                $this->apiLevelOnThisConnection = $level;
+            } catch (PermissionViolationException $refused) {
+                $unreadable = $refused->getMessage();
+                $this->apiLevelRefusedOnThisConnection = $unreadable;
+            } catch (JetStreamException|ConnectionException|TimeoutException $unanswered) {
+                $unreadable = $unanswered->getMessage();
+            }
+        }
+
+        if ($level !== false) {
+            if ($level !== null && $level >= self::SCHEDULES_API_LEVEL) {
+                return null;
+            }
+
+            return $this->refusalOfSchedules(
+                $version,
+                $level === null ? 'the JetStream of this account reports no API level' : sprintf('the JetStream of this account reports API level %d', $level),
+                sprintf('message schedules need API level %d', self::SCHEDULES_API_LEVEL),
+            );
+        }
+
         // A version the transport cannot read is let through: the server's own refusal of the option still stands.
         $release = self::serverRelease($version);
         if ($version === null || $release === null || version_compare($release, self::SCHEDULES_SINCE, '>=')) {
             return null;
         }
 
-        return new UnsupportedFeatureException(
-            'allow_msg_schedules',
-            self::SCHEDULES_SINCE,
+        return $this->refusalOfSchedules(
             $version,
-            sprintf('Message schedules require NATS server %s+, but the connected server reports %s.', self::SCHEDULES_SINCE, $version),
+            sprintf('the connected server reports %s', $version),
+            sprintf('the JetStream API level could not be read (%s)', rtrim((string) $unreadable, '.')),
         );
+    }
+
+    /**
+     * The reason the connected server cannot hold stream metadata, or null when it can.
+     *
+     * NATS before 2.10 has no `metadata` on a stream, and says nothing about it: it drops the field, so setup()
+     * would succeed there and leave a stream without the entries stream_metadata names (measured on nats-server
+     * 2.9.25). The transport reads the version the server gave when the connection opened, as it did for message
+     * schedules up to 5.12.2, and lets a version it cannot read through. The JetStream API level that
+     * {@see schedulesUnsupportedByTheServer()} asks for cannot decide here: NATS 2.9 and 2.10 both report none. So on
+     * a leaf node under jetstream_domain the leaf node's release decides, not the release of the hub that holds the
+     * stream.
+     */
+    private function metadataUnsupportedByTheServer(): ?UnsupportedFeatureException
+    {
+        $version = $this->client->serverInfo()?->version;
+        $release = self::serverRelease($version);
+        if ($version === null || $release === null || version_compare($release, self::METADATA_SINCE, '>=')) {
+            return null;
+        }
+
+        return new UnsupportedFeatureException(
+            'metadata',
+            self::METADATA_SINCE,
+            $version,
+            sprintf('Stream metadata requires NATS server %s+, but the connected server reports %s.', self::METADATA_SINCE, $version),
+        );
+    }
+
+    /**
+     * NATS before 2.10 ignores `filter_subjects` and leaves the consumer unfiltered, so additional_subjects is
+     * refused there before setup() changes anything. The version is the one the server gave when the connection
+     * opened, so the transport connects first: `messenger:setup-transports` calls setup() on a transport that has
+     * not connected yet.
+     */
+    private function assertServerKnowsFilterSubjects(): void
+    {
+        if ($this->configuration->additionalSubjects() === []) {
+            return;
+        }
+
+        $this->jetStream();
+        $version = $this->serverVersionBeforeFilterSubjects();
+        if ($version === null) {
+            return;
+        }
+
+        throw new UnsupportedFeatureException('filter_subjects', self::FILTER_SUBJECTS_SINCE, $version, sprintf(
+            'filter_subjects requires NATS Server >= %s, but the connected server reports %s.',
+            self::FILTER_SUBJECTS_SINCE,
+            $version,
+        ));
+    }
+
+    /**
+     * The version the connected server reports when it names a release before NATS 2.10, which has no
+     * `filter_subjects`, or null: for a later release, and for a server that reports no version or one the
+     * transport cannot read, which is let through for the server to decide.
+     */
+    private function serverVersionBeforeFilterSubjects(): ?string
+    {
+        $version = $this->client->serverInfo()?->version;
+        $release = self::serverRelease($version);
+
+        return $release !== null && version_compare($release, self::FILTER_SUBJECTS_SINCE, '<') ? $version : null;
     }
 
     /**
      * Builds an actionable message for a version-gated feature the connected server is too old for.
      *
-     * The only such feature this transport enables is `allow_msg_schedules` (via `scheduled_messages`),
-     * so that case gets a tailored hint; anything else falls back to a generic message.
+     * The features this transport enables are `filter_subjects` (via `additional_subjects`), `allow_msg_schedules`
+     * (via `scheduled_messages`) and a stream's `metadata` (via `stream_metadata`), so those cases get a tailored
+     * hint; anything else falls back to a generic message.
      */
     private function describeUnsupportedFeature(UnsupportedFeatureException $exception): string
     {
         $serverVersion = $exception->serverVersion ?? 'an older version';
 
+        if ($this->configuration->additionalSubjects() !== [] && $exception->feature === 'filter_subjects') {
+            return sprintf(
+                "The 'additional_subjects' option requires NATS Server >= %s, but the connected server reports %s. Remove additional_subjects or upgrade NATS.",
+                $exception->requiredVersion,
+                $serverVersion,
+            );
+        }
+
         if ($this->configuration->isScheduledMessagesEnabled() && $exception->feature === 'allow_msg_schedules') {
             return sprintf(
-                "The 'scheduled_messages' option requires NATS Server >= %s, but the connected server reports %s. Disable scheduled_messages or upgrade NATS.",
+                "The 'scheduled_messages' option requires NATS Server >= %s, but %s. Disable scheduled_messages or upgrade NATS.",
+                $exception->requiredVersion,
+                $this->whatRefusedSchedules[$exception] ?? 'the connected server reports ' . $serverVersion,
+            );
+        }
+
+        if ($exception->feature === 'metadata') {
+            return sprintf(
+                "The 'stream_metadata' option requires NATS Server >= %s, but the connected server reports %s, which would drop it. Remove stream_metadata or upgrade NATS.",
                 $exception->requiredVersion,
                 $serverVersion,
             );
@@ -2568,6 +2870,27 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             $exception->requiredVersion,
             $serverVersion,
         );
+    }
+
+    /**
+     * A refusal of scheduled_messages by {@see schedulesUnsupportedByTheServer()}, which keeps what decided it for
+     * {@see describeUnsupportedFeature()}.
+     *
+     * @param string $decidedBy What the transport read, such as "the JetStream of this account reports API level 1".
+     * @param string $because   Why that rules schedules out.
+     */
+    private function refusalOfSchedules(?string $version, string $decidedBy, string $because): UnsupportedFeatureException
+    {
+        $whatDecided = $decidedBy . ', and ' . $because;
+        $refusal = new UnsupportedFeatureException(
+            'allow_msg_schedules',
+            self::SCHEDULES_SINCE,
+            $version,
+            sprintf('Message schedules require NATS server %s+, but %s.', self::SCHEDULES_SINCE, $whatDecided),
+        );
+        $this->whatRefusedSchedules[$refusal] = $whatDecided;
+
+        return $refusal;
     }
 
     /**
@@ -2663,6 +2986,13 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             $streamConfiguration->set('placement', $placement);
         }
 
+        // As an object, through the generic setter: PHP stores a name that is a decimal integer, such as "7", as an
+        // integer key, and an array with the keys 0, 1, ... is encoded as a JSON list, which the server refuses.
+        $metadata = $this->configuration->streamMetadata();
+        if ($metadata !== null) {
+            $streamConfiguration->set('metadata', (object) $metadata);
+        }
+
         if ($this->configuration->isScheduledMessagesEnabled()) {
             $streamConfiguration->set('allow_msg_schedules', true);
         }
@@ -2677,7 +3007,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      */
     private function buildDesiredSubjects(): array
     {
-        $subjects = [$this->topic];
+        $subjects = $this->consumerFilterSubjects();
         if ($this->configuration->isScheduledMessagesEnabled()) {
             $subjects[] = $this->delayedSubjectPattern();
         }
@@ -2743,6 +3073,15 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             unset($updatedConfiguration['placement']);
         } else {
             $updatedConfiguration['placement'] = $placement;
+        }
+
+        // Metadata is merged entry by entry too, see resolveUpdatedStreamMetadata(): the array_merge above
+        // replaced the live map with the configured entries alone.
+        $metadata = $this->resolveUpdatedStreamMetadata($serverConfiguration['metadata'] ?? null);
+        if ($metadata === null) {
+            unset($updatedConfiguration['metadata']);
+        } else {
+            $updatedConfiguration['metadata'] = $metadata;
         }
 
         // The transport authoritatively manages these retention limits. On update we always write
@@ -2833,6 +3172,63 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
 
         /** @var array<string, mixed> $updatedConfiguration */
         return $updatedConfiguration;
+    }
+
+    /**
+     * Resolves the `metadata` map a STREAM.UPDATE carries for an existing stream, or null to leave the field out.
+     *
+     * The live map is the starting point, as the live block is for the placement
+     * ({@see resolveUpdatedStreamPlacement()}): the server reads a missing field as the Go zero value and clears
+     * it, and other tools write entries of their own there, such as the group an operator's tooling selects streams
+     * by. Each entry stream_metadata names is set or removed, and nothing else changes:
+     *
+     *  - a name the live map has gets the configured value;
+     *  - a name it does not have is added;
+     *  - a name given null is removed, and one the live map does not have is no change;
+     *  - every other live entry stays;
+     *  - with the option unset the live map goes back as it is.
+     *
+     * Unlike a field of the placement, an entry can be removed: a metadata entry is a label, and removing one
+     * moves nothing, while clearing a placement field lets the server move the stream's replicas. When the last
+     * entry goes, the field is left out, which is how the server is told to clear the map.
+     *
+     * The server's own entries (`_nats.ver`, `_nats.level` and `_nats.req.level`, from 2.11 on) go back with the
+     * rest: the server drops the first two from every request and sets all three again itself, and the builder
+     * keeps stream_metadata from naming any, to set or to remove.
+     *
+     * The live map is taken as it came: its names and values are not trimmed, checked or dropped, since the server
+     * has no rule on names other than the size of the map, and another tool may have written a name with space
+     * around it, an empty one, or two that differ by a space only. Only the configured side is normalized (by the
+     * builder: names trimmed, values strings), so a configured name sets or removes the live entry of exactly that
+     * name. A live value that is no map reads as none.
+     *
+     * A map whose names are exactly 0, 1, ... in that order is a list to PHP and encodes as a JSON list, which the
+     * server refuses, so that map goes out as an object, and its names reach the server as names. Any other map goes
+     * out as the array itself, which encodes as a JSON object already: an object would lose a name that starts with
+     * a NUL byte, since json_encode() leaves such a property out (PHP's mark of a private or protected one), and the
+     * server stores such a name like any other (measured on nats-server 2.10.29 and 2.15.3). A list cannot hold
+     * such a name.
+     *
+     * @param mixed $liveMetadata The `metadata` entry of the live stream config, as getStream() reports it
+     * @return array<mixed>|object|null
+     */
+    private function resolveUpdatedStreamMetadata(mixed $liveMetadata): array|object|null
+    {
+        // array_replace() and not array_merge(), which would number names that are decimal integers anew.
+        $metadata = array_replace(
+            // An empty live map arrives as an object (normalizeStreamConfigurationForUpdate()), which reads as none.
+            is_array($liveMetadata) ? $liveMetadata : [],
+            $this->configuration->streamMetadata() ?? [],
+        );
+        foreach ($this->configuration->streamMetadataRemovals() as $name) {
+            unset($metadata[$name]);
+        }
+
+        if ($metadata === []) {
+            return null;
+        }
+
+        return array_is_list($metadata) ? (object) $metadata : $metadata;
     }
 
     /**

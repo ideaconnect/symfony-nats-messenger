@@ -110,6 +110,21 @@ services:
     volumes:
       - ./nats-leaf.conf:/etc/nats/nats.conf
 
+  # A second leaf node of the same hub, on a release older than message schedules (2.11), for scheduled_messages on a
+  # leaf node in front of a hub that has them: the transport goes by the API level of the hub's JetStream, not by the
+  # leaf node's release. Pinned, so NATS_IMAGE does not move it, and named apart from the other leaf node.
+  nats-leaf-old:
+    image: nats:2.11-alpine
+    container_name: nats_test_leaf_old
+    restart: always
+    command: -c /etc/nats/nats.conf --server_name nats-leaf-old
+    depends_on:
+      - nats-hub
+    ports:
+      - "127.0.0.1:4233:4222" # client port
+    volumes:
+      - ./nats-leaf.conf:/etc/nats/nats.conf
+
   # A JetStream cluster of three servers ("east", see nats-cluster.conf), for the examples that need one:
   # stream placement on tagged servers, and a worker that fails over when the server it is connected to
   # stops. Each server advertises its published port on 127.0.0.1, so a client on the host can fail over to

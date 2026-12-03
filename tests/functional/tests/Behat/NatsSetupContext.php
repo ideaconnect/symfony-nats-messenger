@@ -44,7 +44,8 @@ use IDCT\NatsMessenger\Serializer\IgbinarySerializer;
  * Infrastructure:
  * - Docker Compose manages the NATS containers: plain (4222), TLS (4223), mTLS (4224), a server that drops
  *   idle clients (4225), one in operator mode (4229), one with a token (4230), and a leaf node without JetStream
- *   (4231) with its hub, whose JetStream runs under the domain "hub" (4232).
+ *   (4231) with its hub, whose JetStream runs under the domain "hub" (4232), and a second leaf node of that hub on a
+ *   release older than message schedules (4233).
  * - Connection helpers (`createNatsClient`, `createNatsTlsClient`, `createNatsMtlsClient`, and so on)
  *   route to the correct server based on the `$useTls`/`$useMtls`/... flags.
  *
@@ -55,6 +56,9 @@ use IDCT\NatsMessenger\Serializer\IgbinarySerializer;
  */
 class NatsSetupContext implements Context
 {
+    /** The metadata entries NATS wrote itself when a scenario created the stream out-of-band. @var array<string, string> */
+    private array $serversOwnMetadata = [];
+
     /** The serializer service the igbinary steps give a transport's `serializer:` key: the README's value. */
     private const IGBINARY_SERIALIZER = IgbinarySerializer::class;
 
@@ -74,6 +78,7 @@ class NatsSetupContext implements Context
     private string $testStreamName = 'stream';
     private string $testSubject = 'test.messages';
     private ?string $secondaryTestSubject = null;
+    private ?string $secondStreamName = null;
     private string $failedStreamName = 'failed_stream';
     private string $failedSubject = 'fail.messages';
     private bool $shouldNatsBeRunning = false;
@@ -215,6 +220,143 @@ class NatsSetupContext implements Context
     }
 
     /**
+     * Creates the stream out-of-band with metadata, the way an operator's tooling labels a stream
+     * (`nats stream add --metadata`), and notes the entries NATS added itself (`_nats.ver` and others, from
+     * 2.11 on), for {@see theMetadataNatsWritesItselfShouldBeAsItWas()}.
+     *
+     * A STREAM.UPDATE payload that omits `metadata` clears it on the server, so this is the fixture that proves
+     * the transport sends the live map back, with the option set and unset.
+     */
+    #[Given('the NATS stream already exists with metadata :entries')]
+    public function theNatsStreamAlreadyExistsWithMetadata(string $entries): void
+    {
+        if (!$this->shouldNatsBeRunning) {
+            throw new \RuntimeException('NATS must be running to create a stream');
+        }
+
+        $client = $this->createNatsClient();
+        $client->jetStream()->createStream(
+            $this->testStreamName,
+            [$this->testSubject],
+            ['metadata' => self::metadataEntries($entries)],
+        )->await();
+
+        $this->serversOwnMetadata = $this->streamMetadata(true);
+    }
+
+    /**
+     * Configures a transport whose stream metadata arrives through the DSN query string, as
+     * stream_metadata[name]=value for each entry of "name=value,name=value".
+     */
+    #[Given('I have a messenger transport configured with stream metadata :entries')]
+    public function iHaveAMessengerTransportConfiguredWithStreamMetadata(string $entries): void
+    {
+        $query = '';
+        foreach (self::metadataEntries($entries) as $name => $value) {
+            $query .= sprintf('&stream_metadata[%s]=%s', $name, $value);
+        }
+
+        $configContent = sprintf(
+            "framework:\n    messenger:\n        transports:\n            test_transport:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900%s'\n                serializer: 'messenger.transport.native_php_serializer'\n        routing:\n            'App\\Async\\TestMessage': test_transport\n",
+            $this->testStreamName,
+            $this->testSubject,
+            $query
+        );
+
+        file_put_contents(__DIR__ . '/../../config/packages/test_messenger.yaml', $configContent);
+        $this->resetSymfonyCache();
+    }
+
+    /**
+     * Configures a transport whose stream metadata is in its options, where an entry can have the null value that
+     * removes it from the stream: a DSN has no null, `stream_metadata[name]=` being the empty string.
+     */
+    #[Given('I have a messenger transport configured to set the stream metadata :entries and to remove :names')]
+    public function iHaveAMessengerTransportConfiguredToSetTheStreamMetadataAndToRemove(string $entries, string $names): void
+    {
+        $metadata = '';
+        foreach (self::metadataEntries($entries) as $name => $value) {
+            $metadata .= sprintf("                        %s: '%s'\n", $name, $value);
+        }
+        foreach (explode(',', $names) as $name) {
+            $metadata .= sprintf("                        %s: ~\n", $name);
+        }
+
+        $configContent = sprintf(
+            "framework:\n    messenger:\n        transports:\n            test_transport:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900'\n                options:\n                    stream_metadata:\n%s                serializer: 'messenger.transport.native_php_serializer'\n        routing:\n            'App\\Async\\TestMessage': test_transport\n",
+            $this->testStreamName,
+            $this->testSubject,
+            $metadata
+        );
+
+        file_put_contents(__DIR__ . '/../../config/packages/test_messenger.yaml', $configContent);
+        $this->resetSymfonyCache();
+    }
+
+    /**
+     * The stream's metadata without the entries NATS writes itself must be exactly these.
+     */
+    #[Then('the stream should have the metadata :entries')]
+    public function theStreamShouldHaveTheMetadata(string $entries): void
+    {
+        $expected = self::metadataEntries($entries);
+        ksort($expected);
+        $actual = $this->streamMetadata(false);
+
+        if ($actual !== $expected) {
+            throw new \RuntimeException(sprintf('Expected the stream metadata %s, but got %s', json_encode($expected), json_encode($actual)));
+        }
+    }
+
+    #[Then('the metadata NATS writes itself should be as it was')]
+    public function theMetadataNatsWritesItselfShouldBeAsItWas(): void
+    {
+        $actual = $this->streamMetadata(true);
+
+        if ($actual !== $this->serversOwnMetadata) {
+            throw new \RuntimeException(sprintf("Expected NATS's own metadata %s, but got %s", json_encode($this->serversOwnMetadata), json_encode($actual)));
+        }
+    }
+
+    /**
+     * "name=value,name=value" as a map.
+     *
+     * @return array<string, string>
+     */
+    private static function metadataEntries(string $entries): array
+    {
+        $metadata = [];
+        foreach (explode(',', $entries) as $entry) {
+            [$name, $value] = explode('=', $entry, 2);
+            $metadata[$name] = $value;
+        }
+
+        return $metadata;
+    }
+
+    /**
+     * The stored stream metadata, sorted by name: the entries NATS writes itself (names starting with
+     * `_nats.`), or all the others.
+     *
+     * @return array<string, string>
+     */
+    private function streamMetadata(bool $serversOwn): array
+    {
+        $streamInfo = $this->createNatsClient()->jetStream()->getStream($this->testStreamName)->await();
+        $streamConfig = is_array($streamInfo->raw['config'] ?? null) ? $streamInfo->raw['config'] : [];
+
+        $metadata = [];
+        foreach (is_array($streamConfig['metadata'] ?? null) ? $streamConfig['metadata'] : [] as $name => $value) {
+            if (str_starts_with((string) $name, '_nats.') === $serversOwn) {
+                $metadata[(string) $name] = (string) $value;
+            }
+        }
+        ksort($metadata);
+
+        return $metadata;
+    }
+
+    /**
      * Creates the stream out-of-band with a consumer limit, the way an operator would via the nats CLI
      * or Terraform.
      *
@@ -283,6 +425,7 @@ class NatsSetupContext implements Context
     }
 
     #[When('I run the messenger setup command for both shared transports')]
+    #[When('I run the messenger setup command for both transports')]
     public function iRunTheMessengerSetupCommandForBothSharedTransports(): void
     {
         $command = [
@@ -451,7 +594,7 @@ class NatsSetupContext implements Context
     #[When('I send :count messages to the transport')]
     public function iSendMessagesToTheTransport(int $count): void
     {
-        $this->messagesSent = $count;
+        $this->messagesSent += $count;
 
         // Use a simple command to send messages
         $command = [
@@ -768,6 +911,17 @@ class NatsSetupContext implements Context
     #[When('I start :consumerCount consumer that processes :messageCount messages')]
     public function iStartConsumerThatProcessesMessages(int $consumerCount, int $messageCount): void
     {
+        $this->startConsumersThatProcessMessages('test_transport', $consumerCount, $messageCount);
+    }
+
+    #[When('I start a consumer of the second transport that processes :messageCount messages')]
+    public function iStartAConsumerOfTheSecondTransportThatProcessesMessages(int $messageCount): void
+    {
+        $this->startConsumersThatProcessMessages('test_transport_two', 1, $messageCount);
+    }
+
+    private function startConsumersThatProcessMessages(string $transport, int $consumerCount, int $messageCount): void
+    {
         $this->consumerProcesses = [];
 
         for ($i = 1; $i <= $consumerCount; $i++) {
@@ -775,7 +929,7 @@ class NatsSetupContext implements Context
                 'php',
                 'bin/console',
                 'messenger:consume',
-                'test_transport',
+                $transport,
                 '--limit=' . $messageCount,
                 '--time-limit=1800', // 30 minutes for extreme volume processing
                 '--env=test',
@@ -1458,7 +1612,7 @@ class NatsSetupContext implements Context
     #[When('I send :count retryable failing messages')]
     public function iSendRetryableFailingMessages(int $count): void
     {
-        $this->messagesSent = $count;
+        $this->messagesSent += $count;
 
         $command = [
             'php',
@@ -1489,7 +1643,7 @@ class NatsSetupContext implements Context
     #[When('I send :count always-failing messages')]
     public function iSendAlwaysFailingMessages(int $count): void
     {
-        $this->messagesSent = $count;
+        $this->messagesSent += $count;
 
         $command = [
             'php',
@@ -2249,6 +2403,57 @@ class NatsSetupContext implements Context
     }
 
     /**
+     * The test transport as the user "own_inbox" of tests/nats/nats.conf, who may subscribe only under its own inbox
+     * prefix, "own_inbox.>", and publish anywhere (#195), with inbox_prefix set to that prefix in the options: every
+     * inbox of the transport's client, the request inbox and the pull's, is then under it.
+     */
+    #[Given('I have a messenger transport whose user may subscribe only under its own inbox prefix, with inbox_prefix set to it')]
+    public function iHaveAMessengerTransportWhoseUserMaySubscribeOnlyUnderItsOwnInboxPrefixWithInboxPrefix(): void
+    {
+        $this->writeOwnInboxTransportConfig("                options:\n                    inbox_prefix: 'own_inbox'\n");
+    }
+
+    /**
+     * The same user without inbox_prefix: the client subscribes its request inbox under its own _INBOX, which the server
+     * refuses that user.
+     */
+    #[Given('I have a messenger transport whose user may subscribe only under its own inbox prefix, without inbox_prefix')]
+    public function iHaveAMessengerTransportWhoseUserMaySubscribeOnlyUnderItsOwnInboxPrefixWithoutInboxPrefix(): void
+    {
+        $this->writeOwnInboxTransportConfig('');
+    }
+
+    /**
+     * A send of one message fails, and the error names the reply-inbox wildcard the user would need to subscribe to: the
+     * client's request inbox is refused before the send can read JetStream's acknowledgement.
+     */
+    #[Then('sending a message should fail naming the reply-inbox wildcard :wildcard')]
+    public function sendingAMessageShouldFailNamingTheReplyInboxWildcard(string $wildcard): void
+    {
+        $process = new Process(['php', 'bin/console', 'app:send-test-messages', '1', '--env=test'], __DIR__ . '/../..');
+        $process->setTimeout(60);
+        $process->run();
+
+        $this->assertCommandFailedSaying($process, sprintf(
+            'Grant the account subscribe permission for the reply-inbox wildcard "%s"',
+            $wildcard,
+        ));
+    }
+
+    private function writeOwnInboxTransportConfig(string $options): void
+    {
+        $configContent = sprintf(
+            "framework:\n    messenger:\n        transports:\n            test_transport:\n                dsn: 'nats-jetstream://own_inbox:own_inbox@localhost:4222/%s/%s?stream_max_age=900'\n%s                serializer: 'messenger.transport.native_php_serializer'\n        routing:\n            'App\\Async\\TestMessage': test_transport\n",
+            $this->testStreamName,
+            $this->testSubject,
+            $options,
+        );
+
+        file_put_contents(__DIR__ . '/../../config/packages/test_messenger.yaml', $configContent);
+        $this->resetSymfonyCache();
+    }
+
+    /**
      * No user or password in the DSN: the connection authenticates only with the NKey seed, whose public key is
      * the NKey user in tests/nats/nats.conf. The seed goes in the transport's options, as the README recommends.
      */
@@ -2647,7 +2852,7 @@ class NatsSetupContext implements Context
     #[When('I send :count messages with :delay milliseconds delay to the transport')]
     public function iSendMessagesWithDelayToTheTransport(int $count, int $delay): void
     {
-        $this->messagesSent = $count;
+        $this->messagesSent += $count;
 
         $command = [
             'php',
@@ -2674,10 +2879,174 @@ class NatsSetupContext implements Context
         }
     }
 
+    #[Given('I have a messenger transport configured with additional subjects :subjects')]
+    public function iHaveAMessengerTransportConfiguredWithAdditionalSubjects(string $subjects): void
+    {
+        $this->writeTransportWithAdditionalSubjects($subjects, '');
+    }
+
+    #[Given('I have a messenger transport configured with scheduled messages and additional subjects :subjects')]
+    public function iHaveAMessengerTransportConfiguredWithScheduledMessagesAndAdditionalSubjects(string $subjects): void
+    {
+        $this->writeTransportWithAdditionalSubjects($subjects, '&scheduled_messages=true');
+    }
+
+    /**
+     * The failure-transport setup of {@see iHaveAMessengerTransportWithFailureTransportConfiguredUsingTheSerializer()},
+     * with the subjects added to the main transport, so a retry of a stamped message can be followed.
+     */
+    #[Given('I have a messenger transport with failure transport configured and additional subjects :subjects')]
+    public function iHaveAMessengerTransportWithFailureTransportConfiguredAndAdditionalSubjects(string $subjects): void
+    {
+        $configContent = sprintf(
+            "framework:\n    messenger:\n        failure_transport: failed_transport\n        transports:\n            test_transport:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900&additional_subjects=%s'\n                serializer: 'messenger.transport.native_php_serializer'\n                retry_strategy:\n                    max_retries: 1\n                    delay: 100\n                    multiplier: 1\n            failed_transport:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900'\n                serializer: 'messenger.transport.native_php_serializer'\n        routing:\n            'App\\Async\\FailingMessage': test_transport\n",
+            $this->testStreamName,
+            $this->testSubject,
+            $subjects,
+            $this->failedStreamName,
+            $this->failedSubject,
+        );
+
+        file_put_contents(__DIR__ . '/../../config/packages/test_messenger.yaml', $configContent);
+        $this->resetSymfonyCache();
+    }
+
+    #[Given('I have a messenger transport configured with additional subjects :subjects and a second transport on stream :stream with topic :topic, the test message routed to both')]
+    public function iHaveAMessengerTransportWithAdditionalSubjectsAndASecondTransportOnAStreamOfItsOwn(string $subjects, string $stream, string $topic): void
+    {
+        $this->secondStreamName = $stream;
+
+        $configContent = sprintf(
+            "framework:\n    messenger:\n        transports:\n            test_transport:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900&additional_subjects=%s'\n                serializer: 'messenger.transport.native_php_serializer'\n            test_transport_two:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900'\n                serializer: 'messenger.transport.native_php_serializer'\n        routing:\n            'App\\Async\\TestMessage': [test_transport, test_transport_two]\n",
+            $this->testStreamName,
+            $this->testSubject,
+            $subjects,
+            $stream,
+            $topic,
+        );
+
+        file_put_contents(__DIR__ . '/../../config/packages/test_messenger.yaml', $configContent);
+        $this->resetSymfonyCache();
+    }
+
+    private function writeTransportWithAdditionalSubjects(string $subjects, string $extraQuery): void
+    {
+        // The wildcards go into the DSN as they are: parse_url() and parse_str() keep them, and a %3E would be
+        // read as the start of a container parameter once a DSN holds two of them.
+        $configContent = sprintf(
+            "framework:\n    messenger:\n        transports:\n            test_transport:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900&additional_subjects=%s%s'\n                serializer: 'messenger.transport.native_php_serializer'\n        routing:\n            'App\\Async\\TestMessage': test_transport\n",
+            $this->testStreamName,
+            $this->testSubject,
+            $subjects,
+            $extraQuery,
+        );
+
+        file_put_contents(__DIR__ . '/../../config/packages/test_messenger.yaml', $configContent);
+        $this->resetSymfonyCache();
+    }
+
+    #[When('I send :count messages to the subject :subject starting at message :firstId')]
+    public function iSendMessagesToTheSubjectStartingAtMessage(int $count, string $subject, int $firstId): void
+    {
+        $this->messagesSent += $count;
+        $this->runConsoleCommand(['app:send-test-messages', (string) $count, '--subject=' . $subject, '--first-id=' . $firstId], 'messages to a subject');
+    }
+
+    #[When('I send :count messages with :delay milliseconds delay to the subject :subject')]
+    public function iSendMessagesWithDelayToTheSubject(int $count, int $delay, string $subject): void
+    {
+        $this->messagesSent += $count;
+        $this->runConsoleCommand(['app:send-test-messages', (string) $count, '--delay=' . $delay, '--subject=' . $subject], 'delayed messages to a subject');
+    }
+
+    #[When('I send :count retryable failing message to the subject :subject')]
+    public function iSendRetryableFailingMessageToTheSubject(int $count, string $subject): void
+    {
+        $this->messagesSent += $count;
+        $this->runConsoleCommand(['app:send-failing-messages', (string) $count, '--retryable', '--subject=' . $subject], 'failing messages to a subject');
+    }
+
+    /**
+     * @param list<string> $arguments
+     */
+    private function runConsoleCommand(array $arguments, string $what): void
+    {
+        $process = new Process(['php', 'bin/console', ...$arguments, '--env=test'], __DIR__ . '/../..');
+        $process->setTimeout(60);
+        $process->run();
+
+        if (!$process->isSuccessful()) {
+            throw new \RuntimeException(sprintf(
+                'Failed to send %s. Exit code: %d. Output: %s. Error: %s',
+                $what,
+                $process->getExitCode(),
+                $process->getOutput(),
+                $process->getErrorOutput(),
+            ));
+        }
+    }
+
+    #[Then('the durable consumer :consumerName should filter on :subjects')]
+    public function theDurableConsumerShouldFilterOn(string $consumerName, string $subjects): void
+    {
+        $consumerInfo = $this->createNatsClient()->jetStream()->getConsumer($this->testStreamName, $consumerName)->await();
+        $config = is_array($consumerInfo->raw['config'] ?? null) ? $consumerInfo->raw['config'] : [];
+        $actual = [];
+        if (is_array($config['filter_subjects'] ?? null) && $config['filter_subjects'] !== []) {
+            $actual = array_map('strval', $config['filter_subjects']);
+        } elseif (isset($config['filter_subject'])) {
+            $actual = [(string) $config['filter_subject']];
+        }
+        $expected = array_map('trim', explode(',', $subjects));
+        sort($actual, SORT_STRING);
+        sort($expected, SORT_STRING);
+
+        if ($actual !== $expected) {
+            throw new \RuntimeException(sprintf(
+                'Expected consumer "%s" to filter on [%s], but it filters on [%s]',
+                $consumerName,
+                implode(', ', $expected),
+                implode(', ', $actual),
+            ));
+        }
+    }
+
+    /**
+     * Counts the stored messages on one subject with one stream info request filtered to it: the reply's
+     * `state.subjects` holds the count of each matching subject, and leaves out a subject with no messages. The
+     * stream's default limits retention keeps acknowledged messages, so this sees every message published to the
+     * subject. The client's stream info call takes no filter, so the request goes to the API subject directly.
+     */
+    #[Then('the NATS stream should hold :count messages on subject :subject')]
+    public function theNatsStreamShouldHoldMessagesOnSubject(int $count, string $subject): void
+    {
+        $this->theNatsStreamNamedShouldHoldMessagesOnSubject($this->testStreamName, $count, $subject);
+    }
+
+    #[Then('the NATS stream :stream should hold :count messages on subject :subject')]
+    public function theNatsStreamNamedShouldHoldMessagesOnSubject(string $stream, int $count, string $subject): void
+    {
+        $reply = $this->createNatsClient()->request(
+            '$JS.API.STREAM.INFO.' . $stream,
+            json_encode(['subjects_filter' => $subject], JSON_THROW_ON_ERROR),
+        )->await();
+        $info = json_decode($reply->payload, true, 512, JSON_THROW_ON_ERROR);
+        if (!is_array($info) || isset($info['error'])) {
+            throw new \RuntimeException(sprintf('Stream info for "%s" failed: %s', $stream, $reply->payload));
+        }
+
+        $subjects = is_array($info['state'] ?? null) ? ($info['state']['subjects'] ?? []) : [];
+        $actual = is_array($subjects) ? (int) ($subjects[$subject] ?? 0) : 0;
+
+        if ($actual !== $count) {
+            throw new \RuntimeException(sprintf('Expected %d messages on subject "%s", but the stream "%s" holds %d', $count, $subject, $stream, $actual));
+        }
+    }
+
     #[When('I send :count messages of :sizeKb KB to the transport')]
     public function iSendMessagesOfKbToTheTransport(int $count, int $sizeKb): void
     {
-        $this->messagesSent = $count;
+        $this->messagesSent += $count;
 
         $command = [
             'php',
@@ -2726,7 +3095,7 @@ class NatsSetupContext implements Context
     #[When('I send a slow message that takes :seconds seconds to handle')]
     public function iSendASlowMessageThatTakesSecondsToHandle(int $seconds): void
     {
-        $this->messagesSent = 1;
+        $this->messagesSent += 1;
 
         $command = [
             'php',
@@ -2893,7 +3262,7 @@ class NatsSetupContext implements Context
     #[When('I send :count messages with deduplication ids, and then the first one again')]
     public function iSendMessagesWithDeduplicationIdsAndThenTheFirstOneAgain(int $count): void
     {
-        $this->messagesSent = $count;
+        $this->messagesSent += $count;
 
         $command = [
             'php',
@@ -3236,6 +3605,49 @@ class NatsSetupContext implements Context
         $this->writeTransportThatLogsInWith(4231, []);
     }
 
+    /**
+     * The second leaf node of the hub, on a release older than message schedules (tests/nats/docker-compose.yaml,
+     * nats-leaf-old, port 4233), once a client on it reaches the hub's JetStream. Its release is checked, so that the
+     * scenario cannot pass on a leaf node that has message schedules itself.
+     */
+    #[Given('the leaf node older than message schedules is running')]
+    public function theLeafNodeOlderThanMessageSchedulesIsRunning(): void
+    {
+        $this->waitForTestServer('nats-leaf-old', 4233, $this->createNatsOldLeafClient(...), 'hub');
+
+        $client = $this->createNatsOldLeafClient();
+        try {
+            $version = (string) $client->serverInfo()?->version;
+        } finally {
+            $client->disconnect()->await();
+        }
+
+        if (!version_compare($version, '2.12.0', '<')) {
+            throw new \RuntimeException(sprintf('The leaf node on port 4233 should run a release before 2.12, it reports %s', $version));
+        }
+    }
+
+    #[Given('I have a messenger transport with scheduled messages on the older leaf node with the hub\'s JetStream domain')]
+    public function iHaveAMessengerTransportWithScheduledMessagesOnTheOlderLeafNodeWithTheHubsJetStreamDomain(): void
+    {
+        $this->writeTransportThatLogsInWith(4233, ['jetstream_domain' => 'hub', 'scheduled_messages' => 'true']);
+    }
+
+    #[Then('the stream on the hub should allow message schedules')]
+    public function theStreamOnTheHubShouldAllowMessageSchedules(): void
+    {
+        $client = $this->createNatsHubClient();
+        try {
+            $config = $client->jetStream()->getStream($this->testStreamName)->await()->raw['config'] ?? [];
+        } finally {
+            $client->disconnect()->await();
+        }
+
+        if (!is_array($config) || ($config['allow_msg_schedules'] ?? false) !== true) {
+            throw new \RuntimeException(sprintf('The stream on the hub does not allow message schedules: %s', json_encode($config)));
+        }
+    }
+
     #[Given('I have a messenger transport on that server with ping_after_idle of :seconds second')]
     #[Given('I have a messenger transport on that server with ping_after_idle of :seconds seconds')]
     public function iHaveAMessengerTransportOnThatServerWithPingAfterIdleOfSeconds(int $seconds): void
@@ -3552,6 +3964,14 @@ class NatsSetupContext implements Context
                 // Ignore cleanup errors
             }
 
+            if ($this->secondStreamName !== null) {
+                try {
+                    $this->createNatsClient()->jetStream()->deleteStream($this->secondStreamName)->await();
+                } catch (\Exception $e) {
+                    // Ignore cleanup errors
+                }
+            }
+
             // Clean up failure stream if it exists
             if (!$this->useTls && !$this->useMtls) {
                 try {
@@ -3630,6 +4050,7 @@ class NatsSetupContext implements Context
         $this->testStreamName = 'stream';
         $this->testSubject = 'test.messages';
         $this->secondaryTestSubject = null;
+        $this->secondStreamName = null;
     }
 
     private function startNatsServer(): void
@@ -3926,6 +4347,15 @@ class NatsSetupContext implements Context
     private function createNatsLeafClient(): NatsClient
     {
         $client = new NatsClient(new NatsOptions(servers: ['nats://127.0.0.1:4231'], connectTimeoutMs: 5000));
+        $client->connect()->await();
+
+        return $client;
+    }
+
+    /** A client on the leaf node older than message schedules, which reaches the same hub's JetStream with the domain. */
+    private function createNatsOldLeafClient(): NatsClient
+    {
+        $client = new NatsClient(new NatsOptions(servers: ['nats://127.0.0.1:4233'], connectTimeoutMs: 5000));
         $client->connect()->await();
 
         return $client;
