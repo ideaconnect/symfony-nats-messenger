@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **JetStream answers are read through the client's typed readers** (internal, no behavior change): the
+  consumer's max_deliver, filters, replay policy and description and the stream's retention, replicas and
+  cluster (#129).
+
 ### Documentation
 
 - **README, "Keeping a message Symfony gives up on"**: a new part of "Retry Handler Behavior" on the two setups that
@@ -16,6 +22,330 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   interactive terminal; `messenger:failed:show`, `messenger:failed:remove` and a retry by id refuse it), and a stream
   with limits retention. The "Rejected Alternatives" entry of `docs/PRs/PR-113-symfony-retry-via.md` points to it
   (#128).
+
+## [5.15.0] - 2026-12-03
+
+A **minor** release with per-message subjects (#100, by Adrian Brajković): a `NatsSubjectStamp` publishes one
+message to a subject other than the topic, and the new option `additional_subjects` lists the patterns those subjects
+fall under, so the stream holds them and the transport's one durable consumer reads them with the topic, in stream
+order. With the option, `setup()` needs NATS 2.10 or later, and the option is rolled out before the code that stamps
+messages (README, "Upgrading from 5.14.0"). Without the option, one change shows on an existing deployment: `setup()`
+keeps the filters of a durable consumer that exists, so a topic renamed in the DSN is added beside the old one on
+NATS 2.10 and later instead of replacing it. Messages without a stamp keep their `Nats-Msg-Id`. The review's issues
+#110, #111 and #112 are answered on the branch. Tests and CI: the two `connectIfNeeded()` calls in front of the
+`scheduled_messages` check have tests again (#203), and CI's time caps are raised (#178).
+
+### Added
+
+- **Per-message subjects: `NatsSubjectStamp` and the `additional_subjects` option.** The topic in the DSN stays the
+  default publish subject. A `NatsSubjectStamp` publishes one message to another subject, such as `orders.updated.42`
+  for one entity. `additional_subjects` lists the patterns those subjects fall under: `setup()` adds them to the stream,
+  and the transport's one durable consumer filters on the topic and the patterns with `filter_subjects` (NATS 2.10+), so
+  every message still goes through one consumer in stream order. Without the option a new consumer gets its single
+  `filter_subject`, as before; one that exists keeps its filters (see `### Changed`). A transport uses the stamp only
+  for a subject its consumer reads, the topic or one a pattern matches, and publishes any other stamped message to its
+  topic, so a message routed to several transports reaches each of them once. `get()` records the subject a message
+  arrived on in a `NatsReceivedSubjectStamp`, and Symfony's retry goes back to that subject. A retry is an envelope a
+  worker received (its `ReceivedStamp`) re-sent with a retry count, the one rule the transport applies to the subject
+  and, in nats mode, to the copy it leaves out. A copy for a failure transport goes to that transport's topic. A delayed
+  stamped message waits under the topic and is delivered to the stamped subject. `setup()` adds the patterns to an
+  existing durable consumer as well and keeps the filters it finds there, as it keeps the stream's subjects, so a
+  process whose configuration lacks a pattern does not narrow the consumer. A removed pattern stays on the consumer and
+  the stream; the README describes draining it first and removing it by hand. Upgrade note: a process of 5.14.0 or older
+  that runs `setup()` writes the topic as the consumer's only filter, and messages stamped meanwhile are never
+  delivered, so roll the option out before the code that stamps messages and back out in reverse (README, "Rolling it
+  out and back"). The entries are checked when the transport is built: one that is not a subject pattern, or that
+  overlaps the topic, another entry or the subjects scheduled messages wait on, is refused by name. `setup()` refuses
+  the option on a server before NATS 2.10, which would ignore the filters and leave the consumer reading the whole
+  stream. The stamp refuses a subject a message cannot be published to (empty, whitespace, an empty token, a `*` or `>`
+  in a token) with an `InvalidArgumentException`.
+
+### Changed
+
+- **`Nats-Msg-Id` names the subject the message is delivered to, not the topic:** `<id>:<subject>:<retry count>`.
+  With `NatsSubjectStamp` one transport publishes to many subjects, and an id naming only the topic made JetStream
+  drop the copy one deduplication id sent to a second subject. The subject is the topic, the stamped subject or,
+  for Symfony's retry, the subject the message arrived on; for a delayed message it is the schedule's target.
+  Messages without a stamp keep the ids they had.
+- **`setup()` keeps the filters of a durable consumer that exists, for every transport, with `additional_subjects`
+  or without.** It writes the union of the configured filters and the live consumer's, so a topic renamed in the
+  DSN, with the stream and the consumer name kept, is added beside the old one on NATS 2.10 and later, where 5.14.0
+  replaced it; the old filter stays until it is removed with `nats consumer edit` (README, "Removing a pattern").
+  A server that reports a release before NATS 2.10 gets `filter_subject` with the topic, as from 5.14.0: its
+  consumer has one filter at most, and it takes a changed one. The union there would have needed
+  `filter_subjects`, which such a server ignores: measured on nats-server 2.9.25, client 2.30.1 left the consumer
+  without a filter, reading the whole stream, and client 2.33.0 refused the request, so `setup()` failed (the
+  client checks a request's fields against the server's version since 2.32.0, by its changelog).
+
+### Testing & CI
+
+- **The two `connectIfNeeded()` calls in front of the `scheduled_messages` check lost their tests after #198** (#203).
+  `testSetupConnectsBeforeItLooksAtTheServersVersion` and `testTheFirstDelayedSendConnectsBeforeItLooksAtTheServersVersion`
+  stubbed an account info with no API level, which the code reads without ever asking the connected server's version,
+  so deleting either `connectIfNeeded()` left the whole suite green. Both now stub a refused level read
+  (`PermissionViolationException`) instead, so the server's version decides, and that version is available only once
+  the transport has connected: each test fails again with its own connect deleted. `composer test` green (1860 tests,
+  5435 assertions).
+- **CI's time caps are raised** (#178): the `test` job may run 50 minutes instead of 40, and the Behat step and the
+  oldest-NATS job 30 instead of 25. Since 2026-11-30 the PHP 8.5 leg ran into its 40-minute cap in 10 of 26 runs,
+  and every green oldest-NATS run ended within 5 minutes of its cap.
+- **The tests of per-message subjects close the gaps the mutation run showed:** the first `setup()` of a transport
+  that has not connected refuses `additional_subjects` on NATS 2.9, a server that reports no release is let
+  through, the `scheduled_messages` refusal keeps its own message next to `additional_subjects`, the builder
+  refuses entries that overlap through a `*`, and the renamed topic and the server before 2.10 have a test each.
+  `JetStreamInjectedNatsTransport` fails a test after 60 pauses, as the other transport doubles do, so a
+  `whileTheClusterSettles()` that never returns fails at once instead of timing out, and `LoginCombinationsTest`
+  checks that the client it builds does not reconnect, so a mutant that turns the reconnect on fails at once
+  instead of waiting out every attempt.
+- **The example `per-message-subjects.php`**, as the rule that a change to a retry path comes with a Behat scenario
+  on a real server and an example asks: a message sent to the topic and a stamped one go through the one consumer
+  in the order sent, and under Symfony's Worker with its retry listener a stamped message that fails once is retried
+  through a copy stored on its subject, whose `Nats-Msg-Id` names that subject, and handled on the second run. On a
+  server before NATS 2.10 it shows the refusal of `additional_subjects` instead. It fails when the retry goes to the
+  topic.
+
+## [5.14.0] - 2026-12-02
+
+A **minor** release with one new option, `stream_metadata` (#139, by Petar Fedorovsky): `setup()` sets the entries it
+names in the stream's metadata, removes an entry given null, and leaves every other entry as it is, as the placement
+options do with their own fields. Without the option the only change is a fix: `setup()` no longer fails with
+`invalid JSON` on an existing stream whose metadata names are `0`, `1`, ... in that order, as another tool can write
+them. With the option, `setup()` needs NATS 2.10 or later. Tests and CI: the JWT-expiry test with reconnect keys the
+scripted server's delayed close to its session (#199).
+
+### Added
+
+- **`stream_metadata` option: entries the transport sets in its stream's metadata.** A map of names to strings, as a
+  YAML map or as `stream_metadata[name]=value` in the DSN; it defaults to `null`, which leaves the metadata untouched.
+  `setup()` creates a stream with the entries, and on an existing stream sets each of them in the live map and changes
+  nothing else, as each placement option changes only its own field: an entry another tool wrote stays. An entry
+  given null (`team: ~`) is removed, whoever wrote it; a DSN has no null, so that goes through the transport's options.
+  A name starting with `_nats.`, which NATS keeps for itself, an empty map, a list, a map whose names are exactly `0`,
+  `1`, ... in that order (which PHP cannot tell from a list), a value that is no string, integer or null and a map over
+  128 KiB are refused when the transport is built. NATS before 2.10 has no stream metadata and drops the field without a
+  word, so the setup is refused there, by the version of the server the transport is connected to (on a leaf node under
+  `jetstream_domain`, the leaf node's). See the README section "Stream Metadata", `examples/stream-metadata.php` and
+  `nats_stream_metadata.feature` (#139, by Petar Fedorovsky).
+
+### Fixed
+
+- **`setup()` no longer fails on a stream whose metadata names are `0`, `1`, ... in that order.** PHP reads a map
+  with the names `0`, `1`, ... as a list, and the transport sent it back to the server as a JSON list, which the server
+  refuses: `Failed to setup NATS stream ...: invalid JSON` (measured on nats-server 2.10.29, with a stream another tool
+  had given the entries `0` and `1`). From 2.11 on the server's own `_nats.` entries stand next to them, so the map
+  stayed a map there. The live metadata now goes back as an object.
+
+### Testing & CI
+
+- **The JWT-expiry test with reconnect could see a third session under a paused process** (#199). The scripted
+  server's delayed close after the limit/expiry `-ERR` (`SubscriptionLimitNatsServer::errorAndCloseOnNextWriteContaining()`)
+  ended whichever session was live 20 ms later, not the session that got the `-ERR`; with `reconnect: true` the
+  client logs in again well inside those 20 ms, so a process paused in between let the timer close the new session
+  instead and the client dialled a third time (`CredsFileConnectTest::testAWorkerKeepsPullingThroughTheExpiryOfItsJwtWhenTheFileWasRenewed`,
+  "Failed asserting that 3 is identical to 2."). The delayed close now keys to the session it was armed for, as the
+  lame-duck close already does, and ends it only while it is still live. The test now waits for the server's close
+  (`serverClose()`) before its next `get()`, so it always sees the order a paused run saw, and its sessions
+  assertion lists what each session received. `composer test` green, `composer test:unit:paused` green, and
+  `php scripts/run-tests-with-pauses.php --filter 'CredsFileConnectTest|SubscriptionLimitPullTest'` green 10 of 10.
+
+## [5.13.0] - 2026-12-02
+
+A **minor** release with one fix that changes what the transport asks of the server. With `scheduled_messages`,
+`setup()` and the send of a delayed message ask the JetStream the transport uses for its API level (ADR-44), once per
+connection and under `jetstream_domain` or `jetstream_api_prefix`, where up to 5.12.2 they went by the release of the
+server the transport is connected to (#193). On a leaf node before 2.12 in front of a hub of 2.12 or later, the setup
+and delayed messages now work; on a leaf node of 2.12 or later in front of an older hub, both are refused before
+anything is written, where the setup failed only after it had written the stream, and delayed messages were stored and
+never delivered. Without a leaf node the decision is the same, and the refusals say what decided after their first
+words. The transport's user now publishes to `$JS.API.INFO`, or to its form under the domain or the prefix; a user
+without that permission gets the version check of 5.12.2, and the client logs one error line for the refused request
+on each connection. The client floor stays `^2.39.1`. Tests and CI: a second leaf node, on NATS 2.11, in front of the
+test hub (#193).
+
+### Fixed
+
+- **`scheduled_messages` follows the JetStream the transport uses, not the release of the server it is connected to**
+  (#193). `setup()` and the send of a delayed message ask that JetStream for its API level (ADR-44), from the account
+  info, through the transport's own context, so under `jetstream_domain` or `jetstream_api_prefix`, once per
+  connection: level 2 or more (NATS 2.12 and later) has message schedules, 0, 1 or none does not. Up to 5.12.2 they
+  went by the version in the connected server's INFO, which on a leaf node is the leaf node's release. A leaf node
+  before 2.12 in front of a hub of 2.12 or later refused the setup and every delayed send, Symfony's delayed retries
+  with `retry_via: copy` among them, although the hub schedules and delivers them; it now sets up and sends. A leaf
+  node of 2.12 or later in front of an older hub let the setup write the stream before the client saw the hub ignore
+  `allow_msg_schedules`, and then every delayed send, which the hub stored and never delivered; both are now refused
+  before anything is written. A read the server refuses (a user without `$JS.API.INFO`) leaves the decision to the
+  INFO version for the rest of the connection, as up to 5.12.2; a JetStream error, a failure on the connection or a
+  timeout leave it to the version for that call, and the next one asks again; any other exception propagates. The
+  refusals keep their first words and then say what decided: `but the JetStream of this account reports API level
+  1, and message schedules need API level 2` (`reports no API level` before 2.11), or `but the connected server
+  reports 2.11.17, and the JetStream API level could not be read (<the client's reason>)`. The refusal of a delayed
+  send ends with `a JetStream without message schedules would store it and never deliver it`, where it said "this
+  server would store it". Measured with the official images (a hub with `domain: hub`, a leaf node without
+  JetStream): on a 2.11.17 leaf node in front of a 2.14.10 hub the setup gives the hub's stream
+  `allow_msg_schedules`, and two messages delayed 2 s arrive; a user there that may not publish to
+  `$JS.hub.API.INFO` is refused with the client's reason, and the client logs one error line for it; on a 2.14.10
+  leaf node in front of a 2.11.17 hub the setup and a delayed send are refused with level 1, and the hub has no
+  stream. `schedulesUnsupportedByTheServer()`.
+
+### Changed
+
+- **With `scheduled_messages`, the transport publishes to `$JS.API.INFO`** (#193), or to its form under the domain or
+  the prefix, once per connection: at the setup and at the first delayed send. "Permissions a Worker Needs" lists it.
+
+### Testing & CI
+
+- **A second leaf node, on NATS 2.11, in front of the test hub (#193):** `nats-leaf-old` (`tests/nats/docker-compose.yaml`,
+  port 4233, `nats-leaf.conf` with `--server_name nats-leaf-old`), pinned to `nats:2.11-alpine` so that `NATS_IMAGE`
+  does not move it. The Behat scenario `A transport with scheduled messages on a leaf node older than 2.12 sets up
+  and its delayed messages arrive through the hub` (`nats_leaf_node.feature`, `@leafnode @delayed`) runs on it, and
+  its step checks the leaf node's release. Both CI start steps wait for port 4233; the oldest-server job skips
+  `@delayed` and leaves the pinned server out of its version check, and its example `delayed-messages.php` still
+  runs the refusal on 2.10. The unit tests stub `accountInfo()` with a level where a `JetStreamContext` double meets
+  `scheduled_messages`, and the scripted server of `JetStreamDomainTest` takes the version of its INFO and answers
+  the account info request (`SubscriptionLimitNatsServer`).
+
+## [5.12.2] - 2026-12-02
+
+A **patch** release with one fix. A change of the leader of a worker's consumer in a cluster, after a crash of the
+server that led it on any release or a stop of it on nats-server 2.15.3, no longer ends the worker (#201): when the
+question the transport asks about a pull's 503 goes unanswered, as one asked during the change is, the transport asks
+once more, and a consumer either question finds makes that `get()` an empty one, of up to `request_timeout`, where up
+to 5.12.1 the 503 propagated and `messenger:consume` stopped, with `reconnect: true` too. A user who may pull but not
+ask for consumer info (#131) now gets a missing consumer's 503 after twice `request_timeout`, where it got it after
+`request_timeout`. Docs: "Automatic Reconnect", "Losing a Server" and the note on a server that stops in "Provisioning
+the Stream & Consumer" say what a change of the consumer's leader costs a worker (#201).
+
+### Fixed
+
+- **A change of a consumer's leader in a cluster no longer ends the worker** (#201). While the leader of a worker's
+  consumer changes, after a crash of the server that led it (nats-server 2.10.29 and 2.15.3) or a stop of it (2.15.3),
+  the cluster answers a pull with 503, the status of a missing consumer. The transport asks the client why
+  (`diagnoseNoResponders()`), and that question, asked during the change, goes unanswered: a member of the consumer's
+  group that is not its leader drops it. So the transport got `NoAnswer` after `request_timeout` (10 s by default) and
+  the 503 propagated, which ended a `reconnect: true` worker whichever server it was connected to (on loopback: every
+  crash measured, on both releases, and 7 of 8 stops on 2.15.3), where the README says such a worker polls on; the
+  example `handler-succeeding-during-failover` failed in CI with that 503. The transport now asks once more after
+  `NoAnswer`, and reads `ConsumerFound`, the answer to either question, as an empty batch, as it reads
+  `ServerGoingAway`; with `auto_setup` nothing is provisioned again. `pullMetAServerGoingAway()` is
+  `pullMetAServerGoingAwayOrALeaderChange()` now. Every other cause keeps its reading: a 404 or another JetStream error
+  keeps the 503's, and so does `NoAnswer` twice, after twice `request_timeout`, as for a user who may pull but not ask
+  for consumer info (#131), whose missing consumer's 503 now propagates after twice `request_timeout`.
+  `GracefulStopPullTest` covers each order of answers with doubles, and the real client over a scripted server that
+  leaves the first question unanswered (`SubscriptionLimitNatsServer::$unansweredConsumerInfoQuestions`).
+
+## [5.12.1] - 2026-12-01
+
+A **patch** release with one fix. With `retry_via: nak` and `jetstream_domain` or `jetstream_api_prefix` set, the
+warning about a consumer the worker's user may not read now names the subject the server refused, the one to grant:
+`$JS.<domain>.API.CONSUMER.INFO.<stream>.<consumer>` or `<prefix>.CONSUMER.INFO.<stream>.<consumer>`, where up to
+5.12.0 it named `$JS.API.CONSUMER.INFO.<stream>.<consumer>`, a subject the transport does not use then (#194). Without
+either option the warning is unchanged. Docs: "Permissions a Worker Needs" says that either option moves every
+JetStream API subject of its list, and "JetStream Domains and Leaf Nodes" gives a worker's grants on a leaf node and
+through an account import (#194).
+
+### Fixed
+
+- **The unreadable-consumer warning names the subject under `jetstream_domain` or `jetstream_api_prefix`** (#194).
+  With `retry_via: nak`, when a consumer could not be read because the user may not ask for consumer info, the
+  warning named the fixed subject `$JS.API.CONSUMER.INFO.<stream>.<consumer>`, even with `jetstream_domain` or
+  `jetstream_api_prefix` set, where the subject the server actually refused, and the one to grant, was
+  `$JS.<domain>.API.CONSUMER.INFO.<stream>.<consumer>` or `<prefix>.CONSUMER.INFO.<stream>.<consumer>`.
+  `warnThatTheConsumerCouldNotBeRead()` now names the subject the `PermissionViolationException` carries
+  (`$failure->getSubject()`), the same one the refused-pull error already named.
+
+### Documentation
+
+- **"Permissions a Worker Needs" and "JetStream Domains and Leaf Nodes" name the subjects `jetstream_domain` and
+  `jetstream_api_prefix` change** (#194). The permissions list named every JetStream API subject under `$JS.API.`;
+  with either option set, every one of them goes out under `$JS.<domain>.API.` or under the prefix instead, and
+  that is the subject to grant, since the server checks the subject the transport publishes to. "Permissions a
+  Worker Needs" now says so, with an example and a link to "JetStream Domains and Leaf Nodes", which gets the
+  worker's grants on a leaf node (`jetstream_domain`) and through an account import (`jetstream_api_prefix`),
+  measured end to end on nats-server 2.10.29, 2.11.17, 2.12.15, 2.14.10 and 2.15.3.
+
+## [5.12.0] - 2026-12-01
+
+A **minor** release with one new option. `inbox_prefix` puts every inbox the transport's client subscribes to, the
+request inbox and each pull's, under a prefix of its own, so that a worker's NATS user can be granted `<prefix>.>`
+instead of `_INBOX.>`, the grant that also lets it subscribe to the replies of every other client of the account
+that keeps the default prefix (#195). A user limited that way could not set up, send, pull or count before; without
+the option nothing changes. The transport now requires `idct/php-nats-jetstream-client` `^2.39.1`, the first release
+whose pull inbox follows the prefix. Tests and CI: the functional test app runs the unit tests' client release
+(#185), the Behat step that starts the signing service reads a split line (#188), a cluster example that fails says
+why (#180), and the scripted lame-duck session follows client 2.37.1 (#191).
+
+### Added
+
+- **`inbox_prefix`: a worker's user can be limited to its own inbox prefix instead of `_INBOX.>`** (#195). Every
+  connection of the transport subscribed its request inbox and its pull inboxes under the client's `_INBOX`, so its
+  NATS user needed the grant `_INBOX.>`, which also lets it subscribe to the replies of every other client of the
+  account that keeps that prefix, the messages their pulls receive included. A user whose only subscribe grant is its
+  own prefix could not use the transport: `setup()` and `send()` failed on the request inbox, every `get()` on
+  `_INBOX.JS.FETCH.<id>`, and `messenger:stats` showed 0. The new option, from the options, the DSN query or
+  `%env()%`, is handed to the client's `NatsOptions::inboxPrefix`, which puts the request inbox under
+  `<prefix>.<id>.*` and, from client 2.39.1, the pull inbox under `<prefix>.JS.FETCH.<id>`, so one grant of
+  `<prefix>.>` covers both. Without it the client keeps `_INBOX`. The builder trims the value and refuses an empty or
+  blank one and one that is not a subject of non-empty tokens without whitespace, control characters, `*` or `>`, so a
+  leading, trailing or double dot fails when the transport is built rather than at each worker's first request, where
+  the client would refuse it. `assertInboxPrefix()`.
+
+### Changed
+
+- **`idct/php-nats-jetstream-client` `^2.39.1`** (#195), in `composer.json` and in the functional test app: 2.39.1 is
+  the first release whose pull inbox follows the inbox prefix; before it, a pull of a transport with `inbox_prefix`
+  still subscribed under `_INBOX` and was refused. `composer update` installs it.
+
+### Testing & CI
+
+- **A user limited to its own inbox prefix (#195):** the plain test server gets a user `own_inbox` whose only subscribe
+  grant is `own_inbox.>` (`tests/nats/nats.conf`). The Behat feature `nats_inbox_prefix.feature` sets up, sends,
+  consumes, acknowledges and counts as that user with `inbox_prefix: own_inbox`, and checks that its send fails naming
+  `_INBOX.>` without the option; the example `inbox-prefix.php` does the same through the transport directly, with
+  `setup()`, a pull and the count as well. `InboxPrefixTest` covers the builder's hand-over and refusals and runs the
+  real client over a scripted server, which sees every inbox under the prefix.
+- **A client release published mid-run no longer turns the 8.5 leg red (#185):** the root installs
+  `idct/php-nats-jetstream-client` when the job starts, the functional test app after the mutation tests, about 15
+  minutes later; a release published in between made the functional test app lock a newer client than the unit
+  tests ran, which the step "Check the functional test app runs the client release under test" then failed. A new
+  step, "Use the unit tests' client release in the functional test app" (`.github/workflows/ci.yml`), runs right
+  after `Install functional test dependencies` in both legs and partially updates the functional test app to the
+  exact release `composer show` reports for the root, which changes nothing when no release came out in between.
+  The check now also refuses an empty release read from either side, so a `composer show` output it cannot parse
+  fails the job instead of comparing two empty strings as equal.
+- **The Behat step that starts the signing service matches a split "listening on" line** (#188). The service
+  writes the line with one output call per `echo()` argument, so the port can arrive in a chunk of its own, or
+  split across chunks on a loaded runner. The step matched each chunk alone (`aSigningServiceHoldsTheSeedOf()`,
+  `tests/functional/tests/Behat/NatsSetupContext.php`), so a split line left it waiting for the service's 300 s
+  lifetime, then failing with `The signing service did not start:` and nothing after the colon (both push runs on
+  `main` of #169's and v5.11.1's merges went red this way). It now matches `$process->getOutput()`, everything the
+  process has printed so far, against the whole line (`/^listening on (\d+)\n/m`), and its exception names the
+  exit code and both outputs, so the next failure of this kind says why.
+- **A cluster example that fails says why** (#180). The examples on the test cluster failed in CI now and then, on
+  heads whose change had nothing to do with them, in three of five such runs with `exit 124` and no output: the first
+  wait took up to 60 s per server, and the runner stopped an example at 60 s. Every wait of an example (`waitUntil()`) now
+  gives up by the deadline the runner exports, 10 s before its limit (`EXAMPLE_DEADLINE`), prints its message at once,
+  and cuts the request timeout of its checks to what is left of it. The first wait of a cluster example
+  (`requireTestCluster()`) takes up to 20 s for the three servers together and names each server that did not create a
+  stream with three replicas, with the error of its last try, and the first cluster example of a run that gives up on a
+  wait prints how each server sees the cluster (meta leader, peers, routes) and the last 30 lines of each server's log.
+  The runner shows a failed example's whole output, and its first PHP fatal error on the `FAIL` line: the last 20 lines
+  it kept lost the message of an exception 17 frames deep, or of one followed by a second from a `finally`. The three
+  failover examples take the stream's leader from the `leader` field alone and wait for one, other than the stopped
+  server after the failover: by a reading of the server's source (v2.10.29), not reproduced, while a stream has no
+  leader a member of its group answers its info with every peer as a replica, sorted by name, and the first of them was
+  taken for the leader. What the examples assert is unchanged. The cause of the silent timeouts is not known yet; the
+  next red run names it.
+- **`GracefulStopPullTest`'s lame-duck case follows client 2.37.1's lame-duck behaviour** (#191). Since
+  php-nats-jetstream-client 2.37.1 a lame-duck notice moves nothing on its own: the client stays on the server
+  until it closes the connection (php-nats-jetstream-client#265), where earlier releases moved to the named server
+  at the notice itself. The scripted server (`SubscriptionLimitNatsServer::LAME_DUCK_TO_ANOTHER_SERVER`) sent the
+  notice and never closed, so `testWithTheRealClientAndReconnectARefusedQuestionOnAServerGoingAwayIsAnEmptyBatchWhileTheNextDialIsHeld`'s
+  lame-duck data set never reached the held dial on 2.37.1 and later, failing the PHP 8.5 leg of every run since the
+  release. It now closes the connection at the client's next read of the session that sent the notice, as
+  nats-server closes it at the end of its grace period, and the case also asserts that the notice reached the
+  client as one `LameDuck` connection event (none in the close data set). Run in copies of `main` with the client at
+  2.36.1, 2.36.7, 2.37.0, 2.37.1 and 2.38.0: the method green 20 of 20 on each, `composer test` green, and
+  `php scripts/run-tests-with-pauses.php --filter GracefulStopPullTest` green 10 of 10.
 
 ## [5.11.1] - 2026-11-30
 

@@ -60,7 +60,7 @@ foreach (['symfony', 'nats'] as $retryHandler) {
     $setup->close();
 
     // The worker connects to the server that leads the stream, the one its handler stops.
-    $leader = streamPeers(clusterStreamInfo($stream))[0];
+    $leader = waitForStreamLeader($stream);
     $logger = new ExampleLogger();
     $worker = new NatsTransport(
         clusterDsn($leader, $stream, $query),
@@ -100,9 +100,8 @@ foreach (['symfony', 'nats'] as $retryHandler) {
         (new Worker(['nats' => $worker], $bus, $dispatcher))->run(['sleep' => 100000]);
 
         $waited = count($attempts) >= 2 ? $attempts[1] - $failedAt : 0.0;
-        $info = clusterStreamInfo($stream, $leader === 'nats_cluster_1' ? 'nats_cluster_2' : 'nats_cluster_1');
-        $newLeader = streamPeers($info)[0] ?? 'none';
-        $consumer = withClusterJetStream($newLeader === 'none' ? 'nats_cluster_1' : $newLeader, static fn (JetStreamContext $jetStream): array => $jetStream->getConsumer($stream, 'client')->await()->raw);
+        $newLeader = waitForStreamLeader($stream, $stopped);
+        $consumer = withClusterJetStream($newLeader, static fn (JetStreamContext $jetStream): array => $jetStream->getConsumer($stream, 'client')->await()->raw);
 
         // symfony mode: the retry copy is stored at once (scheduled messages are off, so its delay stamp has no
         // effect), well before request_timeout (10 s). nats mode: the message comes back after nak_delay (1 s).

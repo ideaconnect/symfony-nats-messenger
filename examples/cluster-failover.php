@@ -44,7 +44,7 @@ $setup->setup();
 $setup->close();
 
 // The worker connects to the server that leads the stream, the one stopped below.
-$leader = streamPeers(clusterStreamInfo($stream))[0];
+$leader = waitForStreamLeader($stream);
 $logger = new ExampleLogger();
 $worker = new NatsTransport(
     clusterDsn($leader, $stream, $replicas),
@@ -57,10 +57,11 @@ $worker = new NatsTransport(
 $emptyPulls = 0;
 $consume = static function (int $count) use ($worker, &$emptyPulls): array {
     $received = [];
-    $deadline = microtime(true) + 60;
+    $start = microtime(true);
+    $deadline = deadlineIn(60);
     while (count($received) < $count) {
         if (microtime(true) > $deadline) {
-            throw new RuntimeException(sprintf('expected %d messages within 60 s, got [%s]', $count, implode(', ', $received)));
+            throw new RuntimeException(sprintf('expected %d messages within %.0f s, got [%s]', $count, $deadline - $start, implode(', ', $received)));
         }
         $envelopes = iterator_to_array($worker->get(), false);
         $emptyPulls += $envelopes === [] ? 1 : 0;
@@ -95,8 +96,7 @@ try {
     $worker->send(new Envelope(new ExampleMessage('order 5')));
     $after = [...$after, ...$consume(1)];
 
-    $info = clusterStreamInfo($stream, $stopped === 'nats_cluster_1' ? 'nats_cluster_2' : 'nats_cluster_1');
-    $newLeader = streamPeers($info)[0] ?? 'none';
+    $newLeader = waitForStreamLeader($stream, $stopped);
 
     if ($before !== ['order 1', 'order 2'] || $after !== ['order 3', 'order 4', 'order 5'] || $newLeader === $stopped || !$logger->logged('Reconnected')) {
         throw new RuntimeException(sprintf('expected orders 1-2 before and 3-5 after the failover, a new leader and a logged reconnect; got [%s], [%s], leader %s, log: %s', implode(', ', $before), implode(', ', $after), $newLeader, implode(' | ', $logger->lines)));
