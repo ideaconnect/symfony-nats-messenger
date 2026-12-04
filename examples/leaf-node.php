@@ -83,6 +83,9 @@ try {
             $transport->ack($envelope);
         }
     }
+    // Nothing waits for a plain ACK, so the hub can still count a message for a moment after ack() returned. A lost
+    // ACK keeps it counted for good.
+    waitUntil('the hub to count both messages as acknowledged', 10, static fn (): bool => $transport->getMessageCount() === 0);
     $left = $transport->getMessageCount();
 
     // The stream is the hub's: a client on the hub itself sees it, with no domain at all.

@@ -218,6 +218,14 @@ apply only with the option on.
   level 2. Up to 5.12.2 it read `serverInfo()->version`, the leaf node's release on a leaf node; that version still
   decides when the level cannot be read (a refusal for the connection, other failures for one call), and a server
   that gives no version, or one that cannot be read, is then let through.
+- **Consumer filters on a JetStream before NATS 2.10:** it ignores `filter_subjects` and leaves the consumer without a
+  filter, reading the whole stream (#112; measured on 2.9.25 with client 2.30.1, while 2.32.0 and later refuse the
+  request before sending it). `setup()` tells such a JetStream by the stream it returns, the create's reply or the
+  stream as it exists before the update: from 2.10.0 on its config has `compression` (#212). It refuses
+  `additional_subjects` there, before the update and before the consumer (a new stream is created first), and
+  otherwise sends `filter_subject` with the topic, which 2.9.25 takes as a change of the filter. On 2.10 and later it
+  writes the union of the configured filters and the live consumer's, with or without the option (#111, PR #100). Up
+  to 5.16.0 the connected server's version decided, which on a leaf node under `jetstream_domain` is the leaf node's.
 - **Keepalive:** Symfony invokes it from SIGALRM. It queues `inProgress()->ignore()` without
   awaiting, pinging, or connecting, because a signal handler cannot switch fibers (#48).
   The event loop must run for the queued write to leave. Plain blocking PHP work therefore
@@ -229,8 +237,10 @@ apply only with the option on.
   own bookkeeping once it stops, so none of them is ACKed, NAKed, TERMed or kept alive, on any release.
 - **Deduplication:** `deduplicate` adds a sendable `DeduplicationIdStamp` before encoding.
   An application-supplied stamp works with the option off too. Wire ID is
-  `<id>:<topic>:<retry count>`, plus `:failed:<original receiver>` for a failure copy. JetStream
-  deduplicates per stream; subject and original receiver prevent legitimate copies being dropped.
+  `<id>:<subject>:<retry count>`, plus `:failed:<original receiver>` for a failure copy. The subject is
+  the resolved publish subject (topic, `NatsSubjectStamp`, or the received subject on a retry; the
+  schedule target for a delayed message, never `{topic}.delayed.{uuid}`). JetStream deduplicates per
+  stream; subject and original receiver prevent legitimate copies being dropped.
   Automatic stamps cannot deduplicate a newly constructed envelope after an uncertain publish;
   applications must retain a stable ID for that. The 5.4.1 ID change matters in rolling upgrades.
 - **Scheduling:** enabled positive delays publish to `{topic}.delayed.{uuid}`, with `Nats-Schedule`
@@ -397,6 +407,9 @@ for longer than a short budget: `ReconnectModeTest` failed that way at load 7 an
 
 Two findings from the examples, measured on NATS 2.10.29. A plain ACK is not applied when `ack()` returns: the count read right
 after it still included the message in 102 of 400 tries in a tight loop, for at most 3 ms, and in none of 400 with `ack_sync`.
+Through a leaf node with `jetstream_domain`, the count still included the message in 18, 22 and 10 of 2000 tries (2.10.29,
+2.12.15, 2.15.3) against 0, 1 and 1 on the hub directly, each for under 1 ms (loopback, release binaries, #182), and
+`leaf-node.php` waits for that reason.
 After a server rejoins a cluster and answers JetStream requests, creating a stream with three replicas can still fail for a
 moment with `no suitable peers for placement, peer offline`, while the meta leader's `/jsz` shows every peer online and
 current, so `waitForClusterServer()` tries a real placement. That was not seen on 2.15.
@@ -852,7 +865,13 @@ These are posted recommendations; the tests and proposed issue-summary edits are
   157 of 157 on nats-server 2.10.29; 33 of 33 examples on each job. The PHP 8.5 job finished in 36 minutes.
 - `stream_metadata` decides by the connected server's version, as `scheduled_messages` did up to 5.12.2: the API level
   cannot tell 2.9 from 2.10, which both report none. On a leaf node under `jetstream_domain` that is the leaf node's
-  release (#204).
+  release (#204). Since #204 (after 5.15.0): a connected server before 2.10 is refused only after the JetStream API
+  level was read and is not 1 or more (a hub of 2.11 or later lets a leaf node of 2.9 through), one read per
+  connection shared with `scheduled_messages` (`jetStreamApiLevel()`); a hub before 2.10 behind a newer leaf node
+  fails the setup after the write, by the `metadata` of the returned stream (`assertTheStreamKeptItsMetadata()`). A
+  leaf node of 2.9 in front of a hub of 2.10 is still refused. Measured on release binaries (leaf node / hub, level
+  read through the leaf node): 2.9.25 / 2.11.17 level 1, 2.9.25 / 2.15.3 level 5, 2.9.25 / 2.10.29 none; leaf nodes of
+  2.10.29, 2.11.17 and 2.15.3 in front of a 2.9.25 hub get no `metadata` in the reply of the create.
 - Running the unit suite in a container as root fails one data set of `CredsFileOptionTest` (an unreadable file is
   accepted: root reads it); run it as the user (`podman run --userns=keep-id`). No user here is in the `docker` group,
   so Behat and the examples are CI's unless the fixtures run under podman.
@@ -860,3 +879,84 @@ These are posted recommendations; the tests and proposed issue-summary edits are
 - Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
   git did not move its entries into `[5.14.0]` without a conflict marker. Their README bullets go into a new "Upgrading
   from 5.14.0" section, and their lines that say "up to 5.13.0" about a behaviour they change say 5.14.0.
+
+## Dated snapshot: 2026-12-03
+
+- **5.15.0, a minor release,** ships per-message subjects (#100, by Adrian Brajković): `NatsSubjectStamp`, the
+  `additional_subjects` option (the stream's subjects and the one consumer's `filter_subjects`, refused before NATS
+  2.10 by the connected server's release), `NatsReceivedSubjectStamp` for Symfony's retry, `Nats-Msg-Id` naming the
+  delivered subject, and `setup()` keeping the filters of an existing consumer for every transport; the test fix
+  (#203); and CI's time caps, raised by #178. The review's issues #110, #111 and #112 were answered on the
+  contributor's branch. The team's merges of `main` into that branch waited for the automation's rule on workflow
+  files, which since 2026-12-03 lets a merge of the base through when the pushed head's workflow files are exactly the
+  base's; the last merges are `5745d23` (`main` at `2543ae7`) and, after the cut, the one of `main` at `d8f736a`
+  (#178). The changelog cut is on the branch of #100, and the tag is on its merge commit.
+- Its checks, on PR #100's CI (run 47033401387, head 61a51af; the cut adds only docs): PHPStan clean; 1956 tests on
+  PHP 8.5 with client 2.42.1 and Symfony Messenger 8.2.0, also stopped at random moments, and 1955, 8 of them skipped,
+  on PHP 8.2 with the lowest releases (client 2.39.1, Messenger 7.4.0); coverage 99.84 % (1891/1894); Infection killed
+  2331 of 2361 mutants, the same 30 survivors as `main`'s push run of 2543ae7 (none on a line #100 adds); Behat 173 of
+  173 on PHP 8.2 and 163 of 163 on nats-server 2.10.29; 34 of 34 examples on both. The PHP 8.5 job stopped at its
+  40-minute cap inside Behat, in `nats_term.feature`, after `nats_subjects.feature` had passed and with nothing
+  failed; #178 then raised that cap to 50 minutes, and `main` with that change was merged into the branch before the
+  release.
+- `additional_subjects` decided by the connected server's version up to 5.16.0, as `stream_metadata` did up to 5.15.0:
+  on a leaf node under `jetstream_domain` that is the leaf node's release. #212 (after #204) made it decide by the
+  stream the JetStream returns (`compression` in its config from 2.10 on), which tells 2.9 from 2.10 where the API
+  level cannot; `stream_metadata` still refuses a leaf node of 2.9 in front of a hub of 2.10.
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.15.0]` without a conflict marker. Their README bullets go into a new "Upgrading
+  from 5.15.0" section, and their lines that say "up to 5.14.0" about a behaviour they change say 5.15.0.
+- **5.16.0, a minor release,** ships #204 (PR #210): before it refuses `stream_metadata` on a connected server before
+  2.10, `metadataUnsupportedByTheServer()` asks for the JetStream API level (`jetStreamApiLevel()`, the one read per
+  connection it shares with `scheduled_messages`), and `assertTheStreamKeptItsMetadata()` fails `setup()` when the
+  stream the create or the update returns lacks an entry the option sets. A minor, not a patch, as 5.13.0 was: on a
+  connected server before 2.10 the transport sends a request a restricted user must be granted, and a setup that
+  succeeded behind a leaf node of 2.10 or later in front of a hub before 2.10 now fails. It also ships what was merged
+  after 5.15.0 without a release: #129's typed reads, #182's example fix and the docs of #128 and #186. The changelog
+  cut is on the branch of #210, and the tag is on its merge commit.
+- Its checks, on PR #210's CI (run 47193150730, head 897a1f9; the cut adds only docs): PHPStan clean; 1976 tests on
+  PHP 8.5 with client 2.42.1 and Symfony Messenger 8.2.0, also stopped at random moments, and 1975, 8 of them skipped,
+  on PHP 8.2 with the lowest releases (client 2.39.1, Messenger 7.4.0); coverage 99.84 % (1919/1922); Infection killed
+  2339 of 2374 mutants: the 29 survivors of `main`'s push run of 26ef662, and 6 on lines #210 adds, which change
+  nothing today (the `(string)` cast of a missing entry's name, which `implode()` makes anyway, and 5 in the fallback
+  text for a `metadata` refusal the transport did not make, which no client release makes yet; a follow-up issue asks
+  for the cast's removal and a test of that text); Behat 173 of 173 on both PHP jobs and 163 of 163 on nats-server
+  2.10.29; 34 of 34 examples on each job. The PHP 8.5 job finished in 38 minutes.
+- The leaf node and hub pairs, measured at the review on release binaries (leaf node / hub, two setups each): 2.9.25 /
+  2.11.17 and 2.9.25 / 2.15.3 set the stream up with its entry; 2.9.25 / 2.10.29 and 2.9.25 / 2.9.25 are refused before
+  the write, saying that no API level was reported; leaf nodes of 2.10.29, 2.11.17 and 2.15.3 in front of 2.9.25 fail
+  after the create, and 2.11.17 / 2.9.25 after the update of a stream that existed; a user who may not publish to
+  `$JS.hub.API.INFO` is refused with the client's reason. A leaf node of 2.9.25 got one `$JS.hub.API.INFO` request per
+  connection, and a leaf node of 2.10 or later none.
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.16.0]` without a conflict marker. Their README bullets go into a new "Upgrading
+  from 5.16.0" section, and their lines that say "up to 5.15.0" about a behaviour they change say 5.16.0.
+
+## Dated snapshot: 2026-12-04
+
+- **5.17.0, a minor release,** ships #212 (PR #215): `setup()` tells a JetStream before NATS 2.10 by the stream it
+  returns (`jetStreamPredatesFilterSubjects()`: `compression` in the config of the create's reply, or of the stream as
+  it exists before the update), not by the connected server's version; with `additional_subjects` it refuses there,
+  and the same answer decides the filter union of every transport. A minor, as 5.16.0 was: a setup refused behind a
+  leaf node of 2.9 in front of a newer hub now succeeds, one behind a leaf node of 2.10 or later in front of a hub
+  before 2.10 is refused before the consumer, and on a plain server before 2.10 a new stream is now created before
+  the refusal. It also ships what was merged after 5.16.0 without a release: #211's test and #209's docs. The
+  changelog cut is on the branch of #215, and the tag is on its merge commit.
+- Its checks, on PR #215's CI (run 47249537355, head 3b1e568; the cut adds only docs): PHPStan clean; 1986 tests on
+  PHP 8.5 with client 2.42.1 and Symfony Messenger 8.2.0, also stopped at random moments, and 1985, 8 of them skipped,
+  on PHP 8.2 with the lowest releases (client 2.39.1, Messenger 7.4.0); coverage 99.84 % (1927/1930); Infection killed
+  2345 of 2374 mutants, the same 29 survivors as `main`'s push run of 61be39f (none on a line #215 adds); Behat 173 of
+  173 on both PHP jobs and 163 of 163 on nats-server 2.10.29; 34 of 34 examples on each job. The PHP 8.5 job finished
+  in 40 minutes.
+- The leaf node and hub pairs, measured at the review on release binaries with the PR's code (leaf node / hub, two
+  setups each, a new stream and one a second transport shares): a leaf node of 2.9.25 in front of 2.10.29, 2.11.17 and
+  2.15.3 sets up with `filter_subjects` [topic, pattern]; leaf nodes of 2.10.29 and 2.15.3 in front of 2.9.25 are
+  refused, before the update with the stream and the consumer untouched, or after the create with no consumer, and
+  2.9.25 / 2.9.25 the same. Without the option a consumer with two filters keeps both behind a leaf node of 2.9.25 in
+  front of 2.10.29, 2.11.17 and 2.15.3, and a topic renamed through a leaf node of 2.10.29 or 2.15.3 in front of 2.9.25
+  sets up with the topic alone. These 28 rows equal those of the stand-in the triage of #212 measured, apart from the
+  message. `per-message-subjects.php` on a plain 2.9.25 server, which CI does not run: the stream with the topic and
+  the pattern, no consumer, and the refusal; the example of 5.17.0 fails against 5.16.0's `src/`.
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.17.0]` without a conflict marker. Their README bullets go into a new "Upgrading
+  from 5.17.0" section, and their lines that say "up to 5.16.0" about a behaviour they change say 5.17.0.

@@ -16,6 +16,178 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   connection the transport has. Nothing changes when the notice names no other server (a lone server,
   `no_advertise`), nor without `reconnect`.
 
+## [5.17.0] - 2026-12-04
+
+A **minor** release with one fix that changes when `setup()` refuses `additional_subjects` and which filters it
+writes for a consumer (#212). `setup()` now tells a JetStream before NATS 2.10 by the stream it returns, the create's
+reply or the stream as it exists before the update (from 2.10 on its config has a `compression` setting), not by the
+release of the connected server, which on a leaf node under `jetstream_domain` is the leaf node's. A leaf node of 2.9
+in front of a hub of 2.10 or later now sets up. A leaf node of 2.10 or later in front of a hub before 2.10, where
+5.16.0 rewrote the consumer without any filter and then failed, is refused before the consumer is touched. On a plain
+server before 2.10 a new stream is now created before the refusal, without its consumer. No request is added
+(README, "Upgrading from 5.16.0"). The client floor stays `^2.39.1`. Also in this release: a test for the fallback
+text of a `metadata` refusal and one cast less (#211), and docs/TESTS.md and STRUCTURE.md after #208 (#209).
+
+### Fixed
+
+- **`additional_subjects` on a leaf node under `jetstream_domain` follows the hub's JetStream (#212).** `setup()` no
+  longer decides by the connected server's release: it reads the stream the JetStream returns, the create's reply or,
+  for a stream that exists, the stream before the update, whose config has a `compression` setting from NATS 2.10 on.
+  A leaf node before 2.10 in front of a hub of 2.10 or later was refused and now sets up. A leaf node of 2.10 or later
+  in front of a hub before 2.10 passed the old check: the stream gained the patterns, the consumer was rewritten
+  without any filter, so it read the whole stream, and the setup then failed. It is now refused before the consumer
+  is touched, and before the update of a stream that exists. The same answer decides, for every transport, whether an
+  existing consumer keeps its filters: a leaf node before 2.10 in front of a newer hub narrowed them to the topic, and
+  a topic renamed through a newer leaf node in front of a hub before 2.10 failed the setup and left the consumer
+  without a filter. On a plain server before 2.10 a new stream is now created before the refusal, without its
+  consumer. The message keeps its first words and now names the stream and what was written, and the text for a
+  refusal of the client no longer calls the connected server's release too old (README, "Upgrading from 5.16.0").
+
+### Testing & CI
+
+- **A test for the fallback text of a `metadata` refusal the transport did not make, and one cast less (#211).**
+  `testSetupDescribesAStreamMetadataRefusalItDidNotMake` checks the whole message `describeUnsupportedFeature()`
+  builds from the exception's server version for such a refusal, which no supported client release raises yet. The
+  `(string)` cast in `assertTheStreamKeptItsMetadata()` is gone: `implode()` turns an integer name into the same
+  string, so no test could tell it was there.
+
+### Documentation
+
+- **docs/TESTS.md and STRUCTURE.md after #208**: the list of surviving mutants drops the replica-count mutant #208
+  removed (29 survive, 23 of them equivalent), and STRUCTURE.md says that filterSubjectsOf() still reads a
+  consumer's filters through TypeCoercion (#209).
+
+## [5.16.0] - 2026-12-03
+
+A **minor** release with one fix that changes when `setup()` refuses `stream_metadata` and what it asks of the server
+(#204). On a leaf node under `jetstream_domain`, the release of the hub that holds the stream now decides where it
+can. Before it refuses a connected server older than 2.10, `setup()` asks the JetStream the transport uses for its API
+level (ADR-44), once per connection and shared with `scheduled_messages`, and goes on at level 1 or more (NATS 2.11
+or later): a leaf node of 2.9 in front of a hub of 2.11 or later now sets the stream up. After the create or the
+update, `setup()` fails when the stream it gets back lacks an entry the option sets: a hub before 2.10 behind a leaf
+node of 2.10 or later drops them, and 5.15.0 set such a stream up without them. A leaf node of 2.9 in front of a hub
+of 2.10 is still refused. On a connected server before 2.10 the transport's user now publishes to `$JS.API.INFO`, or
+its form under the domain or the prefix; without that permission the setup is refused, as in 5.15.0. A connected
+server of 2.10 or later gets no new request (README, "Upgrading from 5.15.0"). The client floor stays `^2.39.1`. Also
+in this release: JetStream answers are read through the client's typed readers (#129, no behavior change), the
+`leaf-node.php` example waits for its count (#182), and the README and the lists of feature files gain what #128 and
+#186 asked for.
+
+### Changed
+
+- **JetStream answers are read through the client's typed readers** (internal, no behavior change): the
+  consumer's max_deliver, filters, replay policy and description and the stream's retention, replicas and
+  cluster (#129).
+
+### Fixed
+
+- **`stream_metadata` on a leaf node under `jetstream_domain` follows the hub's JetStream where it can (#204).** On a
+  connected server before 2.10, `setup()` now asks for the JetStream API level of the JetStream it uses before it
+  refuses the option, and goes on at level 1 or more (NATS 2.11 or later): a leaf node of 2.9 in front of a newer hub
+  was refused. The level is read once per connection, shared with `scheduled_messages`, and a refusal says what the
+  read gave. After the create or the update, `setup()` now fails when the stream it gets back lacks an entry the option
+  sets: a hub before 2.10 behind a leaf node of 2.10 or later dropped them, and the setup succeeded. A leaf node of 2.9
+  in front of a hub of 2.10 is still refused, as neither reports a level.
+
+### Testing & CI
+
+- **The `leaf-node.php` example no longer fails now and then (#182).** It read the queue depth right after the plain ACKs,
+  which nothing waits for. It now waits for the count to reach 0, and a lost ACK still fails it.
+
+### Documentation
+
+- **README, "Keeping a message Symfony gives up on"**: a new part of "Retry Handler Behavior" on the two setups that
+  keep a message Symfony gives up on, which #119's `give_up_via: nak` would have kept on a work-queue or interest
+  stream: a failure transport on a NATS stream of its own, with what Symfony's commands do on it (`messenger:stats`
+  counts it and `messenger:consume` handles it; `messenger:failed:retry` without ids takes one message per run, in an
+  interactive terminal; `messenger:failed:show`, `messenger:failed:remove` and a retry by id refuse it), and a stream
+  with limits retention. The "Rejected Alternatives" entry of `docs/PRs/PR-113-symfony-retry-via.md` points to it
+  (#128).
+- **The lists of feature files name `nats_retry_via_consumer_info.feature` and `nats_inbox_prefix.feature`** (#186):
+  the feature file 5.11.1 added for #127 is now in `STRUCTURE.md`'s list of feature files and in the table of
+  `tests/functional/README.md`, and the one 5.12.0 added for #195 is in `STRUCTURE.md`'s list as well.
+
+## [5.15.0] - 2026-12-03
+
+A **minor** release with per-message subjects (#100, by Adrian Brajković): a `NatsSubjectStamp` publishes one
+message to a subject other than the topic, and the new option `additional_subjects` lists the patterns those subjects
+fall under, so the stream holds them and the transport's one durable consumer reads them with the topic, in stream
+order. With the option, `setup()` needs NATS 2.10 or later, and the option is rolled out before the code that stamps
+messages (README, "Upgrading from 5.14.0"). Without the option, one change shows on an existing deployment: `setup()`
+keeps the filters of a durable consumer that exists, so a topic renamed in the DSN is added beside the old one on
+NATS 2.10 and later instead of replacing it. Messages without a stamp keep their `Nats-Msg-Id`. The review's issues
+#110, #111 and #112 are answered on the branch. Tests and CI: the two `connectIfNeeded()` calls in front of the
+`scheduled_messages` check have tests again (#203), and CI's time caps are raised (#178).
+
+### Added
+
+- **Per-message subjects: `NatsSubjectStamp` and the `additional_subjects` option.** The topic in the DSN stays the
+  default publish subject. A `NatsSubjectStamp` publishes one message to another subject, such as `orders.updated.42`
+  for one entity. `additional_subjects` lists the patterns those subjects fall under: `setup()` adds them to the stream,
+  and the transport's one durable consumer filters on the topic and the patterns with `filter_subjects` (NATS 2.10+), so
+  every message still goes through one consumer in stream order. Without the option a new consumer gets its single
+  `filter_subject`, as before; one that exists keeps its filters (see `### Changed`). A transport uses the stamp only
+  for a subject its consumer reads, the topic or one a pattern matches, and publishes any other stamped message to its
+  topic, so a message routed to several transports reaches each of them once. `get()` records the subject a message
+  arrived on in a `NatsReceivedSubjectStamp`, and Symfony's retry goes back to that subject. A retry is an envelope a
+  worker received (its `ReceivedStamp`) re-sent with a retry count, the one rule the transport applies to the subject
+  and, in nats mode, to the copy it leaves out. A copy for a failure transport goes to that transport's topic. A delayed
+  stamped message waits under the topic and is delivered to the stamped subject. `setup()` adds the patterns to an
+  existing durable consumer as well and keeps the filters it finds there, as it keeps the stream's subjects, so a
+  process whose configuration lacks a pattern does not narrow the consumer. A removed pattern stays on the consumer and
+  the stream; the README describes draining it first and removing it by hand. Upgrade note: a process of 5.14.0 or older
+  that runs `setup()` writes the topic as the consumer's only filter, and messages stamped meanwhile are never
+  delivered, so roll the option out before the code that stamps messages and back out in reverse (README, "Rolling it
+  out and back"). The entries are checked when the transport is built: one that is not a subject pattern, or that
+  overlaps the topic, another entry or the subjects scheduled messages wait on, is refused by name. `setup()` refuses
+  the option on a server before NATS 2.10, which would ignore the filters and leave the consumer reading the whole
+  stream. The stamp refuses a subject a message cannot be published to (empty, whitespace, an empty token, a `*` or `>`
+  in a token) with an `InvalidArgumentException`.
+
+### Changed
+
+- **`Nats-Msg-Id` names the subject the message is delivered to, not the topic:** `<id>:<subject>:<retry count>`.
+  With `NatsSubjectStamp` one transport publishes to many subjects, and an id naming only the topic made JetStream
+  drop the copy one deduplication id sent to a second subject. The subject is the topic, the stamped subject or,
+  for Symfony's retry, the subject the message arrived on; for a delayed message it is the schedule's target.
+  Messages without a stamp keep the ids they had.
+- **`setup()` keeps the filters of a durable consumer that exists, for every transport, with `additional_subjects`
+  or without.** It writes the union of the configured filters and the live consumer's, so a topic renamed in the
+  DSN, with the stream and the consumer name kept, is added beside the old one on NATS 2.10 and later, where 5.14.0
+  replaced it; the old filter stays until it is removed with `nats consumer edit` (README, "Removing a pattern").
+  A server that reports a release before NATS 2.10 gets `filter_subject` with the topic, as from 5.14.0: its
+  consumer has one filter at most, and it takes a changed one. The union there would have needed
+  `filter_subjects`, which such a server ignores: measured on nats-server 2.9.25, client 2.30.1 left the consumer
+  without a filter, reading the whole stream, and client 2.33.0 refused the request, so `setup()` failed (the
+  client checks a request's fields against the server's version since 2.32.0, by its changelog).
+
+### Testing & CI
+
+- **The two `connectIfNeeded()` calls in front of the `scheduled_messages` check lost their tests after #198** (#203).
+  `testSetupConnectsBeforeItLooksAtTheServersVersion` and `testTheFirstDelayedSendConnectsBeforeItLooksAtTheServersVersion`
+  stubbed an account info with no API level, which the code reads without ever asking the connected server's version,
+  so deleting either `connectIfNeeded()` left the whole suite green. Both now stub a refused level read
+  (`PermissionViolationException`) instead, so the server's version decides, and that version is available only once
+  the transport has connected: each test fails again with its own connect deleted. `composer test` green (1860 tests,
+  5435 assertions).
+- **CI's time caps are raised** (#178): the `test` job may run 50 minutes instead of 40, and the Behat step and the
+  oldest-NATS job 30 instead of 25. Since 2026-11-30 the PHP 8.5 leg ran into its 40-minute cap in 10 of 26 runs,
+  and every green oldest-NATS run ended within 5 minutes of its cap.
+- **The tests of per-message subjects close the gaps the mutation run showed:** the first `setup()` of a transport
+  that has not connected refuses `additional_subjects` on NATS 2.9, a server that reports no release is let
+  through, the `scheduled_messages` refusal keeps its own message next to `additional_subjects`, the builder
+  refuses entries that overlap through a `*`, and the renamed topic and the server before 2.10 have a test each.
+  `JetStreamInjectedNatsTransport` fails a test after 60 pauses, as the other transport doubles do, so a
+  `whileTheClusterSettles()` that never returns fails at once instead of timing out, and `LoginCombinationsTest`
+  checks that the client it builds does not reconnect, so a mutant that turns the reconnect on fails at once
+  instead of waiting out every attempt.
+- **The example `per-message-subjects.php`**, as the rule that a change to a retry path comes with a Behat scenario
+  on a real server and an example asks: a message sent to the topic and a stamped one go through the one consumer
+  in the order sent, and under Symfony's Worker with its retry listener a stamped message that fails once is retried
+  through a copy stored on its subject, whose `Nats-Msg-Id` names that subject, and handled on the second run. On a
+  server before NATS 2.10 it shows the refusal of `additional_subjects` instead. It fails when the retry goes to the
+  topic.
+
 ## [5.14.0] - 2026-12-02
 
 A **minor** release with one new option, `stream_metadata` (#139, by Petar Fedorovsky): `setup()` sets the entries it
