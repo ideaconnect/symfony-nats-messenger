@@ -535,12 +535,13 @@ final class ReconnectModeTest extends TestCase
      * A server in lame duck mode keeps its connections for a grace period and then closes them, and a send waiting
      * for its PubAck at that moment loses it. The notice comes in the read of an operation, which ends on the
      * connection it started on; the send after it leaves first, with the transport's own dial, and stays where it
-     * arrived.
+     * arrived. That dial goes to the server the notice named: the one in lame duck mode takes no new connection.
      */
     public function testAServerInLameDuckModeIsLeftBeforeTheNextSend(): void
     {
         $server = self::server();
-        [$transport, $client] = self::transportOver(new FaultInjectingNatsServer($server));
+        $faults = new FaultInjectingNatsServer($server);
+        [$transport, $client] = self::transportOver($faults);
 
         try {
             $transport->send(new Envelope(self::message('m-1')));
@@ -555,6 +556,7 @@ final class ReconnectModeTest extends TestCase
 
         self::assertSame(1, $sessionsAfterTheNotice, 'the send that read the notice ended on its connection');
         self::assertSame(2, $server->sessions(), 'one move');
+        self::assertSame(['tcp://127.0.0.1:4222', 'tcp://127.0.0.1:4333'], $faults->dialled, 'the move dialled the server the notice named');
         self::assertSame(0, $client->statistics()->reconnects, 'the transport dialled, the client recovered nothing');
         self::assertSame(0, $client->rtts);
         self::assertSame(['PING', 'SUB _INBOX', 'PUBLISH orders.created', 'PUBLISH orders.created'], $server->received(session: 0));

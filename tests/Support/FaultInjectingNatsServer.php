@@ -45,6 +45,9 @@ final class FaultInjectingNatsServer implements PeerCloseAwareTransportInterface
     /** How many times the client dialled, the refused dials included; the server's sessions() counts the successful ones. */
     public int $dialAttempts = 0;
 
+    /** @var list<string> The address of each dial, in order, the refused ones included. */
+    public array $dialled = [];
+
     /** The session whose frames are dropped, by the server's count (0 for the first connection), or null. */
     private ?int $silentSession = null;
 
@@ -74,6 +77,7 @@ final class FaultInjectingNatsServer implements PeerCloseAwareTransportInterface
     {
         return async(function () use ($dsn, $timeoutMs): void {
             $this->dialAttempts++;
+            $this->dialled[] = $dsn;
 
             if ($this->holdNextDialMs > 0) {
                 $hold = $this->holdNextDialMs;
