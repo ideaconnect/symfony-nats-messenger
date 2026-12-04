@@ -2204,14 +2204,14 @@ In a DSN: `?reconnect=true&max_reconnect_attempts=20`.
   which 5.8.0 requires, the same holds for an acknowledgement written after the server closed the connection while
   nothing read it, which the socket used to take and lose. `keepalive()` only
   queues its frame, as it must inside a signal handler, and never waits, PINGs or dials.
-- A server that stops gracefully ends every pull in flight with `409 Server Shutdown`, and a consumer whose
-  leader moved ends them with `409 Leadership Change`. Both are empty batches, in either mode, and no longer
-  read as a missing consumer; after a shutdown the next operation checks the connection first.
 - A server in lame duck mode is left between two operations: it closes its connections after its grace period
   (`lame_duck_grace_period`, 10 s by default), and a `send()` waiting for its PubAck then fails after
   `request_timeout`. Once its notice names another server, the next `send()` or `get()` dials again before it
   starts; an ACK, NAK or TERM goes out on the connection the transport has. The transport stays when the notice
   names no other server (a lone server, `no_advertise`), and without `reconnect`.
+- A server that stops gracefully ends every pull in flight with `409 Server Shutdown`, and a consumer whose
+  leader moved ends them with `409 Leadership Change`. Both are empty batches, in either mode, and no longer
+  read as a missing consumer; after a shutdown the next operation checks the connection first.
 
 Measured on nats-server 2.14.2 with client 2.27.0 and PHP 8.5, `request_timeout` 10, `connection_timeout` 1,
 `max_batch_timeout` 1, `auto_setup` with a memory stream, the server stopped with `docker stop` for about 53 s

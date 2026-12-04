@@ -1995,6 +1995,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
         }
     }
 
+    /**
+     * Leaves a server in lame duck mode before a send or a pull starts: it closes the connection at the end of its
+     * grace period, and a reply in flight then is lost.
+     */
     private function dropConnectionIfLameDuck(): void
     {
         if ($this->jetStream === null || !$this->clientOwnsRecovery()) {
