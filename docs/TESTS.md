@@ -880,9 +880,9 @@ mutation step fails.
 
 ### Surviving mutants
 
-Of the 30 mutants that survive:
+Of the 29 mutants that survive:
 
-- **24 are equivalent**: no input makes them behave differently.
+- **23 are equivalent**: no input makes them behave differently.
 - **2 make no difference with the real client**: its acknowledgement calls do not read the `sid` of the
   message `buildAckMessage()` gives them. A test could kill them only by asserting on the `sid` its client
   double receives, which would pin a detail rather than behaviour.
@@ -901,7 +901,6 @@ Of the 30 mutants that survive:
 | `assertDuplicateWindowNotExceedingMaxAge()`: a null max age read as -1 instead of 0 | Both mean no age limit there |
 | `send()`: a missing `DelayStamp` read as -1 instead of 0 with `retry_via: nak` | `nakForRetry()` sends a plain NAK for any delay of 0 or below |
 | `firstReportOf()`: the name stored with `false` instead of `true` | `isset()` asks only whether the name is a key, and `false` is not `null` |
-| `warnIfNatsModeLosesWhatMaxDeliverStops()`: a stream info without a replica count read as 0 replicas instead of 1 | It only asks whether there is more than one replica, which 0 and 1 answer alike (2, the other mutant, is killed by a work-queue stream without a count on 2.12.4) |
 | `isAFailureNatsModeCannotRetry()`: its check of the mode removed, or true in symfony mode (2 mutants) | In symfony mode `reject()` TERMs every failure without a retry anyway, through `handleFailedDelivery()`, which sends the same TERM |
 | `assertNoCredentialAfterASecondQuery()`: the credential names without `preg_quote()` | The names of `TransportOption` are lowercase letters and underscores, which mean the same in a pattern |
 | `assertInboxPrefix()`: the pattern without its `D` modifier (#195) | `nonBlankStringOption()` trims the value first, so it never ends with the newline before which `$` would match without the modifier; the modifier keeps the check whole on its own |

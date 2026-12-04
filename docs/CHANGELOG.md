@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(string)` cast in `assertTheStreamKeptItsMetadata()` is gone: `implode()` turns an integer name into the same
   string, so no test could tell it was there.
 
+### Documentation
+
+- **docs/TESTS.md and STRUCTURE.md after #208**: the list of surviving mutants drops the replica-count mutant #208
+  removed (29 survive, 23 of them equivalent), and STRUCTURE.md says that filterSubjectsOf() still reads a
+  consumer's filters through TypeCoercion (#209).
+
 ## [5.16.0] - 2026-12-03
 
 A **minor** release with one fix that changes when `setup()` refuses `stream_metadata` and what it asks of the server

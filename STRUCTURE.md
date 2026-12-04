@@ -221,10 +221,12 @@ A `final` class of pure, `public static` `mixed → int|float|string` helpers. D
 as strings (`parse_str`) while YAML config is already typed, and JetStream JSON responses are loosely
 typed; this class centralizes safe casting so every call site behaves the same. Used by the transport,
 the configuration, and the builder, and covered by its own unit tests plus a functional scenario. The
-fields the client's own readers already type — a consumer's `max_deliver`, `filter_subjects` and
-`replay_policy` and its `description`, and a stream's `retention`, `replicas` and `cluster` — come
+fields the client's own readers already type (a consumer's `max_deliver`, `filter_subjects` and
+`replay_policy` and its `description`, and a stream's `retention`, `replicas` and `cluster`) come
 through `ConsumerInfo::maxDeliver()`, `filterSubjects()`, `replayPolicy()`, `description()` and
-`StreamInfo::retention()`, `replicas()`, `clusterName()` instead of this class.
+`StreamInfo::retention()`, `replicas()`, `clusterName()` instead of this class, except in
+`NatsTransport::filterSubjectsOf()`, which still reads a consumer's `filter_subjects` and
+`filter_subject` through `TypeCoercion::stringValue()` (#129).
 
 ## Data flow examples
 
