@@ -218,11 +218,14 @@ apply only with the option on.
   level 2. Up to 5.12.2 it read `serverInfo()->version`, the leaf node's release on a leaf node; that version still
   decides when the level cannot be read (a refusal for the connection, other failures for one call), and a server
   that gives no version, or one that cannot be read, is then let through.
-- **Consumer filters on a server before NATS 2.10:** it ignores `filter_subjects` and leaves the consumer without a
+- **Consumer filters on a JetStream before NATS 2.10:** it ignores `filter_subjects` and leaves the consumer without a
   filter, reading the whole stream (#112; measured on 2.9.25 with client 2.30.1, while 2.32.0 and later refuse the
-  request before sending it). So `setup()` refuses `additional_subjects` there, after connecting, and otherwise
-  sends `filter_subject` with the topic, which 2.9.25 takes as a change of the filter. On 2.10 and later it writes
-  the union of the configured filters and the live consumer's, with or without the option (#111, PR #100).
+  request before sending it). `setup()` tells such a JetStream by the stream it returns, the create's reply or the
+  stream as it exists before the update: from 2.10.0 on its config has `compression` (#212). It refuses
+  `additional_subjects` there, before the update and before the consumer (a new stream is created first), and
+  otherwise sends `filter_subject` with the topic, which 2.9.25 takes as a change of the filter. On 2.10 and later it
+  writes the union of the configured filters and the live consumer's, with or without the option (#111, PR #100). Up
+  to 5.16.0 the connected server's version decided, which on a leaf node under `jetstream_domain` is the leaf node's.
 - **Keepalive:** Symfony invokes it from SIGALRM. It queues `inProgress()->ignore()` without
   awaiting, pinging, or connecting, because a signal handler cannot switch fibers (#48).
   The event loop must run for the queued write to leave. Plain blocking PHP work therefore
@@ -896,10 +899,10 @@ These are posted recommendations; the tests and proposed issue-summary edits are
   40-minute cap inside Behat, in `nats_term.feature`, after `nats_subjects.feature` had passed and with nothing
   failed; #178 then raised that cap to 50 minutes, and `main` with that change was merged into the branch before the
   release.
-- `additional_subjects` decides by the connected server's version, as `stream_metadata` did up to 5.15.0: on a leaf
-  node under `jetstream_domain` that is the leaf node's release. #204 changed that for `stream_metadata` (the level
-  before a refusal, the check after the write); the same change for this check is an issue of its own once both are
-  merged.
+- `additional_subjects` decided by the connected server's version up to 5.16.0, as `stream_metadata` did up to 5.15.0:
+  on a leaf node under `jetstream_domain` that is the leaf node's release. #212 (after #204) made it decide by the
+  stream the JetStream returns (`compression` in its config from 2.10 on), which tells 2.9 from 2.10 where the API
+  level cannot; `stream_metadata` still refuses a leaf node of 2.9 in front of a hub of 2.10.
 - Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
   git did not move its entries into `[5.15.0]` without a conflict marker. Their README bullets go into a new "Upgrading
   from 5.15.0" section, and their lines that say "up to 5.14.0" about a behaviour they change say 5.15.0.

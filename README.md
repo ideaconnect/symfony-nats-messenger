@@ -32,7 +32,7 @@ A Symfony Messenger transport integration for [NATS JetStream](https://docs.nats
   an import (see [JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes))
 - ↩️ **Retries by Symfony or by NATS** - Symfony's retry strategy carried out as a new message or as a NAK with
   Symfony's delay (`retry_via`), or NATS's own redelivery (see [Retry Handler Behavior](#retry-handler-behavior))
-- 🧪 **Thoroughly Tested** - 1976 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
+- 🧪 **Thoroughly Tested** - 1986 unit tests, ~99.8% coverage, mutation-tested (98.6% MSI)
 
 ## 🚀 This project looks for funding. Love my work? Support it! 💖
 
@@ -406,7 +406,7 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   (see "Removing a pattern" under [Per-Message Subjects](#per-message-subjects)). A server before 2.10 gets the
   topic, as before.
 
-> **Tested by:** `testSetupAddsARenamedTopicBesideTheOldOneOnAnExistingConsumer`, `testSetupSendsTheTopicAloneToAServerBeforeNats210`.
+> **Tested by:** `testSetupAddsARenamedTopicBesideTheOldOneOnAnExistingConsumer`, `testSetupSendsTheTopicAloneToAJetStreamBeforeNats210`.
 
 ### Upgrading from 5.15.0
 
@@ -422,6 +422,31 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   alert that matches its first words, `The 'stream_metadata' option requires NATS Server >= 2.10`, still matches.
 
 > **Tested by:** `testSetupGoesOnWithStreamMetadataWhenTheJetStreamReportsALevelThoughTheConnectedServerIsOlder`, `testSetupRefusesStreamMetadataOnAServerWithoutIt`, `testSetupRefusesStreamMetadataOnAnOlderServerWhenTheLevelCannotBeRead`, `testStreamMetadataAndScheduledMessagesReadTheApiLevelOncePerConnection`, `testARefusedReadOfTheLevelIsSharedByStreamMetadataAndScheduledMessages`, `testSetupGoesOnWhenTheServerMayHoldStreamMetadataOrNoneIsSet`, `testSetupFailsWhenTheWrittenStreamLacksTheEntriesStreamMetadataSets`, `testSetupGoesOnWhenTheWrittenStreamHasTheEntriesStreamMetadataSets`.
+
+### Upgrading from 5.16.0
+
+- **`additional_subjects` follows the JetStream that holds the stream, not the connected server** (#212). `setup()`
+  no longer reads the connected server's release for it. It reads the stream the JetStream returns, the create's
+  reply or, for a stream that exists, the stream before the update: from NATS 2.10 on its config has a `compression`
+  setting, before 2.10 it has none. No request is added. What changes:
+  - A leaf node before 2.10 under `jetstream_domain` in front of a hub of 2.10 or later now sets up, where 5.16.0
+    refused it.
+  - A leaf node of 2.10 or later in front of a hub before 2.10 is now refused before the consumer is touched. 5.16.0
+    added the patterns to the stream, rewrote the consumer without any filter, so that it read the whole stream and
+    other transports' messages with it, and then failed. If you ran that pair, check the consumer's filters with
+    `nats consumer info` and put them back.
+  - Without `additional_subjects` too, a leaf node before 2.10 in front of a hub of 2.10 or later no longer narrows a
+    consumer's filters to the topic: the consumer keeps the filters it has, as on any server of 2.10 or later. A
+    topic renamed through a leaf node of 2.10 or later in front of a hub before 2.10 now gets the topic alone, as on
+    a plain server before 2.10, where 5.16.0 failed the setup and left the consumer without a filter.
+  - On a plain server before 2.10 the setup is still refused. A new stream is now created, with the patterns, before
+    the refusal, and no consumer; 5.16.0 created nothing. A stream that exists is not changed.
+  - The message keeps its first words, `The 'additional_subjects' option requires NATS Server >= 2.10`, so a log alert
+    that matches them still matches. What follows names the stream and what was written (`... but the stream
+    '<stream>' as it exists has no 'compression' setting, ... Nothing was written.`), no longer the connected server's
+    release.
+
+> **Tested by:** `testSetupRefusesAdditionalSubjectsWhenTheCreatedStreamShowsAJetStreamBeforeNats210`, `testSetupRefusesAdditionalSubjectsBeforeItUpdatesTheExistingStreamOfAJetStreamBeforeNats210`, `testTheFirstSetupOfATransportThatHasNotConnectedRefusesAdditionalSubjectsOnAJetStreamBeforeNats210`, `testSetupGoesOnWithAdditionalSubjectsWhenTheStreamShowsNats210ThoughTheConnectedServerIsOlder`, `testSetupKeepsTheFiltersOfAnExistingConsumerWhenTheStreamShowsNats210ThoughTheConnectedServerIsOlder`, `testSetupSendsTheTopicAloneToAJetStreamBeforeNats210`, `testSetupLetsAStreamReplyThatCannotTellThroughWithAdditionalSubjects`, `testSetupDescribesAFilterSubjectsRefusalOfTheClientWithoutBlamingTheConnectedServer`; on a plain server before 2.10, the example `per-message-subjects.php` (a branch CI does not reach: its oldest server is 2.10). The leaf-node pairs were measured by hand in the triage of #212, with a stand-in of this rule, on nats-server 2.9.25, 2.10.29, 2.11.17 and 2.15.3: the test stack has no NATS 2.9.
 
 ### Logging
 
@@ -2727,7 +2752,8 @@ lists. These grants, on a leaf node and through an import, were measured end to 
 `inbox_prefix`, the subscribe grant is `<inbox_prefix>.>` in place of `_INBOX.>` (see
 [A User Limited to Its Own Inbox Prefix](#a-user-limited-to-its-own-inbox-prefix)).
 
-Two things are different on a leaf node, measured on nats-server 2.10.29, 2.11.17, 2.12.15, 2.14.10 and 2.15.3:
+What is different on a leaf node, measured on nats-server 2.10.29, 2.11.17, 2.12.15, 2.14.10 and 2.15.3 (and, for
+`additional_subjects`, with hubs and leaf nodes of 2.9.25 as well):
 
 - **A missing consumer does not fail a pull.** On the hub a pull for a consumer that does not exist ends at once with
   status 503: `get()` throws, or with `auto_setup` the transport creates the consumer and pulls again. Through a leaf
@@ -2750,8 +2776,14 @@ Two things are different on a leaf node, measured on nats-server 2.10.29, 2.11.1
   JetStream for its API level and sets the stream up when it is 1 or more (a hub of 2.11 or later), and a hub before
   2.10 behind a newer leaf node fails the setup after the write, as it drops the entries. A leaf node of 2.9 in front
   of a hub of 2.10 is refused, as neither reports a level (see [Stream Metadata](#stream-metadata)).
+- **`additional_subjects` follows the hub's JetStream** (#212): `setup()` reads the stream the hub returns, whose
+  config has a `compression` setting from NATS 2.10 on, not the leaf node's release and not the API level, which
+  neither 2.9 nor 2.10 reports. A leaf node of 2.9 in front of a hub of 2.10 or later sets up, and a leaf node of 2.10
+  or later in front of a hub before 2.10 is refused before the consumer is touched. The same answer decides whether
+  an existing consumer keeps its filters, with the option or without (see
+  [Per-Message Subjects](#per-message-subjects)).
 
-> **Tested by:** `testBuildAcceptsAJetStreamDomainOrApiPrefixFromTheOptionsAndTheDsnQuery`, `testBuildRefusesAJetStreamDomainOrApiPrefixTheClientWouldRefuse`, `testTheContextOfARealConnectHasTheApiPrefixOfTheDomainOrThePrefix`, `testSetupGetAndTheMessageCountSendTheirRequestsUnderTheDomainOrThePrefix`, `testReadmeLeafNodeOptionsAreAccepted`, the Behat scenarios `A transport on the leaf node with the hub's JetStream domain sets up, sends, counts and consumes` and `A transport on the leaf node without a JetStream domain meets no JetStream responder` (`nats_leaf_node.feature`), the example `leaf-node.php` (on the test hub and leaf node, `tests/nats/nats-hub.conf` and `nats-leaf.conf`); for `scheduled_messages` on a leaf node older than its hub, `testScheduledMessagesAskForTheApiLevelUnderTheDomainOrThePrefix` and the Behat scenario `A transport with scheduled messages on a leaf node older than 2.12 sets up and its delayed messages arrive through the hub` (on a second leaf node of the test hub, pinned to NATS 2.11). The first difference on a leaf node, nats mode's warning there and the account import are measured, not tested.
+> **Tested by:** `testBuildAcceptsAJetStreamDomainOrApiPrefixFromTheOptionsAndTheDsnQuery`, `testBuildRefusesAJetStreamDomainOrApiPrefixTheClientWouldRefuse`, `testTheContextOfARealConnectHasTheApiPrefixOfTheDomainOrThePrefix`, `testSetupGetAndTheMessageCountSendTheirRequestsUnderTheDomainOrThePrefix`, `testReadmeLeafNodeOptionsAreAccepted`, the Behat scenarios `A transport on the leaf node with the hub's JetStream domain sets up, sends, counts and consumes` and `A transport on the leaf node without a JetStream domain meets no JetStream responder` (`nats_leaf_node.feature`), the example `leaf-node.php` (on the test hub and leaf node, `tests/nats/nats-hub.conf` and `nats-leaf.conf`); for `scheduled_messages` on a leaf node older than its hub, `testScheduledMessagesAskForTheApiLevelUnderTheDomainOrThePrefix` and the Behat scenario `A transport with scheduled messages on a leaf node older than 2.12 sets up and its delayed messages arrive through the hub` (on a second leaf node of the test hub, pinned to NATS 2.11); for `additional_subjects` behind a leaf node, the unit tests `testSetupGoesOnWithAdditionalSubjectsWhenTheStreamShowsNats210ThoughTheConnectedServerIsOlder`, `testSetupKeepsTheFiltersOfAnExistingConsumerWhenTheStreamShowsNats210ThoughTheConnectedServerIsOlder`, `testSetupRefusesAdditionalSubjectsWhenTheCreatedStreamShowsAJetStreamBeforeNats210`, `testSetupRefusesAdditionalSubjectsBeforeItUpdatesTheExistingStreamOfAJetStreamBeforeNats210` and `testSetupSendsTheTopicAloneToAJetStreamBeforeNats210` (the test stack has no NATS 2.9, so the pairs with a 2.9 hub or leaf node were measured by hand in #212). The first difference on a leaf node, nats mode's warning there and the account import are measured, not tested.
 
 ## Testing
 
@@ -2950,14 +2982,16 @@ $bus->dispatch(new Envelope(new OrderUpdated($orderId), [
   consumers" below). A transport uses the stamp only for a subject its
   consumer reads, the topic or one a pattern matches, and publishes any other stamped message to its topic, so a
   message routed to several transports reaches each of them once.
-- **NATS before 2.10 has no `filter_subjects`**: it ignores the field and leaves the consumer reading the whole
-  stream. `messenger:setup-transports`, and with `auto_setup` the first send or get, fail there with `The
-  'additional_subjects' option requires NATS Server >= 2.10, ...` before the setup changes the stream or the
-  consumer. The check reads the release of the server the transport is connected to, as the one for
-  `stream_metadata` did up to 5.15.0. On a leaf node with `jetstream_domain` that is the leaf node's release, not the
-  one of the hub that holds the stream and the consumer: a leaf node before 2.10 is refused in front of a newer hub,
-  and a hub before 2.10 behind a newer leaf node is not refused by this check. The JetStream API level that
-  `scheduled_messages` asks for cannot tell the two apart, as neither 2.9 nor 2.10 reports one.
+- **A JetStream before NATS 2.10 has no `filter_subjects`**: it ignores the field and leaves the consumer reading the
+  whole stream. `setup()` tells by the stream the JetStream returns, the create's reply or, for a stream that exists,
+  the stream before the update: from 2.10 on its config has a `compression` setting, before 2.10 it has none. On
+  such a JetStream `messenger:setup-transports`, and with `auto_setup` the first send or get, fail with `The
+  'additional_subjects' option requires NATS Server >= 2.10, but the stream '<stream>' ...` before the setup touches
+  the consumer. A stream that exists is not changed; a new stream is created, with the patterns, and has no consumer.
+  On a leaf node with `jetstream_domain` this is the hub's JetStream, not the leaf node's release, which decided up
+  to 5.16.0: a leaf node before 2.10 in front of a newer hub sets up, and a newer leaf node in front of a hub before
+  2.10 is refused. A reply without a config, which none of the measured releases gives, is let through, and the
+  NATS client's check of the consumer's reply refuses filters the JetStream dropped.
 - **The stamp checks its subject.** A subject a message cannot be published to, one that is empty, contains
   whitespace or an empty token, or has a `*` or `>` in a token, is refused with an `InvalidArgumentException` when
   the stamp is made, at dispatch, instead of breaking the connection's protocol frame later.
@@ -2981,8 +3015,9 @@ $bus->dispatch(new Envelope(new OrderUpdated($orderId), [
   already held on that pattern are not replayed once the consumer has moved past them.
   This holds for every transport, with `additional_subjects` or without: a topic renamed in the DSN, with the
   stream and the consumer name kept, is added beside the old one, where 5.14.0 replaced it, and the old one stays
-  until you remove it (see "Removing a pattern"). A server that reports a release before NATS 2.10 is the
-  exception: its consumer has one filter at most, so `setup()` writes the topic there, as 5.14.0 did.
+  until you remove it (see "Removing a pattern"). A JetStream before NATS 2.10, told by the stream it returns (above),
+  is the exception, on a leaf node too: its consumer has one filter at most, so `setup()` writes the topic there, as
+  5.14.0 did.
 - **Rolling it out and back.** A release without `additional_subjects` (5.14.0 or older) writes the topic as the
   consumer's only filter whenever it runs `setup()`: from `messenger:setup-transports`, or with `auto_setup` on each
   process's first send or pull, which under PHP-FPM is every request that dispatches a message. While the consumer
@@ -3002,7 +3037,7 @@ $bus->dispatch(new Envelope(new OrderUpdated($orderId), [
   place of `orders.*.updated`, is refused by the server at the stream update (`subject "orders.*.updated" overlaps
   with "orders.eu.>"`), and `setup()` changes nothing: remove the old pattern this way first, then add the new one.
 
-> **Tested by:** `testAcceptsASubjectAMessageCanBePublishedTo`, `testRefusesASubjectAMessageCannotBePublishedTo`, `testSendPublishesToTheStampedSubject`, `testSendPublishesToAStampedSubjectTheConsumerReads`, `testSendPublishesToTheTopicWhenTheConsumerDoesNotReadTheStampedSubject`, `testAStampedMessageRoutedToTwoTransportsGoesToItsSubjectFromOneAndToTheTopicFromTheOther`, `testSendPublishesARetryToTheSubjectTheMessageArrivedOn`, `testSendPublishesAFailureTransportCopyToTheTopic`, `testSendPublishesARetryOnTheFailureTransportToTheSubjectItArrivedOn`, `testSendIgnoresTheReceivedSubjectWithoutAReceivedStamp`, `testSendPublishesARetryToTheReceivedSubjectEvenWhenTheOptionsDoNotListIt`, `testSendSchedulesADelayedStampedMessageUnderTheTopicForTheStampedSubject`, `testSendSchedulesADelayedMessageForTheTopicWhenTheConsumerDoesNotReadTheStampedSubject`, `testGetStampsTheSubjectTheMessageArrivedOn`, `testGetAddsNoReceivedSubjectStampWithoutAdditionalSubjects`, `testSetupCreatesTheStreamAndConsumerWithTheAdditionalSubjects`, `testSetupAddsTheAdditionalSubjectsToAnExistingStream`, `testSetupRefusesAdditionalSubjectsOnAServerBeforeNats210`, `testTheFirstSetupOfATransportThatHasNotConnectedRefusesAdditionalSubjectsOnAServerBeforeNats210`, `testSetupLetsAServerWhoseReleaseItCannotReadThroughWithAdditionalSubjects`, `testSetupKeepsTheScheduledMessagesRefusalWithAdditionalSubjects`, `testBuildRefusesAnAdditionalSubjectSetupCouldNotUse`, `testSetupKeepsTheFiltersOfAnExistingConsumer`, `testSetupAddsARenamedTopicBesideTheOldOneOnAnExistingConsumer`, `testSetupSendsTheTopicAloneToAServerBeforeNats210`, `testSetupRejectsAConsumerTheServerCreatedWithoutTheFilterSubjects`, `testSetupComparesTheFilterSubjectsAsStrings`, Behat scenarios `One consumer reads messages published to the topic and to a stamped subject`, `A delayed stamped message is delivered once, to its subject, after the scheduled time`, `Symfony's retry of a stamped message keeps its subject`, `A stamped message routed to two transports is handled once by each`, `Setup widens the filters of an existing consumer when a pattern is added`, `Setup keeps the filters of an existing consumer when its configuration lacks a pattern` and `A pattern added after the consumer moved past its stored messages does not replay them`, the example `per-message-subjects.php`
+> **Tested by:** `testAcceptsASubjectAMessageCanBePublishedTo`, `testRefusesASubjectAMessageCannotBePublishedTo`, `testSendPublishesToTheStampedSubject`, `testSendPublishesToAStampedSubjectTheConsumerReads`, `testSendPublishesToTheTopicWhenTheConsumerDoesNotReadTheStampedSubject`, `testAStampedMessageRoutedToTwoTransportsGoesToItsSubjectFromOneAndToTheTopicFromTheOther`, `testSendPublishesARetryToTheSubjectTheMessageArrivedOn`, `testSendPublishesAFailureTransportCopyToTheTopic`, `testSendPublishesARetryOnTheFailureTransportToTheSubjectItArrivedOn`, `testSendIgnoresTheReceivedSubjectWithoutAReceivedStamp`, `testSendPublishesARetryToTheReceivedSubjectEvenWhenTheOptionsDoNotListIt`, `testSendSchedulesADelayedStampedMessageUnderTheTopicForTheStampedSubject`, `testSendSchedulesADelayedMessageForTheTopicWhenTheConsumerDoesNotReadTheStampedSubject`, `testGetStampsTheSubjectTheMessageArrivedOn`, `testGetAddsNoReceivedSubjectStampWithoutAdditionalSubjects`, `testSetupCreatesTheStreamAndConsumerWithTheAdditionalSubjects`, `testSetupAddsTheAdditionalSubjectsToAnExistingStream`, `testSetupRefusesAdditionalSubjectsWhenTheCreatedStreamShowsAJetStreamBeforeNats210`, `testSetupRefusesAdditionalSubjectsBeforeItUpdatesTheExistingStreamOfAJetStreamBeforeNats210`, `testTheFirstSetupOfATransportThatHasNotConnectedRefusesAdditionalSubjectsOnAJetStreamBeforeNats210`, `testSetupGoesOnWithAdditionalSubjectsWhenTheStreamShowsNats210ThoughTheConnectedServerIsOlder`, `testSetupLetsAStreamReplyThatCannotTellThroughWithAdditionalSubjects`, `testSetupDescribesAFilterSubjectsRefusalOfTheClientWithoutBlamingTheConnectedServer`, `testSetupKeepsTheScheduledMessagesRefusalWithAdditionalSubjects`, `testBuildRefusesAnAdditionalSubjectSetupCouldNotUse`, `testSetupKeepsTheFiltersOfAnExistingConsumer`, `testSetupKeepsTheFiltersOfAnExistingConsumerWhenTheStreamShowsNats210ThoughTheConnectedServerIsOlder`, `testSetupAddsARenamedTopicBesideTheOldOneOnAnExistingConsumer`, `testSetupSendsTheTopicAloneToAJetStreamBeforeNats210`, `testSetupRejectsAConsumerTheServerCreatedWithoutTheFilterSubjects`, `testSetupComparesTheFilterSubjectsAsStrings`, Behat scenarios `One consumer reads messages published to the topic and to a stamped subject`, `A delayed stamped message is delivered once, to its subject, after the scheduled time`, `Symfony's retry of a stamped message keeps its subject`, `A stamped message routed to two transports is handled once by each`, `Setup widens the filters of an existing consumer when a pattern is added`, `Setup keeps the filters of an existing consumer when its configuration lacks a pattern` and `A pattern added after the consumer moved past its stored messages does not replay them`, the example `per-message-subjects.php`
 
 ### Provisioning the Stream & Consumer
 
