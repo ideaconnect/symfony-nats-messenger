@@ -9,6 +9,7 @@ use IDCT\NATS\Connection\Enum\ConnectionState;
 use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Exception\JetStreamException;
+use IDCT\NATS\Exception\UnsupportedFeatureException;
 use IDCT\NATS\JetStream\Configuration\ConsumerConfiguration;
 use IDCT\NATS\JetStream\Configuration\StreamConfiguration;
 use IDCT\NATS\JetStream\JetStreamContext;
@@ -43,6 +44,19 @@ final class SubjectRoutingTest extends TestCase
     private const DSN = 'nats://localhost:4222/test-stream/test-topic';
 
     private const EXTRA = 'test-topic.updated.>';
+
+    /** The refusal of additional_subjects when the create's reply shows a JetStream before NATS 2.10. */
+    private const REFUSED_AFTER_THE_CREATE = "The 'additional_subjects' option requires NATS Server >= 2.10, but the stream"
+        . " 'test-stream' that the create returned has no 'compression' setting, which every JetStream of 2.10 or later"
+        . " reports: the JetStream that holds it (on a leaf node under jetstream_domain, the hub's) is older than 2.10 and"
+        . ' would leave the consumer without a filter. The stream was written, its consumer was not. Remove'
+        . ' additional_subjects or upgrade NATS.';
+
+    /** The refusal of additional_subjects when the stream as it exists shows a JetStream before NATS 2.10. */
+    private const REFUSED_BEFORE_THE_UPDATE = "The 'additional_subjects' option requires NATS Server >= 2.10, but the stream"
+        . " 'test-stream' as it exists has no 'compression' setting, which every JetStream of 2.10 or later reports: the"
+        . " JetStream that holds it (on a leaf node under jetstream_domain, the hub's) is older than 2.10 and would leave"
+        . ' the consumer without a filter. Nothing was written. Remove additional_subjects or upgrade NATS.';
 
     public function testSendPublishesToTheStampedSubject(): void
     {
@@ -398,17 +412,128 @@ final class SubjectRoutingTest extends TestCase
         $transport->setup();
     }
 
-    public function testSetupRefusesAdditionalSubjectsOnAServerBeforeNats210(): void
+    /**
+     * The create's reply is the stream of a JetStream before NATS 2.10, which has no `compression`: on a leaf node of
+     * 2.15.3 under jetstream_domain in front of a hub of 2.9.25, and on a plain 2.9.25 server. The connected server's
+     * release does not decide. setup() refuses before it reads or writes the consumer, which the hub would leave
+     * without a filter, and the message says the stream was written. The setup asks for no API level either.
+     */
+    #[DataProvider('connectedServersOfAJetStreamBeforeNats210Provider')]
+    public function testSetupRefusesAdditionalSubjectsWhenTheCreatedStreamShowsAJetStreamBeforeNats210(string $connected): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
-        $jetStream->expects(self::never())->method(self::anything());
+        $jetStream->expects(self::once())->method('addStream')->willReturn(Future::complete(self::streamReply(compression: false)));
+        $jetStream->expects(self::never())->method('updateStream');
+        $jetStream->expects(self::never())->method('getConsumer');
+        $jetStream->expects(self::never())->method('addConsumer');
+        $jetStream->expects(self::never())->method('accountInfo');
+        $transport = $this->transport($jetStream);
+        $transport->setClient($this->clientOfAServerReporting($connected));
+
+        $this->assertSetupRefuses(self::REFUSED_AFTER_THE_CREATE, $transport);
+    }
+
+    /**
+     * The stream exists, and as it exists it is the stream of a JetStream before NATS 2.10: setup() refuses on what it
+     * read, before the update, which would add the patterns to it, and before the consumer. Nothing is written.
+     */
+    #[DataProvider('connectedServersOfAJetStreamBeforeNats210Provider')]
+    public function testSetupRefusesAdditionalSubjectsBeforeItUpdatesTheExistingStreamOfAJetStreamBeforeNats210(string $connected): void
+    {
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::once())->method('addStream')->willReturnCallback(static fn (): Future => Future::error(new JetStreamException('stream name already in use with a different configuration', 400)));
+        $jetStream->expects(self::once())->method('getStream')->willReturn(Future::complete(self::streamReply(compression: false)));
+        $jetStream->expects(self::never())->method('updateStream');
+        $jetStream->expects(self::never())->method('getConsumer');
+        $jetStream->expects(self::never())->method('addConsumer');
+        $jetStream->expects(self::never())->method('accountInfo');
+        $transport = $this->transport($jetStream);
+        $transport->setClient($this->clientOfAServerReporting($connected));
+
+        $this->assertSetupRefuses(self::REFUSED_BEFORE_THE_UPDATE, $transport);
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function connectedServersOfAJetStreamBeforeNats210Provider(): iterable
+    {
+        yield 'a leaf node of 2.15.3 in front of a hub of 2.9.25' => ['2.15.3'];
+        yield 'a plain server of 2.9.25' => ['2.9.25'];
+    }
+
+    /**
+     * `messenger:setup-transports` calls setup() on a transport that has not connected yet: the create goes out on the
+     * connection setup() opens, and its reply decides.
+     */
+    public function testTheFirstSetupOfATransportThatHasNotConnectedRefusesAdditionalSubjectsOnAJetStreamBeforeNats210(): void
+    {
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::once())->method('addStream')->willReturn(Future::complete(self::streamReply(compression: false)));
+        $jetStream->expects(self::never())->method('addConsumer');
+        $transport = new JetStreamInjectedNatsTransport(self::DSN, ['additional_subjects' => self::EXTRA], $this->encodingSerializer());
+        $transport->connectsTo($this->clientOfAServerReporting('2.9.25'), $jetStream);
+
+        $this->assertSetupRefuses(self::REFUSED_AFTER_THE_CREATE, $transport);
+    }
+
+    /**
+     * The stream shows a JetStream of NATS 2.10 or later, `compression` in its config, behind a connected server of
+     * 2.9.25: a leaf node of 2.9 in front of a newer hub. setup() goes on, asks for no API level, and the consumer gets
+     * the topic and the pattern. The stream is the create's reply, or the stream as it exists before the update.
+     */
+    #[DataProvider('createdOrExistingProvider')]
+    public function testSetupGoesOnWithAdditionalSubjectsWhenTheStreamShowsNats210ThoughTheConnectedServerIsOlder(bool $exists): void
+    {
+        $jetStream = $this->createMock(JetStreamContext::class);
+        self::writeTheStream($jetStream, $exists, compression: true);
+        $jetStream->expects(self::never())->method('accountInfo');
+        $jetStream->expects(self::once())
+            ->method('addConsumer')
+            ->with('test-stream', self::callback(static function (ConsumerConfiguration $config): bool {
+                $options = $config->toArray();
+
+                return ($options['filter_subjects'] ?? null) === ['test-topic', self::EXTRA] && !array_key_exists('filter_subject', $options);
+            }))
+            ->willReturn(Future::complete($this->consumerInfo(['filter_subjects' => ['test-topic', self::EXTRA]])));
         $transport = $this->transport($jetStream);
         $transport->setClient($this->clientOfAServerReporting('2.9.25'));
 
-        $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage("The 'additional_subjects' option requires NATS Server >= 2.10, but the connected server reports 2.9.25.");
+        $transport->setup();
+    }
+
+    /**
+     * Without additional_subjects, behind the same leaf node of 2.9: the consumer keeps the filter another process
+     * gave it, as on any JetStream of 2.10 or later. Up to 5.16.0 the connected server's release decided, and the
+     * setup narrowed the consumer to the topic, so `legacy.>` was no longer delivered, without an error.
+     */
+    #[DataProvider('createdOrExistingProvider')]
+    public function testSetupKeepsTheFiltersOfAnExistingConsumerWhenTheStreamShowsNats210ThoughTheConnectedServerIsOlder(bool $exists): void
+    {
+        $jetStream = $this->createMock(JetStreamContext::class);
+        self::writeTheStream($jetStream, $exists, compression: true);
+        $jetStream->method('getConsumer')->willReturn(Future::complete($this->consumerInfo(['filter_subjects' => ['test-topic', 'legacy.>']])));
+        $jetStream->expects(self::once())
+            ->method('addConsumer')
+            ->with('test-stream', self::callback(static function (ConsumerConfiguration $config): bool {
+                $options = $config->toArray();
+
+                return ($options['filter_subjects'] ?? null) === ['test-topic', 'legacy.>'] && !array_key_exists('filter_subject', $options);
+            }))
+            ->willReturn(Future::complete($this->consumerInfo(['filter_subjects' => ['test-topic', 'legacy.>']])));
+        $transport = $this->transport($jetStream, ['additional_subjects' => null]);
+        $transport->setClient($this->clientOfAServerReporting('2.9.25'));
 
         $transport->setup();
+    }
+
+    /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function createdOrExistingProvider(): iterable
+    {
+        yield "the create's reply" => [false];
+        yield 'the stream as it exists' => [true];
     }
 
     public function testSetupGoesOnWithAdditionalSubjectsOnNats210(): void
@@ -423,47 +548,55 @@ final class SubjectRoutingTest extends TestCase
     }
 
     /**
-     * `messenger:setup-transports` calls setup() on a transport that has not connected yet, whose client knows no
-     * server version until it connects: the version is read after the connect.
+     * A stream reply without a config cannot tell which JetStream holds the stream (in practice only a test double's
+     * `Future::complete()` gives one): it is let through, even behind a connected server of 2.9.25, and the client's
+     * reply check at the consumer write stays the guard.
      */
-    public function testTheFirstSetupOfATransportThatHasNotConnectedRefusesAdditionalSubjectsOnAServerBeforeNats210(): void
+    #[DataProvider('streamRepliesThatCannotTellProvider')]
+    public function testSetupLetsAStreamReplyThatCannotTellThroughWithAdditionalSubjects(?StreamInfo $reply): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
-        $jetStream->expects(self::never())->method(self::anything());
-        $transport = new JetStreamInjectedNatsTransport(self::DSN, ['additional_subjects' => self::EXTRA], $this->encodingSerializer());
-        $transport->connectsTo($this->clientOfAServerReporting('2.9.25'), $jetStream);
-
-        $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage("The 'additional_subjects' option requires NATS Server >= 2.10, but the connected server reports 2.9.25.");
-
-        $transport->setup();
-    }
-
-    /**
-     * A server that reports no version, or one that names no release, is let through, for the server to decide.
-     */
-    #[DataProvider('serverVersionsWithoutAReleaseProvider')]
-    public function testSetupLetsAServerWhoseReleaseItCannotReadThroughWithAdditionalSubjects(?string $version): void
-    {
-        $jetStream = $this->createMock(JetStreamContext::class);
-        $jetStream->expects(self::once())->method('addStream')->willReturn(Future::complete());
+        $jetStream->expects(self::once())->method('addStream')->willReturn(Future::complete($reply));
         $jetStream->expects(self::once())
             ->method('addConsumer')
+            ->with('test-stream', self::callback(static fn (ConsumerConfiguration $config): bool => ($config->toArray()['filter_subjects'] ?? null) === ['test-topic', self::EXTRA]))
             ->willReturn(Future::complete($this->consumerInfo(['filter_subjects' => ['test-topic', self::EXTRA]])));
         $transport = $this->transport($jetStream);
-        $transport->setClient($this->clientOfAServerReporting($version));
+        $transport->setClient($this->clientOfAServerReporting('2.9.25'));
 
         $transport->setup();
     }
 
     /**
-     * @return iterable<string, array{?string}>
+     * @return iterable<string, array{?StreamInfo}>
      */
-    public static function serverVersionsWithoutAReleaseProvider(): iterable
+    public static function streamRepliesThatCannotTellProvider(): iterable
     {
-        yield 'no server info' => [null];
-        yield 'an empty version' => [''];
-        yield 'a version that names no release' => ['unknown'];
+        yield 'no reply' => [null];
+        yield 'a reply without a config' => [new StreamInfo(name: 'test-stream', subjects: [], raw: [])];
+    }
+
+    /**
+     * The client's own refusal of `filter_subjects` (its reply check of the consumer write) is not the transport's:
+     * the message says the JetStream that holds the consumer did not take the filters, and no longer calls the
+     * connected server's release too old.
+     */
+    public function testSetupDescribesAFilterSubjectsRefusalOfTheClientWithoutBlamingTheConnectedServer(): void
+    {
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::once())->method('addStream')->willReturn(Future::complete(self::streamReply(compression: true)));
+        $jetStream->expects(self::once())
+            ->method('addConsumer')
+            ->willReturnCallback(static fn (): Future => Future::error(new UnsupportedFeatureException('filter_subjects', '2.10', '2.15.3', 'the client refused it')));
+        $transport = $this->transport($jetStream);
+        $transport->setClient($this->clientOfAServerReporting('2.15.3'));
+
+        $this->assertSetupRefuses(
+            "The 'additional_subjects' option requires NATS Server >= 2.10, but the JetStream that holds the consumer (on a"
+            . " leaf node under jetstream_domain, the hub's) did not take its filter_subjects after the stream was written,"
+            . " so check the consumer's filters. Remove additional_subjects or upgrade NATS.",
+            $transport,
+        );
     }
 
     /**
@@ -486,14 +619,17 @@ final class SubjectRoutingTest extends TestCase
     }
 
     /**
-     * A server before NATS 2.10 gets `filter_subject` with the topic, as from 5.14.0, whatever filter its consumer
-     * has: it ignores `filter_subjects`, which the union with the live filter would need, and would leave the
-     * consumer unfiltered (measured on nats-server 2.9.25 with client 2.30.1), and it takes a changed filter.
+     * A JetStream before NATS 2.10, a stream without `compression`, gets `filter_subject` with the topic, as from
+     * 5.14.0, whatever filter its consumer has: it ignores `filter_subjects`, which the union with the live filter
+     * would need, and would leave the consumer unfiltered (measured on nats-server 2.9.25 with client 2.30.1), and it
+     * takes a changed filter. The stream decides, not the connected server: a topic renamed through a leaf node of
+     * 2.15.3 in front of a hub of 2.9.25 sets up as on a plain 2.9.25 server, where 5.16.0 sent the union and failed.
      */
-    public function testSetupSendsTheTopicAloneToAServerBeforeNats210(): void
+    #[DataProvider('jetStreamsBeforeNats210Provider')]
+    public function testSetupSendsTheTopicAloneToAJetStreamBeforeNats210(string $connected, bool $exists): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);
-        $jetStream->method('addStream')->willReturn(Future::complete());
+        self::writeTheStream($jetStream, $exists, compression: false);
         $jetStream->method('getConsumer')->willReturn(Future::complete($this->consumerInfo(['filter_subject' => 'old-topic'])));
         $jetStream->expects(self::once())
             ->method('addConsumer')
@@ -504,9 +640,19 @@ final class SubjectRoutingTest extends TestCase
             }))
             ->willReturn(Future::complete($this->consumerInfo(['filter_subject' => 'test-topic'])));
         $transport = $this->transport($jetStream, ['additional_subjects' => null]);
-        $transport->setClient($this->clientOfAServerReporting('2.9.25'));
+        $transport->setClient($this->clientOfAServerReporting($connected));
 
         $transport->setup();
+    }
+
+    /**
+     * @return iterable<string, array{string, bool}>
+     */
+    public static function jetStreamsBeforeNats210Provider(): iterable
+    {
+        yield "a leaf node of 2.15.3 in front of a hub of 2.9.25, the create's reply" => ['2.15.3', false];
+        yield 'a leaf node of 2.15.3 in front of a hub of 2.9.25, the stream as it exists' => ['2.15.3', true];
+        yield 'a plain server of 2.9.25' => ['2.9.25', false];
     }
 
     /**
@@ -544,7 +690,7 @@ final class SubjectRoutingTest extends TestCase
             ->willReturn(Future::complete(new StreamInfo(
                 name: 'test-stream',
                 subjects: ['test-topic', 'operator.subject'],
-                raw: ['config' => ['name' => 'test-stream', 'subjects' => ['test-topic', 'operator.subject'], 'storage' => 'file']],
+                raw: ['config' => ['name' => 'test-stream', 'subjects' => ['test-topic', 'operator.subject'], 'storage' => 'file', 'compression' => 'none']],
             )));
         $jetStream->expects(self::once())
             ->method('updateStream')
@@ -756,6 +902,49 @@ final class SubjectRoutingTest extends TestCase
         $client->method('serverInfo')->willReturn($version === null ? null : new ServerInfo('id', 'name', $version, true, 1048576, true));
 
         return $client;
+    }
+
+    /**
+     * The transport's stream as a JetStream returns it: with `compression` in its config, as every JetStream of NATS
+     * 2.10 or later writes it, or without, as NATS 2.9 does.
+     */
+    private static function streamReply(bool $compression): StreamInfo
+    {
+        $config = ['name' => 'test-stream', 'subjects' => ['test-topic', self::EXTRA], 'storage' => 'file', 'retention' => 'limits'];
+
+        return StreamInfo::fromArray(['config' => $compression ? $config + ['compression' => 'none'] : $config]);
+    }
+
+    /**
+     * Scripts the stream's write on a JetStream double: the create returns the stream, or the stream exists, the
+     * read returns it and the update gives no reply.
+     */
+    private static function writeTheStream(JetStreamContext $jetStream, bool $exists, bool $compression): void
+    {
+        self::assertInstanceOf(Stub::class, $jetStream);
+        if (!$exists) {
+            $jetStream->method('addStream')->willReturn(Future::complete(self::streamReply($compression)));
+
+            return;
+        }
+
+        $jetStream->method('addStream')->willReturnCallback(static fn (): Future => Future::error(new JetStreamException('stream name already in use with a different configuration', 400)));
+        $jetStream->method('getStream')->willReturn(Future::complete(self::streamReply($compression)));
+        $jetStream->method('updateStream')->willReturn(Future::complete());
+    }
+
+    /**
+     * Runs setup() and checks that it fails with the whole message $expected, from an UnsupportedFeatureException.
+     */
+    private function assertSetupRefuses(string $expected, JetStreamInjectedNatsTransport $transport): void
+    {
+        try {
+            $transport->setup();
+            self::fail('setup() should have refused additional_subjects');
+        } catch (\RuntimeException $refusal) {
+            self::assertSame($expected, $refusal->getMessage());
+            self::assertInstanceOf(UnsupportedFeatureException::class, $refusal->getPrevious());
+        }
     }
 
     private function encodingSerializer(): SerializerInterface
