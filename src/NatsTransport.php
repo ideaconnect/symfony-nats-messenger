@@ -182,7 +182,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      */
     private const METADATA_API_LEVEL = 1;
 
-    /** The first NATS server release with a consumer's `filter_subjects`, which additional_subjects needs. */
+    /**
+     * The first NATS server release with a consumer's `filter_subjects`, which additional_subjects needs. The stream
+     * the JetStream returns tells it ({@see jetStreamPredatesFilterSubjects()}).
+     */
     private const FILTER_SUBJECTS_SINCE = '2.10';
 
     /**
@@ -240,10 +243,11 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     private ?string $apiLevelRefusedOnThisConnection = null;
 
     /**
-     * What decided each refusal of scheduled_messages ({@see schedulesUnsupportedByTheServer()}) and of stream_metadata
-     * ({@see metadataUnsupportedByTheServer()}, {@see assertTheStreamKeptItsMetadata()}) the transport made, for
-     * {@see describeUnsupportedFeature()}: the client's own refusal of a stream setting is not among them. Weak, so a
-     * refusal nobody holds any more leaves nothing behind.
+     * What decided each refusal of scheduled_messages ({@see schedulesUnsupportedByTheServer()}), of stream_metadata
+     * ({@see metadataUnsupportedByTheServer()}, {@see assertTheStreamKeptItsMetadata()}) and of additional_subjects
+     * ({@see jetStreamPredatesFilterSubjects()}) the transport made, for {@see describeUnsupportedFeature()}: the
+     * client's own refusal of a stream or consumer setting is not among them. Weak, so a refusal nobody holds any more
+     * leaves nothing behind.
      *
      * @var \WeakMap<UnsupportedFeatureException, string>
      */
@@ -699,17 +703,21 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * another configuration does not narrow it. A filter that another one covers is left out, as JetStream refuses
      * overlapping filters.
      *
-     * A server before NATS 2.10 gets the configured filter alone, the topic, as 5.14.0 sent it: setup() refuses
-     * additional_subjects there, its consumer has one filter at most, and it takes a changed one. The union could
-     * have two entries, in `filter_subjects`, which such a server ignores: on nats-server 2.9.25 client 2.30.1 left
-     * the consumer unfiltered, and client 2.32.0 and later refuse the request before sending it.
+     * A JetStream before NATS 2.10, which the stream it returned tells ({@see jetStreamPredatesFilterSubjects()}), gets
+     * the configured filter alone, the topic, as 5.14.0 sent it: setup() refuses additional_subjects there, its
+     * consumer has one filter at most, and it takes a changed one. The union could have two entries, in
+     * `filter_subjects`, which such a JetStream ignores: on nats-server 2.9.25 client 2.30.1 left the consumer
+     * unfiltered, and client 2.32.0 and later refuse it. On a leaf node under jetstream_domain that is the
+     * hub's JetStream, not the connected server: a leaf node of 2.9 in front of a hub of 2.10 or later gets the union.
+     *
+     * @param bool $jetStreamBeforeFilterSubjects What {@see jetStreamPredatesFilterSubjects()} said of the stream
      *
      * @return list<string>
      */
-    private function filterSubjectsKeepingThoseOf(?ConsumerInfo $existingConsumer): array
+    private function filterSubjectsKeepingThoseOf(?ConsumerInfo $existingConsumer, bool $jetStreamBeforeFilterSubjects): array
     {
         $filters = $this->consumerFilterSubjects();
-        if ($existingConsumer === null || $this->serverVersionBeforeFilterSubjects() !== null) {
+        if ($existingConsumer === null || $jetStreamBeforeFilterSubjects) {
             return $filters;
         }
 
@@ -1496,8 +1504,6 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     public function setup(): void
     {
         try {
-            $this->assertServerKnowsFilterSubjects();
-
             $subjects = $this->buildDesiredSubjects();
             $streamConfiguration = $this->buildManagedStreamConfiguration($subjects);
 
@@ -1522,10 +1528,11 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             try {
                 $streamInfo = $this->awaitOnConnection(fn (): Future => $this->jetStream()->addStream($streamConfiguration));
                 $written = 'create';
+                $jetStreamBeforeFilterSubjects = $this->jetStreamPredatesFilterSubjects($streamInfo, $written);
             } catch (UnsupportedFeatureException $unsupportedFeature) {
-                // A version-gated feature (e.g. allow_msg_schedules) was rejected by an older server.
-                // That is not a pre-existing-stream conflict, so skip the existence check and surface
-                // an actionable message via the outer handler.
+                // A version-gated feature (e.g. allow_msg_schedules) was rejected by an older server, or the
+                // created stream showed a JetStream without filter_subjects. That is not a pre-existing-stream
+                // conflict, so skip the existence check and surface an actionable message via the outer handler.
                 throw $unsupportedFeature;
             } catch (JetStreamException $streamCreateException) {
                 // Don't string-match the server's error text to detect a pre-existing stream - the
@@ -1536,6 +1543,9 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
                 if ($existingStream === null) {
                     throw $streamCreateException;
                 }
+
+                // Judged before the update, which would add the patterns to the stream of a JetStream before 2.10.
+                $jetStreamBeforeFilterSubjects = $this->jetStreamPredatesFilterSubjects($existingStream, 'read');
 
                 // The update API takes a raw config array merged with the live server config, so derive
                 // the managed fields from the same StreamConfiguration (dropping name/subjects, which
@@ -1561,7 +1571,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
 
             // The filter follows the durable name, as in the request of 5.14.0.
             $consumerConfiguration = ConsumerConfiguration::create()->durable($this->configuration->consumer());
-            $filterSubjects = $this->filterSubjectsKeepingThoseOf($existingConsumer);
+            $filterSubjects = $this->filterSubjectsKeepingThoseOf($existingConsumer, $jetStreamBeforeFilterSubjects);
             if (count($filterSubjects) === 1) {
                 $consumerConfiguration->filterSubject($filterSubjects[0]);
             } else {
@@ -2902,41 +2912,56 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     }
 
     /**
-     * NATS before 2.10 ignores `filter_subjects` and leaves the consumer unfiltered, so additional_subjects is
-     * refused there before setup() changes anything. The version is the one the server gave when the connection
-     * opened, so the transport connects first: `messenger:setup-transports` calls setup() on a transport that has
-     * not connected yet.
+     * Whether the JetStream that holds the stream is older than NATS 2.10, which has no consumer `filter_subjects`
+     * and leaves a consumer created with them unfiltered (#112), judged by the stream it returned. From 2.10.0 on the
+     * config of a stream in every reply (create, update, info) has `compression`, written even when it is "none";
+     * 2.9 has no such setting (nats-server's `server/stream.go` at v2.9.25, and at v2.10.0 to v2.15.3; measured in the
+     * create's reply of 2.9.25, 2.10.29, 2.11.17 and 2.15.3, #212). On a leaf node under jetstream_domain that is the
+     * hub's JetStream, which neither the connected server's INFO nor the JetStream API level tells: 2.9 and 2.10
+     * report no level.
+     *
+     * setup() asks it of the create's reply, and of the stream as it exists before the update, never of the update's
+     * reply: by then the update would have added the patterns to the stream of a JetStream before 2.10. With
+     * additional_subjects set it refuses such a JetStream right there, recording what decided for
+     * {@see describeUnsupportedFeature()}: after the create the stream is written and its consumer is not, before the
+     * update nothing is. Without the option the answer decides the filters the consumer gets
+     * ({@see filterSubjectsKeepingThoseOf()}).
+     *
+     * A reply without a config cannot tell, which in practice only a test double's `Future::complete()` gives: it is
+     * let through, and the client's reply check at the consumer write stays the guard.
+     *
+     * @param string $request "create" for the create's reply, "read" for the stream as it exists
+     *
+     * @throws UnsupportedFeatureException With additional_subjects set, when the JetStream is older than 2.10.
      */
-    private function assertServerKnowsFilterSubjects(): void
+    private function jetStreamPredatesFilterSubjects(?StreamInfo $stream, string $request): bool
     {
+        $config = $stream === null ? [] : self::configOf($stream);
+        if ($config === [] || array_key_exists('compression', $config)) {
+            return false;
+        }
+
         if ($this->configuration->additionalSubjects() === []) {
-            return;
+            return true;
         }
 
-        $this->jetStream();
-        $version = $this->serverVersionBeforeFilterSubjects();
-        if ($version === null) {
-            return;
-        }
-
-        throw new UnsupportedFeatureException('filter_subjects', self::FILTER_SUBJECTS_SINCE, $version, sprintf(
-            'filter_subjects requires NATS Server >= %s, but the connected server reports %s.',
+        $whatDecided = sprintf(
+            "the stream '%s' %s has no 'compression' setting, which every JetStream of %s or later reports: the JetStream that holds it (on a leaf node under jetstream_domain, the hub's) is older than %s and would leave the consumer without a filter. %s",
+            $this->streamName,
+            $request === 'create' ? 'that the create returned' : 'as it exists',
             self::FILTER_SUBJECTS_SINCE,
-            $version,
-        ));
-    }
+            self::FILTER_SUBJECTS_SINCE,
+            $request === 'create' ? 'The stream was written, its consumer was not' : 'Nothing was written',
+        );
+        $refusal = new UnsupportedFeatureException(
+            'filter_subjects',
+            self::FILTER_SUBJECTS_SINCE,
+            null,
+            sprintf('filter_subjects requires NATS Server >= %s, but %s.', self::FILTER_SUBJECTS_SINCE, $whatDecided),
+        );
+        $this->whatDecidedRefusals[$refusal] = $whatDecided;
 
-    /**
-     * The version the connected server reports when it names a release before NATS 2.10, which has no
-     * `filter_subjects`, or null: for a later release, and for a server that reports no version or one the
-     * transport cannot read, which is let through for the server to decide.
-     */
-    private function serverVersionBeforeFilterSubjects(): ?string
-    {
-        $version = $this->client->serverInfo()?->version;
-        $release = self::serverRelease($version);
-
-        return $release !== null && version_compare($release, self::FILTER_SUBJECTS_SINCE, '<') ? $version : null;
+        throw $refusal;
     }
 
     /**
@@ -2952,9 +2977,9 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
 
         if ($this->configuration->additionalSubjects() !== [] && $exception->feature === 'filter_subjects') {
             return sprintf(
-                "The 'additional_subjects' option requires NATS Server >= %s, but the connected server reports %s. Remove additional_subjects or upgrade NATS.",
+                "The 'additional_subjects' option requires NATS Server >= %s, but %s. Remove additional_subjects or upgrade NATS.",
                 $exception->requiredVersion,
-                $serverVersion,
+                $this->whatDecidedRefusals[$exception] ?? "the JetStream that holds the consumer (on a leaf node under jetstream_domain, the hub's) did not take its filter_subjects after the stream was written, so check the consumer's filters",
             );
         }
 

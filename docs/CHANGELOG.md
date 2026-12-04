@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.17.0] - 2026-12-04
+
+A **minor** release with one fix that changes when `setup()` refuses `additional_subjects` and which filters it
+writes for a consumer (#212). `setup()` now tells a JetStream before NATS 2.10 by the stream it returns, the create's
+reply or the stream as it exists before the update (from 2.10 on its config has a `compression` setting), not by the
+release of the connected server, which on a leaf node under `jetstream_domain` is the leaf node's. A leaf node of 2.9
+in front of a hub of 2.10 or later now sets up. A leaf node of 2.10 or later in front of a hub before 2.10, where
+5.16.0 rewrote the consumer without any filter and then failed, is refused before the consumer is touched. On a plain
+server before 2.10 a new stream is now created before the refusal, without its consumer. No request is added
+(README, "Upgrading from 5.16.0"). The client floor stays `^2.39.1`. Also in this release: a test for the fallback
+text of a `metadata` refusal and one cast less (#211), and docs/TESTS.md and STRUCTURE.md after #208 (#209).
+
+### Fixed
+
+- **`additional_subjects` on a leaf node under `jetstream_domain` follows the hub's JetStream (#212).** `setup()` no
+  longer decides by the connected server's release: it reads the stream the JetStream returns, the create's reply or,
+  for a stream that exists, the stream before the update, whose config has a `compression` setting from NATS 2.10 on.
+  A leaf node before 2.10 in front of a hub of 2.10 or later was refused and now sets up. A leaf node of 2.10 or later
+  in front of a hub before 2.10 passed the old check: the stream gained the patterns, the consumer was rewritten
+  without any filter, so it read the whole stream, and the setup then failed. It is now refused before the consumer
+  is touched, and before the update of a stream that exists. The same answer decides, for every transport, whether an
+  existing consumer keeps its filters: a leaf node before 2.10 in front of a newer hub narrowed them to the topic, and
+  a topic renamed through a newer leaf node in front of a hub before 2.10 failed the setup and left the consumer
+  without a filter. On a plain server before 2.10 a new stream is now created before the refusal, without its
+  consumer. The message keeps its first words and now names the stream and what was written, and the text for a
+  refusal of the client no longer calls the connected server's release too old (README, "Upgrading from 5.16.0").
+
 ### Testing & CI
 
 - **A test for the fallback text of a `metadata` refusal the transport did not make, and one cast less (#211).**

@@ -196,7 +196,10 @@ composer nats:stop               # stop NATS
   where 1 or more (2.11+) lets a leaf node of 2.9 through; 2.9 and 2.10 report none. After the write it compares the
   returned stream's `metadata` with the entries set (`assertTheStreamKeptItsMetadata()`), for a hub before 2.10
   behind a newer leaf node (#204). An existing consumer keeps its filters too: the configured ones are added to them,
-  never written in their place, except on a server before NATS 2.10, which gets `filter_subject` with the topic alone.
+  never written in their place, except on a JetStream before NATS 2.10, which gets `filter_subject` with the topic
+  alone. That JetStream is told by the stream it returns, the create's reply or the stream as it exists before the
+  update (`jetStreamPredatesFilterSubjects()`, `compression` in the config from 2.10 on), not by the connected
+  server's version; with `additional_subjects` it is refused there, before the update and the consumer (#212).
 - **Retry strategy:** `retry_handler=symfony` (default) → TERM (Symfony's failure transport retries);
   `retry_handler=nats` → NAK (NATS redelivers), and `send()` skips the copy Symfony's retry sends (a received
   envelope with a retry count), so Symfony's `max_retries` has no effect in nats mode. Nats mode TERMs what can
@@ -258,7 +261,7 @@ composer nats:stop               # stop NATS
   retried on the failure transport is a retry like any other.
   The consumer filters on the topic plus `additional_subjects`, and on the filters the live consumer had:
   `filter_subjects` whenever that union has more than one entry (a renamed topic too), `filter_subject` otherwise;
-  a server before NATS 2.10 always gets `filter_subject` with the topic.
+  a JetStream before NATS 2.10, by the stream it returns, always gets `filter_subject` with the topic.
 - **Serializer security:** the default `IgbinarySerializer` `unserialize()`s payloads - unsafe on
   untrusted subjects. Don't weaken the README security warnings.
 - **The bundle registers each service under one id, its class name.** An application's own entry under that id
