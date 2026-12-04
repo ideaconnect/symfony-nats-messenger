@@ -432,6 +432,41 @@ final class ReconnectModeTest extends TestCase
     }
 
     /**
+     * Symfony's retry copy of a failed delivery (retry_handler: symfony) on a server that announced lame duck mode
+     * while the worker pulled. Messenger sends the copy before it rejects the original, and that send leaves the
+     * server first. So the TERM of the original, which starts no move itself, goes out on the new connection, and
+     * the server takes it there: an acknowledgement is a publish to the delivery's reply subject.
+     */
+    public function testSymfonysRetryCopyLeavesAServerInLameDuckModeAndTheTermOfTheOriginalFollowsIt(): void
+    {
+        $server = self::server();
+        $faults = new FaultInjectingNatsServer($server);
+        [$transport] = self::transportOver($faults);
+
+        try {
+            $transport->send(new Envelope(self::message('m-1')));
+            $server->announce(lameDuck: true, anotherServer: true);
+            [$received] = iterator_to_array($transport->get(), false);
+            $sessionsAfterThePull = $server->sessions();
+
+            // What SendFailedMessageForRetryListener sends, and then the worker's reject() of the original.
+            $transport->send($received->with(new ReceivedStamp('nats'), new RedeliveryStamp(1)));
+            $transport->reject($received);
+        } finally {
+            $transport->close();
+        }
+
+        self::assertSame(1, $sessionsAfterThePull, 'the pull that read the notice ended on its connection');
+        self::assertSame(2, $server->sessions(), 'the retry copy moved, the TERM did not move again');
+        self::assertSame(
+            ['PING', 'SUB _INBOX', 'PUBLISH orders.created', 'PING', 'ACK +TERM'],
+            $server->received(session: 1),
+            'the retry copy, the check before a failure is settled, and the TERM, on the new connection',
+        );
+        self::assertSame(['+TERM'], array_column($server->acks(), 'payload'), 'the TERM reached the server once');
+    }
+
+    /**
      * A send whose server went down after it took the frame and before it answered, as a stream's leader stopped
      * during the publish (#249, client 2.28.0). With resend_on_reconnect and a Nats-Msg-Id, the client writes the
      * same frame on the connection its recovery made, within request_timeout, and the send succeeds; JetStream would

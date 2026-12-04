@@ -110,9 +110,10 @@ composer nats:stop               # stop NATS
   Nats-Msg-Id written again on the recovered connection); the builder requires `reconnect: true` with it and a
   configured `stream_duplicate_window` longer than `request_timeout`. A server that announced lame duck mode
   with a notice that names another server is left at the start of the next `send()` or `get()`
-  (`dropConnectionIfLameDuck()`), with the transport's own dial: never inside an operation, never before an
-  acknowledgement, never while the client is recovering, and not at all without the option, where the client would
-  dial one server once, or when the notice names no other server, where no dial would be taken.
+  (`dropConnectionIfLameDuck()`), with the transport's own dial: never inside an operation, never while the client
+  is recovering, and not at all without the option, where the client would dial one server once, or when the notice
+  names no other server, where no dial would be taken. An acknowledgement never starts a move, but the send of
+  Symfony's retry copy can come between a delivery and its TERM, which then goes out on the new connection.
 - **Logins with a signature.** `jwt` and `nkey` need a signer: the client throws before it writes the CONNECT without one, on
   every server. The transport has three sources of a signer: `nkey_seed`; `nonce_signer`, the id of a service of the
   application that implements the client's `NonceSignerInterface` (#105), which keeps the seed out of PHP (a KMS, an HSM,
