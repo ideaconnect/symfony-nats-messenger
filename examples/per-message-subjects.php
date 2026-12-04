@@ -15,8 +15,8 @@
  *    the second run, at retry count 1, handles it. With `deduplicate: true` the copy's `Nats-Msg-Id` names that
  *    subject too: `<id>:<subject>:1`, after the original's `<id>:<subject>:0`.
  *
- * `filter_subjects` needs NATS 2.10 or later. On an older server `setup()` refuses `additional_subjects` before it
- * creates anything, and that refusal is what this example shows there.
+ * `filter_subjects` needs NATS 2.10 or later. On an older server `setup()` creates the stream and refuses
+ * `additional_subjects` before it touches the consumer, and that refusal is what this example shows there.
  *
  * Mirrors the README section "Per-Message Subjects". Needs the test server (composer nats:start).
  * Run: php examples/per-message-subjects.php
@@ -27,6 +27,7 @@ declare(strict_types=1);
 require __DIR__ . '/_retry_via.php';
 
 use IDCT\NATS\Core\NatsHeaders;
+use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\JetStream\JetStreamContext;
 use IDCT\NatsMessenger\Options\NatsTransportConfigurationBuilder;
 use IDCT\NatsMessenger\Stamp\NatsReceivedSubjectStamp;
@@ -81,8 +82,11 @@ function storedSubjectAndId(string $stream, int $sequence): array
 $version = serverVersion();
 
 if (version_compare($version, '2.10', '<')) {
+    // The stream the JetStream returns decides: a 2.9 stream has no `compression` in its config. setup() creates the
+    // stream, with the pattern, and refuses before the consumer, which such a server would leave without a filter.
     $stream = exampleStream('subjects');
-    $transport = retryTransport($stream, 'additional_subjects=' . $stream . '.orders.updated.>');
+    $pattern = $stream . '.orders.updated.>';
+    $transport = retryTransport($stream, 'additional_subjects=' . $pattern);
     $refusal = '';
     try {
         $transport->setup();
@@ -91,18 +95,38 @@ if (version_compare($version, '2.10', '<')) {
     } finally {
         $transport->close();
     }
-    $streamExists = true;
+    $streamSubjects = null;
+    $consumerExists = null;
     try {
-        storedMessages($stream);
+        [$streamSubjects, $consumerExists] = withJetStream($stream, static function (JetStreamContext $jetStream) use ($stream): array {
+            $config = $jetStream->getStream($stream)->await()->raw['config'] ?? [];
+            try {
+                $jetStream->getConsumer($stream, 'client')->await();
+                $consumer = true;
+            } catch (JetStreamException $missing) {
+                if ($missing->getCode() !== 404) {
+                    throw $missing;
+                }
+                $consumer = false;
+            }
+
+            return [is_array($config) ? ($config['subjects'] ?? null) : null, $consumer];
+        });
         deleteExampleStream($stream);
-    } catch (Throwable) {
-        $streamExists = false;
+    } catch (JetStreamException) {
+        // No stream: $streamSubjects stays null, and the check below says so.
     }
-    if (!str_contains($refusal, "The 'additional_subjects' option requires NATS Server >= 2.10") || $streamExists) {
-        throw new RuntimeException(sprintf('expected setup() to refuse additional_subjects on NATS %s and to create no stream; it said "%s", and the stream %s', $version, $refusal, $streamExists ? 'exists' : 'does not exist'));
+    if (!str_contains($refusal, "The 'additional_subjects' option requires NATS Server >= 2.10") || $streamSubjects !== [$stream . '.messages', $pattern] || $consumerExists !== false) {
+        throw new RuntimeException(sprintf(
+            'expected setup() to create the stream with the pattern and to refuse additional_subjects before the consumer on NATS %s; it said "%s", the stream\'s subjects are %s, and the consumer %s',
+            $version,
+            $refusal,
+            json_encode($streamSubjects),
+            $consumerExists === null ? 'was not read' : ($consumerExists ? 'exists' : 'does not exist'),
+        ));
     }
 
-    printf("OK per-message-subjects: on NATS %s, which has no filter_subjects, setup() refused additional_subjects and created no stream. The refusal:\n    %s\n", $version, $refusal);
+    printf("OK per-message-subjects: on NATS %s, which has no filter_subjects, setup() created the stream with the pattern and refused additional_subjects before the consumer, creating none. The refusal:\n    %s\n", $version, $refusal);
     exit(0);
 }
 
