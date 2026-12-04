@@ -448,6 +448,18 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
 
 > **Tested by:** `testSetupRefusesAdditionalSubjectsWhenTheCreatedStreamShowsAJetStreamBeforeNats210`, `testSetupRefusesAdditionalSubjectsBeforeItUpdatesTheExistingStreamOfAJetStreamBeforeNats210`, `testTheFirstSetupOfATransportThatHasNotConnectedRefusesAdditionalSubjectsOnAJetStreamBeforeNats210`, `testSetupGoesOnWithAdditionalSubjectsWhenTheStreamShowsNats210ThoughTheConnectedServerIsOlder`, `testSetupKeepsTheFiltersOfAnExistingConsumerWhenTheStreamShowsNats210ThoughTheConnectedServerIsOlder`, `testSetupSendsTheTopicAloneToAJetStreamBeforeNats210`, `testSetupLetsAStreamReplyThatCannotTellThroughWithAdditionalSubjects`, `testSetupDescribesAFilterSubjectsRefusalOfTheClientWithoutBlamingTheConnectedServer`; on a plain server before 2.10, the example `per-message-subjects.php` (a branch CI does not reach: its oldest server is 2.10). The leaf-node pairs were measured by hand in the triage of #212, with a stand-in of this rule, on nats-server 2.9.25, 2.10.29, 2.11.17 and 2.15.3: the test stack has no NATS 2.9.
 
+### Upgrading from 5.17.0
+
+- **With `reconnect: true`, the transport leaves a server in lame duck mode before the next send or pull.** 5.17.0
+  stayed until the server closed the connection at the end of `lame_duck_grace_period` (10 s by default), and a
+  `send()` waiting for its PubAck at that moment failed with a `TimeoutException` after `request_timeout`. Now, once
+  the server's notice names another server, the next `send()` or `get()` dials again first (see
+  [Automatic Reconnect](#automatic-reconnect)). One case gets worse: a process that cannot reach the addresses the
+  servers advertise now fails from the notice on, where 5.17.0 failed from the close. `no_advertise` on the servers
+  keeps the old behaviour there, as the notice then names no other server. Without `reconnect` nothing changes.
+
+> **Tested by:** `testAServerInLameDuckModeIsLeftBeforeTheNextSend`, `testAServerInLameDuckModeIsLeftBeforeTheNextPullAndNotBeforeAnAcknowledgement`, `testSymfonysRetryCopyLeavesAServerInLameDuckModeAndTheTermOfTheOriginalFollowsIt`, `testARecoveryInFlightFromAServerInLameDuckModeIsLeftToTheClient`, `testAMoveWhoseDialsAreRefusedFailsTheSendAndTheNextOneDialsAgain`, `testAServerIsKeptUnlessItsLameDuckNoticeNamesAnotherServer`, `testWithoutReconnectAServerInLameDuckModeIsKept`.
+
 ### Logging
 
 The NATS client reports what it does with the connection through a PSR-3 logger: the connection's lifecycle
