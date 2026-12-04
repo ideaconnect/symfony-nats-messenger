@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.17.0] - 2026-12-04
+
+A **minor** release with one fix that changes when `setup()` refuses `additional_subjects` and which filters it
+writes for a consumer (#212). `setup()` now tells a JetStream before NATS 2.10 by the stream it returns, the create's
+reply or the stream as it exists before the update (from 2.10 on its config has a `compression` setting), not by the
+release of the connected server, which on a leaf node under `jetstream_domain` is the leaf node's. A leaf node of 2.9
+in front of a hub of 2.10 or later now sets up. A leaf node of 2.10 or later in front of a hub before 2.10, where
+5.16.0 rewrote the consumer without any filter and then failed, is refused before the consumer is touched. On a plain
+server before 2.10 a new stream is now created before the refusal, without its consumer. No request is added
+(README, "Upgrading from 5.16.0"). The client floor stays `^2.39.1`. Also in this release: a test for the fallback
+text of a `metadata` refusal and one cast less (#211), and docs/TESTS.md and STRUCTURE.md after #208 (#209).
+
 ### Fixed
 
 - **`additional_subjects` on a leaf node under `jetstream_domain` follows the hub's JetStream (#212).** `setup()` no
