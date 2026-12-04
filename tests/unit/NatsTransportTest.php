@@ -12316,6 +12316,32 @@ final class NatsTransportTest extends TestCase
     }
 
     /**
+     * `describeUnsupportedFeature()` falls back to a generic "the connected server reports …" text for a `metadata`
+     * refusal the transport did not decide itself ({@see NatsTransport::whatDecidedRefusals}), such as one a later
+     * client release raises because it gates the `metadata` field on connect. setup() never hits this path today
+     * (no supported client release gates it), but the fallback text has to stay right regardless.
+     */
+    public function testSetupDescribesAStreamMetadataRefusalItDidNotMake(): void
+    {
+        $refusal = new UnsupportedFeatureException('metadata', '2.10', '2.9.25', 'the client refused it');
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::never())->method('accountInfo');
+        $jetStream->expects(self::once())->method('addStream')->willReturn(Future::error($refusal));
+        $jetStream->expects(self::never())->method('addConsumer');
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['stream_metadata' => ['group' => 'odds-papi']]);
+        $transport->setClient($this->clientOfAServer('2.10.29'));
+        $transport->setJetStreamContext($jetStream);
+
+        try {
+            $transport->setup();
+            self::fail('setup() should have failed');
+        } catch (\RuntimeException $failure) {
+            self::assertSame("The 'stream_metadata' option requires NATS Server >= 2.10, but the connected server reports 2.9.25, which would drop it. Remove stream_metadata or upgrade NATS.", $failure->getMessage());
+        }
+    }
+
+    /**
      * A stream info that has the entries the option sets goes on, whatever else its metadata holds: the server's own
      * `_nats.` entries (from 2.11 on) and an entry another tool wrote. An entry given null is not checked, so an option
      * that only removes entries goes on with a reply without metadata: a JetStream without metadata has nothing to

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Testing & CI
+
+- **A test for the fallback text of a `metadata` refusal the transport did not make, and one cast less (#211).**
+  `testSetupDescribesAStreamMetadataRefusalItDidNotMake` checks the whole message `describeUnsupportedFeature()`
+  builds from the exception's server version for such a refusal, which no supported client release raises yet. The
+  `(string)` cast in `assertTheStreamKeptItsMetadata()` is gone: `implode()` turns an integer name into the same
+  string, so no test could tell it was there.
+
 ## [5.16.0] - 2026-12-03
 
 A **minor** release with one fix that changes when `setup()` refuses `stream_metadata` and what it asks of the server
