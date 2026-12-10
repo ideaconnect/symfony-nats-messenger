@@ -77,6 +77,7 @@ tests/
 │   │   ├── nats_token.feature                  # Logins with a token
 │   │   ├── nats_pull_permission.feature        # A worker whose user may not pull stops with the permission it needs
 │   │   ├── nats_inbox_prefix.feature           # A user limited to its own inbox prefix works with inbox_prefix
+│   │   ├── nats_failed_messages.feature        # messenger:failed:show/retry/remove and messenger:show by stream sequence
 │   │   └── nats_leaf_node.feature              # A transport on a leaf node with the hub's JetStream domain
 │   └── tests/Behat/NatsSetupContext.php        # All step definitions
 └── nats/                                       # Docker Compose + NATS configs for testing

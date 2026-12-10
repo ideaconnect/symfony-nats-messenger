@@ -41,8 +41,8 @@ point for future sessions, not a replacement for source or current issue status.
 | Client `AGENTS.md`, `README.md`, `TESTS.md`, `CHANGELOG.md` | Upstream workflow, APIs, coverage and changes |
 
 Prefer source and manifests when documentation disagrees. For example, this transport now also
-implements `KeepaliveReceiverInterface` and `CloseableTransportInterface`, and includes a
-`Stamp/` directory and `StreamCompression` enum beyond the abbreviated AGENTS structure.
+implements `KeepaliveReceiverInterface`, `CloseableTransportInterface` and `ListableReceiverInterface` (#217), and
+includes a `Stamp/` directory and `StreamCompression` enum beyond the abbreviated AGENTS structure.
 
 ## Architecture and ownership boundary
 

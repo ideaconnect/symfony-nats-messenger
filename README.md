@@ -14,7 +14,7 @@ A Symfony Messenger transport integration for [NATS JetStream](https://docs.nats
 ## Features
 
 - 🚀 **High-Performance Messaging** - Leverage NATS JetStream for fast, reliable message delivery
-- 📦 **Symfony Integration** - Implements Messenger's `TransportInterface`, `MessageCountAwareInterface`, `SetupableTransportInterface`, `KeepaliveReceiverInterface`, and `CloseableTransportInterface`
+- 📦 **Symfony Integration** - Implements Messenger's `TransportInterface`, `MessageCountAwareInterface`, `SetupableTransportInterface`, `KeepaliveReceiverInterface`, `CloseableTransportInterface` and `ListableReceiverInterface`, so `messenger:show` and the `messenger:failed:*` commands work on it (see [Inspecting, Retrying and Removing Messages](#inspecting-retrying-and-removing-messages))
 - ⚙️ **Configurable Consumers** - Support for multiple consumer strategies
 - 🔄 **Flexible Batching** - Adjustable message batch sizes and timeouts
 - 🔐 **Authentication Support** - User and password, token, NKey and JWT logins (see [NKey Authentication](#nkey-authentication)),
@@ -448,6 +448,24 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
 
 > **Tested by:** `testSetupRefusesAdditionalSubjectsWhenTheCreatedStreamShowsAJetStreamBeforeNats210`, `testSetupRefusesAdditionalSubjectsBeforeItUpdatesTheExistingStreamOfAJetStreamBeforeNats210`, `testTheFirstSetupOfATransportThatHasNotConnectedRefusesAdditionalSubjectsOnAJetStreamBeforeNats210`, `testSetupGoesOnWithAdditionalSubjectsWhenTheStreamShowsNats210ThoughTheConnectedServerIsOlder`, `testSetupKeepsTheFiltersOfAnExistingConsumerWhenTheStreamShowsNats210ThoughTheConnectedServerIsOlder`, `testSetupSendsTheTopicAloneToAJetStreamBeforeNats210`, `testSetupLetsAStreamReplyThatCannotTellThroughWithAdditionalSubjects`, `testSetupDescribesAFilterSubjectsRefusalOfTheClientWithoutBlamingTheConnectedServer`; on a plain server before 2.10, the example `per-message-subjects.php` (a branch CI does not reach: its oldest server is 2.10). The leaf-node pairs were measured by hand in the triage of #212, with a stand-in of this rule, on nats-server 2.9.25, 2.10.29, 2.11.17 and 2.15.3: the test stack has no NATS 2.9.
 
+### Upgrading from 5.17.0
+
+- **The transport implements Symfony Messenger's `ListableReceiverInterface`** (#217): `messenger:failed:show`,
+  `messenger:failed:retry <id>` and `messenger:failed:remove` work on a NATS failure transport, `messenger:show`
+  (Symfony Messenger 8.2) on any NATS transport, and so do 8.2's `FailedMessageRepository` and the filters
+  `--class-filter`, `--failed-after` and `--failed-before`. Where they refused a NATS transport, they now list its
+  messages, whose id is the stream sequence (see
+  [Inspecting, Retrying and Removing Messages](#inspecting-retrying-and-removing-messages), which also names the
+  subjects to grant). What changes for a NATS failure transport:
+  - `messenger:failed:retry` without ids lists the waiting messages instead of pulling them, as Symfony does for every
+    listable transport: it goes through all of them and ends, where it took one message per run and then waited for
+    the next. With `-n` it still needs ids, or on Symfony Messenger 8.2 a filter, as on every transport.
+  - A message these commands retried, removed or redispatched is deleted from the stream. It used to stay there until
+    the stream's limits removed it. On a stream with `stream_deny_delete: true` the delete is refused, with a
+    `TransportException` that names the option, and the message stays.
+  - The process that runs them reads the stream and its consumer and deletes from the stream, with the transport's
+    credentials, which need the three subjects named there.
+
 ### Logging
 
 The NATS client reports what it does with the connection through a PSR-3 logger: the connection's lifecycle
@@ -461,7 +479,8 @@ The transport writes lines of its own to the same logger, each warning once per 
 - a warning when a transport in nats mode leaves out a retry Symfony's retry strategy sent, i.e. when
   `max_retries` is above 0 with `retry_handler: nats` (see [Retry Handler Behavior](#retry-handler-behavior));
 - a warning when a retry of Symfony's goes out without its delay, naming why (no `scheduled_messages`, the last
-  delivery `max_deliver` allows, or a retry that lost its delivery token), and with `retry_via: nak` when the
+  delivery `max_deliver` allows, a retry that lost its delivery token, or the retry of a message
+  `messenger:failed:retry` read by its id, which no NAK can carry), and with `retry_via: nak` when the
   consumer's `max_deliver` differs from the option or cannot be read
   (see [Retrying through a NAK](#retrying-through-a-nak-retry_via-nak));
 - a warning from `setup()` in nats mode on a stream from which NATS deletes a message that reached
@@ -748,6 +767,7 @@ the test server and print `OK` when what they show held:
 | `retry-via-nak-across-a-restart.php` | a NAK retry that waits while the server restarts is still redelivered, once |
 | `retry-via-copy-or-nak.php` | the same failure under `retry_via: copy` and `nak`: a second consumer on the subject, `max_ack_pending: 1`, and a 0.3 s retry |
 | `retry-via-copy.php` | `retry_via: copy`, the default: a message that keeps failing is retried through copies that run at once, then TERMed with one failure copy; one given up on without a failure transport stays on a limits stream and leaves a work-queue or interest one; an unrecoverable failure runs once; a recoverable one is retried past `max_retries`; a message that cannot be decoded |
+| `failed-messages.php` | Symfony's `messenger:failed:show`, `messenger:failed:retry` and `messenger:failed:remove` on a NATS failure transport with `retry_via: nak`: the messages are listed by their stream sequence without consuming them, a retried or removed one is deleted, the retry of one that fails again is kept as a copy, and a retry without ids ends; `messenger:show` on Symfony Messenger 8.2 |
 | `nats-retry-backoff.php` | `retry_handler: nats` with a `backoff`: it spaces out the NAKs that carry `nak_delay` and the deliveries nobody settled, and not a plain NAK |
 | `delayed-messages.php` | `scheduled_messages`: a delayed message arrives when its time has come, on NATS 2.12 and later; an older server is refused, at `setup()` and at the send, and so is an interest stream nothing has interest in the delayed subjects of |
 | `request-timeout.php` | `request_timeout`, and sending again, with the same deduplication id, a message whose send timed out |
@@ -1608,18 +1628,13 @@ on such a stream only a failure transport keeps it. Two setups keep such a messa
           dsn: 'nats-jetstream://localhost:4222/my-failed-stream/my-failed-topic?stream_max_age=604800'
   ```
 
-  The transport does not implement Symfony's `ListableReceiverInterface`, so only some of Symfony's commands work
-  on it:
-
-  | Command | On a NATS failure transport |
-  |---|---|
-  | `messenger:stats` | counts the messages waiting there |
-  | `messenger:consume failed` | handles them again, as on any transport |
-  | `messenger:failed:retry` without ids | in an interactive terminal only: shows the next message, asks whether to retry, delete or skip it (`--force` retries it without asking), and ends, so it takes one message per run; with nothing waiting, it waits for one (Ctrl-C ends it). With `-n`, or without a terminal, it refuses: `Message id must be passed when in non-interactive mode.` |
-  | `messenger:failed:show`, `messenger:failed:remove` (`--all` too), `messenger:failed:retry` with ids | refused: `The "failed" receiver does not support listing or showing specific messages.` (`removing specific messages.`, `retrying messages by id.`) |
+  Symfony's `messenger:failed:*` commands list, show, retry and remove the messages stored there (see
+  [Inspecting, Retrying and Removing Messages](#inspecting-retrying-and-removing-messages)), `messenger:stats` counts
+  them, and `messenger:consume failed` handles them again, as on any transport.
 
   The failure transport's stream has limits retention unless `stream_retention` says otherwise, so a message
-  handled again stays stored there until the stream's limits remove it: give it `stream_max_age` or another limit.
+  handled again by `messenger:consume failed` stays stored there until the stream's limits remove it: give it
+  `stream_max_age` or another limit. One handled by `messenger:failed:retry` is deleted.
 - **A stream with limits retention, without a failure transport.** A TERM does not remove a message from it, so the
   message stays until the stream's limits (`stream_max_age` and the others) remove it. The stream keeps every
   handled message as well: the one Symfony gave up on is named by its `MSG_TERMINATED` advisory
@@ -1630,7 +1645,63 @@ The transport has no option that leaves such a message in a work-queue or intere
 `give_up_via: nak` ([#119](https://github.com/ideaconnect/symfony-nats-messenger/pull/119)), not taken for the
 reasons in [docs/PRs/PR-113-symfony-retry-via.md](docs/PRs/PR-113-symfony-retry-via.md) ("Rejected Alternatives").
 
-> **Tested by:** the Behat scenarios `Failed message routed to Symfony failure transport via TERM` (`nats_term.feature`) and `A message that keeps failing is retried through NAKs, then given up on with one failure copy` (`nats_retry_via.feature`), each with a failure transport on a NATS stream of its own that `messenger:stats` counts, and the outline `A message given up on without a failure transport stays on a limits stream and leaves a <retention> one, with retry_via <via>` of `nats_retry_copy.feature` for what a TERM leaves on each retention. Not in the suite: Symfony's `messenger:failed:*` commands on that transport, measured by hand with Symfony's Worker and commands on Symfony Messenger 7.4.0 and 8.2.0 and nats-server 2.10.29 and 2.15.3 (#128).
+> **Tested by:** the Behat scenarios `Failed message routed to Symfony failure transport via TERM` (`nats_term.feature`) and `A message that keeps failing is retried through NAKs, then given up on with one failure copy` (`nats_retry_via.feature`), each with a failure transport on a NATS stream of its own that `messenger:stats` counts, and the outline `A message given up on without a failure transport stays on a limits stream and leaves a <retention> one, with retry_via <via>` of `nats_retry_copy.feature` for what a TERM leaves on each retention. Symfony's `messenger:failed:*` commands on that transport are tested in [Inspecting, Retrying and Removing Messages](#inspecting-retrying-and-removing-messages).
+
+#### Inspecting, Retrying and Removing Messages
+
+The transport implements Symfony Messenger's `ListableReceiverInterface` (#217). Symfony's commands that list messages
+or read one by its id work on it:
+
+| Command | On a NATS transport |
+|---|---|
+| `messenger:failed:show [id]` | lists the messages of the failure transport with their errors, or shows one |
+| `messenger:failed:retry <id>...` | handles those messages again; each handled one is deleted from the stream |
+| `messenger:failed:retry` without ids | goes through every waiting message, one at a time, and ends; with `-n` it needs ids, or on Symfony Messenger 8.2 a filter |
+| `messenger:failed:remove <id>...` (`--all` too) | deletes those messages from the stream |
+| `messenger:show <transport> [id]` | Symfony Messenger 8.2: lists the messages a transport's consumer has still to handle, or shows one |
+| `--class-filter`, `--failed-after`, `--failed-before` | filter the listing: `--class-filter` of `messenger:failed:show` and `messenger:failed:remove` on every Symfony Messenger release the transport supports; from 8.2 on also `--class-filter` of `messenger:show` and `messenger:failed:retry`, and the two dates on the `messenger:failed:*` commands |
+
+8.2's `FailedMessageRepository` works on it the same way.
+
+- **The id is the stream sequence**, as a decimal string: `1`, `2`, and so on. `get()` keeps its own id, the
+  delivery's reply subject, which no command passes back.
+- **What is listed is what the consumer has still to handle**: the messages above its ack floor (every message at and
+  below it is acknowledged), on the subjects of its live filters, oldest first. A listing reads the stream with the
+  leader's `$JS.API.STREAM.MSG.GET`, one request per message, and changes nothing about the consumer: no delivery, no
+  pending count. On a limits or interest stream, a message acknowledged out of order above the floor is listed too,
+  and so is one a worker is handling at that moment: the consumer's info has no state per message. A delayed message
+  of `scheduled_messages` waits on `<topic>.delayed.<uuid>`, which no filter takes, so it is not listed.
+- **An id that names no message the consumer has still to handle is not found**: one that is no stream sequence, at
+  or below the ack floor, no longer stored, or on a subject no filter of the consumer takes, such as another
+  transport's on the same stream.
+- **A message these commands are done with is deleted from the stream**, by its sequence: one retried and handled,
+  removed, or redispatched. It was read by its id, not delivered, so there is no delivery to acknowledge or TERM. A
+  consumer that holds it ack-pending, or has yet to deliver it, carries on without it: measured on nats-server 2.10.29
+  and 2.14.10, on limits and work-queue streams. A message that is already gone counts as deleted.
+- **The retry of such a message is published as a copy**, whatever `retry_via` or `retry_handler` say: no NAK can
+  carry the retry of a message that was not delivered, and leaving the copy out would lose the message when the
+  original is deleted. The copy goes out at once, without its delay, with one warning per transport, unless
+  `scheduled_messages` is on (NATS 2.12 and later). Its retry count is what Symfony gave it.
+- **A message the serializer cannot decode** is listed as the decoding failure from Symfony Messenger 8.1 on
+  (`messenger:show` says "The message could not be decoded."). Before 8.1, as `get()` does, it is deleted and its
+  error thrown.
+- **`stream_deny_delete: true` refuses every delete.** A retried or removed message then stays, and Symfony's command
+  fails with a `TransportException` that names the option. A failure transport whose messages are retried or removed
+  by id needs a stream without it.
+- **Cost**: one request per listed message, so with a long round trip, list with a limit (`messenger:failed:show`
+  shows 50 by default). Measured on loopback with 1000 messages stored: `all(50)` took 0.01 s and `all()` 0.17 s.
+
+The process that runs these commands needs, besides what [Permissions a Worker Needs](#permissions-a-worker-needs)
+lists for a worker of that transport, publish permission to:
+
+- `$JS.API.CONSUMER.INFO.<stream>.<consumer>`, for the ack floor and the filters;
+- `$JS.API.STREAM.MSG.GET.<stream>`, to read the messages;
+- `$JS.API.STREAM.MSG.DELETE.<stream>`, to delete them.
+
+A refused read or delete fails with a `TransportException` that names the subject to grant, and a consumer that does
+not exist with one that says to run `messenger:setup-transports`.
+
+> **Tested by:** `testTheTransportIsListable`, `testAllListsTheStoredMessagesInStreamOrderWithTheirSequenceAsTheId`, `testAListedEnvelopeCarriesNoStampOfADelivery`, `testAllStopsAtTheLimitWithoutReadingFurther`, `testAllMergesTheWalksOfTwoFiltersInStreamOrder`, `testAllWalksTheFiltersTheLiveConsumerHas`, `testAllStartsAboveTheAckFloor`, `testAllSkipsTheSubjectsNoFilterTakes`, `testAllOfAConsumerWithoutFiltersWalksTheWholeStream`, `testAllReadsOnPastAMessageTheCallerDeleted`, `testFromMessenger81AMessageThatCannotBeDecodedIsListedAsTheFailure`, `testBeforeMessenger81AMessageThatCannotBeDecodedIsDeletedAndItsErrorThrown`, `testAMissingConsumerSaysToSetTheTransportUp`, `testARefusedReadNamesTheSubjectToGrant`, `testFindReadsAMessageByItsSequence`, `testFindOfAnIdThatIsNoSequenceIsNull`, `testFindOfAMessageAtOrBelowTheAckFloorIsNull`, `testFindOfAMessageThatIsNoLongerStoredIsNull`, `testFindOfAMessageOnASubjectNoFilterTakesIsNull`, `testSettlingAListedEnvelopeDeletesItBySequenceOnly`, `testAnEnvelopeWhoseIdIsNotItsListedSequenceIsSettledAsADelivery`, `testSettlingAListedEnvelopeOfAMessageThatIsGoneSucceeds`, `testADeleteTheStreamDeniesNamesTheOption`, `testARefusedDeleteNamesTheSubjectToGrant`, `testADeleteTheServerDidNotConfirmIsAnError`, `testTheRetryOfAListedEnvelopeIsPublishedAndTheOriginalDeleted`, `testTheRetryOfAListedEnvelopeWarnsThatItLosesItsDelay`, `testRetryingEveryFailedMessageHandlesEachOnceAndEnds`, `testRetryingAFailedMessageByIdThatFailsAgainKeepsItsCopy` (`ListableReceiverTest`, with Symfony's own commands, Worker and listeners), the Behat feature `nats_failed_messages.feature`, the example `failed-messages.php`. The out-of-order acknowledgements, the deletes a consumer holds or has yet to deliver, `stream_deny_delete` and the cost were measured on nats-server 2.10.29 and 2.14.10 in the triage of #217.
 
 ### Long-Running Handlers (`--keepalive`)
 
@@ -3411,7 +3482,7 @@ The bridge consists of two main components, wired into the framework by a thin b
 - Validates configuration
 
 ### NatsTransport
-- Implements Symfony's `TransportInterface`, `MessageCountAwareInterface`, `SetupableTransportInterface`, `KeepaliveReceiverInterface`, and `CloseableTransportInterface`
+- Implements Symfony's `TransportInterface`, `MessageCountAwareInterface`, `SetupableTransportInterface`, `KeepaliveReceiverInterface`, `CloseableTransportInterface` and `ListableReceiverInterface`
 - Manages stream and consumer connections: dials again itself after a lost connection, or leaves the recovery to
   the NATS client with `reconnect: true`
 - Handles message serialization via a pluggable `SerializerInterface` (igbinary when constructed directly without one)
