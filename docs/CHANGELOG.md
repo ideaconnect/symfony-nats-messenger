@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.18.2] - 2026-12-10
+
+A **patch** release with one fix. With `scheduled_messages` and `stream_max_age`, a delayed message whose delay the
+stream would not keep until it is due is now refused with a `TransportException` before anything is published, where
+it was acknowledged and then removed by the stream's max age, without an error or a log line (#218). A delay fits
+when it is at most `stream_max_age` less a second, as the due time is rounded up to a whole second. Symfony's retry
+copy is not refused: its delay is cut to `stream_max_age` less a second, and the first such cut of a worker logs a
+warning that advises a `max_delay`. Without `stream_max_age`, or without `scheduled_messages`, nothing changes. No
+option is added, and the client floor stays `^2.39.1`. Docs: "Upgrading from 5.18.1", "Delayed / Scheduled
+Messages", "Logging", the retry table of "Retrying through a NAK" and `docs/symfony_retry_via.md`.
+
 ### Fixed
 
 - **With `scheduled_messages` and `stream_max_age`, a delayed message the stream would not keep until it is due is
