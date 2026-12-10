@@ -54,6 +54,27 @@ Feature: Delayed Messages via NATS Scheduled Messages
     Then 12 messages should have been processed by the consumers
     And the test files directory should contain exactly 12 files
 
+  # A waiting delayed message is a message of the stream, so stream_max_age removes it before it is due, after its
+  # publish was acknowledged (#218). A delay must stay at least a second below stream_max_age, as the delivery time is
+  # rounded up to a whole second.
+  @delayed
+  Scenario: A delayed message longer than the stream keeps it is refused, and nothing is stored
+    Given I have a messenger transport configured with the DSN query "stream_max_age=3&scheduled_messages=true"
+    And the NATS stream is set up
+    Then sending a message with a delay of 6000 milliseconds should fail saying "the delayed message was not sent, as its delay of 6000 ms does not fit stream_max_age (3 s)"
+    And the NATS stream should hold 0 messages
+
+  @delayed
+  Scenario: Delayed messages at the longest delay the stream keeps arrive
+    Given I have a messenger transport configured with the DSN query "stream_max_age=3&scheduled_messages=true"
+    And the NATS stream is set up
+    And the test files directory is clean
+    When I send 3 messages with 2000 milliseconds delay to the transport
+    And I start 1 consumer that processes 3 messages
+    And I wait for the consumers to finish
+    Then 3 messages should have been processed by the consumers
+    And the test files directory should contain exactly 3 files
+
   # The refusal comes before setup writes the stream: NATS never turns allow_msg_schedules off once a write set it, so
   # with the stream written first, setup with scheduled_messages turned off, the first remedy the refusal names,
   # failed with "message schedules can not be disabled".

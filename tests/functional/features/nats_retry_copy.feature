@@ -90,3 +90,20 @@ Feature: Symfony's retries published as copies (retry_via: copy)
     And the retries of the failing message should have waited at least "500" ms, and less than 5 s more
     And the failure transport should contain 0 messages
     And the consumer should not have warned that Symfony's retry was published without its delay
+
+  # A waiting copy is a message of the stream, so stream_max_age removes it before it is due: a copy of 10 s on a stream
+  # that keeps its messages 5 s was acknowledged and then lost, and the retry never came (#218). The copy now waits
+  # stream_max_age less a second, with one warning. 5 s rather than less: the original message must outlive the worker's
+  # start. Needs NATS 2.12.
+  @retry-copy @delayed
+  Scenario: With scheduled_messages a retry copy longer than stream_max_age waits stream_max_age less a second
+    Given I have a messenger transport configured with "stream_max_age=5&scheduled_messages=true", the retry strategy "{ max_retries: 1, delay: 10000, multiplier: 1, jitter: 0 }" and a failure transport
+    And the NATS stream is set up
+    And the failure stream is set up
+    When I send 1 retryable failing message
+    And I start a messenger consumer that stops after 2 deliveries
+    And I wait for the consumer to finish or timeout
+    Then the retryable message should have been processed successfully
+    And the retries of the failing message should have waited at least "4000" ms, and less than 5 s more
+    And the failure transport should contain 0 messages
+    And the consumer should have warned once that Symfony's retry of 10000 ms waits 4000 ms on a stream_max_age of 5 s

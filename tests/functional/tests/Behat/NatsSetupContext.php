@@ -2928,6 +2928,27 @@ class NatsSetupContext implements Context
         }
     }
 
+    /** The test transport with the given DSN query string, on the main test server, and nothing else. */
+    #[Given('I have a messenger transport configured with the DSN query :query')]
+    public function iHaveAMessengerTransportConfiguredWithTheDsnQuery(string $query): void
+    {
+        $this->writeTransportConfiguration($query);
+    }
+
+    /**
+     * The send of one message with a delay fails, and the error says $message: with scheduled_messages, a delay the
+     * stream's max age would not keep the schedule for is refused before anything is published (#218).
+     */
+    #[Then('sending a message with a delay of :delay milliseconds should fail saying :message')]
+    public function sendingAMessageWithADelayShouldFailSaying(int $delay, string $message): void
+    {
+        $process = new Process(['php', 'bin/console', 'app:send-test-messages', '1', '--delay=' . $delay, '--env=test'], __DIR__ . '/../..');
+        $process->setTimeout(60);
+        $process->run();
+
+        $this->assertCommandFailedSaying($process, $message);
+    }
+
     #[When('I send :count messages with :delay milliseconds delay to the transport')]
     public function iSendMessagesWithDelayToTheTransport(int $count, int $delay): void
     {
@@ -5013,6 +5034,27 @@ class NatsSetupContext implements Context
             'retry_via=copy on stream "%s", subject "%s": Symfony\'s retry was published at once, without its delay of',
             $this->testStreamName,
             $this->testSubject,
+        ));
+    }
+
+    /**
+     * With scheduled_messages, Symfony's retry copy whose delay the stream's max age would not keep the schedule for is
+     * cut to stream_max_age less a second; the transport warns once per consumer process (#218).
+     */
+    #[Then('the consumer should have warned once that Symfony\'s retry of :asked ms waits :used ms on a stream_max_age of :maxAge s')]
+    public function theConsumerShouldHaveWarnedOnceThatSymfonysRetryWasCutToTheStreamsMaxAge(int $asked, int $used, int $maxAge): void
+    {
+        $this->assertConsumerLoggedOnce(sprintf(
+            'Stream "%s", subject "%s": Symfony\'s retry asked for a delay of %d ms, longer than a delayed message can wait'
+            . ' with stream_max_age (%d s): the stream removes it once it is %d s old, before it is due. The retry waits'
+            . ' %d ms instead (stream_max_age less a second). Give the retry strategy a max_delay of at most %d ms.',
+            $this->testStreamName,
+            $this->testSubject,
+            $asked,
+            $maxAge,
+            $maxAge,
+            $used,
+            $used,
         ));
     }
 
