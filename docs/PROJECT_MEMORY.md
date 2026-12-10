@@ -1029,3 +1029,28 @@ These are posted recommendations; the tests and proposed issue-summary edits are
 - Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
   git did not move its entries into `[5.18.2]` without a conflict marker. Their README bullets go into a new "Upgrading
   from 5.18.2" section, and their lines that say "up to 5.18.1" about a behaviour they change say 5.18.2.
+- **5.18.3, a patch release,** ships #219 (PR #226): `AbstractEnveloperSerializer::decode()` throws a
+  `MessageDecodingFailedException` for an envelope whose message is a `__PHP_Incomplete_Class` (the worker lacks the
+  class, or the body names `__PHP_Incomplete_Class` itself), naming the class read with `get_object_vars()`:
+  `->__PHP_Incomplete_Class_Name` and `isset()` on it raise a warning and give null, an `ErrorException` under
+  Symfony's debug handler. An object with no name gets the text without the parenthesis. A patch: a silent loss (an
+  ACK on a bus with `allow_no_handlers`) becomes a decoding failure, settled by the rule `CLAUDE.md` records for every
+  message that cannot be decoded, which TERMs in nats mode what a bus without `allow_no_handlers` NAKed; no option is
+  added, and the client floor stays `^2.39.1`. The changelog cut is on the branch of #226, and the tag is on its merge
+  commit.
+- Its checks, on PR #226's CI (run 48552690353, head 4243088; the cut adds only docs): PHPStan clean; 2113 tests on
+  PHP 8.5 with client 2.45.0 and Symfony Messenger 8.2.1, also stopped at random moments, and 2112, 12 of them skipped,
+  on PHP 8.2 with the lowest releases (client 2.39.1, Messenger 7.4.0); coverage 99.85 % (2137/2140); Infection killed
+  2560 of 2590 mutants: the 30 survivors of `main`'s push run of 2610650, none on a line #226 adds; Behat 181 of 181
+  on both PHP jobs and 168 of 168 on nats-server 2.10.29; 35 of 35 examples on each job. The PHP 8.5 job finished in
+  43 minutes.
+- Measured at the review, unit suite only (no NATS server): the head's 2113 tests on Messenger 8.2.1 and on CI's
+  lowest set (7.4.0, client 2.39.1; 11 skipped on PHP 8.5); the 12 new test rows on `main`'s `src/`, all red on 8.2.1
+  (9 red and 3 skipped on 7.4.0); the triage's wrong shapes against them: the class read with `->` leaves 3 rows green
+  (the igbinary body without a name and both Worker rows), upstream's text without the class 1 (the nats-mode Worker
+  row), an `InvalidArgumentException` none, the check in `IgbinarySerializer` alone 8 (all but the README serializer's
+  4); no other test of the suite turned red under any of them. Without the igbinary extension the three new
+  `NatsTransportTest` tests error (4 rows) where their igbinary neighbours skip: a follow-up issue tracks it.
+- As at 5.18.2, for open pull requests: when each next merges `main`, check that git did not move its entries into
+  `[5.18.3]`; its README bullets go into a new "Upgrading from 5.18.3" section, and its lines that say "up to 5.18.2"
+  about a behaviour it changes say 5.18.3.
