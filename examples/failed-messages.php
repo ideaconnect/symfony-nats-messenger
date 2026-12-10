@@ -7,7 +7,9 @@
  * NATS transport. A message read so is no delivery: Symfony settles it by deleting it from the stream.
  *
  * Runs Symfony's own commands, as the console runs them, over a failure transport on a stream with limits retention,
- * as in the README's example, which retries with `retry_via: nak` and Symfony's default strategy:
+ * as in the README's example, with Symfony's default retry strategy. Unlike the README's failure transport, this one
+ * retries with `retry_via: nak` (the README gives it to `async` only), to show that the retry of a listed message is
+ * published as a copy all the same:
  *
  * 1. Three messages failed on another transport, each with its error. The listing shows them as 1, 2 and 3, with
  *    their errors, and changes nothing about the consumer: all three still pending, none delivered. `find()` reads
@@ -22,7 +24,7 @@
  *    it handles the copy and ends, with the stream empty.
  * 7. From Symfony Messenger 8.2, `messenger:show` lists the pending messages of a queue the same way.
  *
- * Mirrors the README "Inspecting, retrying and removing messages" section. Needs the test server
+ * Mirrors the README "Inspecting, Retrying and Removing Messages" section. Needs the test server
  * (composer nats:start).
  * Run: php examples/failed-messages.php
  */
