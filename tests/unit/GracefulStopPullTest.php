@@ -10,18 +10,22 @@ use IDCT\NATS\Connection\Enum\ConnectionEvent;
 use IDCT\NATS\Connection\Enum\ConnectionState;
 use IDCT\NATS\Connection\NatsOptions;
 use IDCT\NATS\Core\NatsClient;
+use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\JetStream\Enum\NoRespondersCause;
 use IDCT\NATS\JetStream\JetStreamContext;
 use IDCT\NATS\JetStream\Models\ConsumerInfo;
 use IDCT\NatsMessenger\Tests\Support\ClientInjectedNatsTransport;
 use IDCT\NatsMessenger\Tests\Support\FaultInjectingNatsServer;
+use IDCT\NatsMessenger\Tests\Support\RecordingLogger;
 use IDCT\NatsMessenger\Tests\Support\RttCountingNatsClient;
 use IDCT\NatsMessenger\Tests\Support\SubscriptionLimitNatsServer;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\LoggerInterface;
 use Symfony\Component\Messenger\Envelope;
+use Symfony\Component\Messenger\Exception\TransportException;
 use Symfony\Component\Messenger\Transport\Serialization\PhpSerializer;
 
 /**
@@ -71,6 +75,12 @@ final class GracefulStopPullTest extends TestCase
     private const CONSUMER_FOUND = '{"type":"io.nats.jetstream.api.v1.consumer_info_response","stream_name":"orders","name":"worker","num_pending":0,"num_ack_pending":0}';
 
     private const QUESTION = '$JS.API.CONSUMER.INFO.orders.worker';
+
+    /**
+     * The options of a test that moves the transport's clock by tens of seconds between pulls: no connection check
+     * after ping_after_idle, which is not what such a test is about.
+     */
+    private const CLOCK_JUMPS = ['ping_after_idle' => 0];
 
     /**
      * A server going away is an empty batch: without `reconnect` the client has closed the connection with the server,
@@ -412,6 +422,194 @@ final class GracefulStopPullTest extends TestCase
     }
 
     /**
+     * Pulls whose 503 finds the consumer, one get() after another, as for an account that imports consumer info but
+     * not the pull subject (#216): each is an empty batch, with one warning at the first, until the run has lasted
+     * three times request_timeout, the client's, which its question waits for. The pull that finds it so throws a
+     * TransportException that names the pull subject nothing serves, with the 503 as its previous exception. Before
+     * #216 such a worker polled for ever without a word. The clock moves in whole seconds, each several seconds from
+     * the bound.
+     *
+     * @param list<int> $emptyAt
+     */
+    #[DataProvider('runsOfPullsThatFindTheConsumer')]
+    public function testPullsWhoseQuestionFindsTheConsumerStopTheWorkerOnceTheyLastThreeTimesTheRequestTimeout(int $requestTimeoutMs, array $emptyAt, int $throwsAt): void
+    {
+        $state = ConnectionState::Idle;
+        $client = $this->client($state, $requestTimeoutMs);
+        $jetStream = $this->jetStream($client);
+        $client->method('jetStream')->willReturn($jetStream);
+        $jetStream->expects(self::exactly(count($emptyAt) + 1))->method('fetchBatch')->willReturnCallback(static fn (): Future => Future::error(new JetStreamException(self::PULL_503, 503)));
+        $this->diagnose($jetStream, array_fill(0, count($emptyAt) + 1, NoRespondersCause::ConsumerFound));
+        $logger = new RecordingLogger();
+        $transport = $this->transport($client, self::CLOCK_JUMPS, $logger);
+
+        self::emptyAt($transport, $emptyAt);
+        $failure = self::failureAt($transport, $throwsAt);
+
+        $bound = 3 * $requestTimeoutMs / 1000;
+        self::assertInstanceOf(TransportException::class, $failure);
+        self::assertStringContainsString('stream "orders", consumer "worker"', $failure->getMessage());
+        self::assertStringContainsString('"$JS.API.CONSUMER.MSG.NEXT.orders.worker"', $failure->getMessage());
+        self::assertStringContainsString('consumer info finds the consumer', $failure->getMessage());
+        self::assertStringContainsString('import or export of that subject, or a subject mapping', $failure->getMessage());
+        self::assertSame(1, preg_match('/: for (\d+\.\d) s every pull/', $failure->getMessage(), $lasted));
+        self::assertGreaterThanOrEqual($throwsAt, (float) $lasted[1], 'the run is measured from its first pull');
+        self::assertLessThan($throwsAt + 5, (float) $lasted[1], 'the run is measured from its first pull');
+        $previous = $failure->getPrevious();
+        self::assertInstanceOf(JetStreamException::class, $previous);
+        self::assertSame(503, $previous->getCode());
+        self::assertSame(self::PULL_503, $previous->getMessage());
+        $warnings = self::runWarnings($logger);
+        self::assertCount(1, $warnings, 'one warning for the run, at its first pull');
+        self::assertStringContainsString('stream "orders", consumer "worker"', $warnings[0]);
+        self::assertStringContainsString(sprintf('the worker stops if it lasts %d s.', $bound), $warnings[0]);
+    }
+
+    /**
+     * @return iterable<string, array{int, list<int>, int}>
+     */
+    public static function runsOfPullsThatFindTheConsumer(): iterable
+    {
+        yield 'request_timeout 10 s: stops at 30 s' => [10_000, [0, 5, 10, 15, 20, 25], 35];
+        yield 'request_timeout 4 s: stops at 12 s' => [4_000, [0, 3, 6, 9], 15];
+        yield 'request_timeout 20 s: stops at 60 s' => [20_000, [0, 15, 30, 45, 55], 65];
+    }
+
+    /**
+     * A get() whose pull ends any other way than with a 503 that finds the consumer ends the run: the next such pull
+     * starts a new one, with a warning of its own, and is far from the bound again (#216). Here a run begins at 0 s,
+     * the pull at 5 s ends otherwise, and the pulls at 40 s and 41 s, long past the bound of the first run, are empty.
+     */
+    #[DataProvider('pullsThatEndOtherwise')]
+    public function testAPullThatEndsOtherwiseEndsTheRunOfPullsWhoseQuestionFindsTheConsumer(\Closure $otherPull, int $delivered): void
+    {
+        $state = ConnectionState::Idle;
+        $client = $this->client($state);
+        $jetStream = $this->jetStream($client);
+        $client->method('jetStream')->willReturn($jetStream);
+        $pulls = [
+            static fn (): Future => Future::error(new JetStreamException(self::PULL_503, 503)),
+            $otherPull,
+            static fn (): Future => Future::error(new JetStreamException(self::PULL_503, 503)),
+            static fn (): Future => Future::error(new JetStreamException(self::PULL_503, 503)),
+        ];
+        $jetStream->expects(self::exactly(4))->method('fetchBatch')->willReturnCallback(static function () use (&$pulls): Future {
+            $pull = array_shift($pulls);
+            self::assertNotNull($pull);
+
+            return $pull();
+        });
+        $this->diagnose($jetStream, array_fill(0, 3, NoRespondersCause::ConsumerFound));
+        $logger = new RecordingLogger();
+        $transport = $this->transport($client, self::CLOCK_JUMPS, $logger);
+
+        self::emptyAt($transport, [0]);
+        $transport->clockOffset = 5.0;
+        self::assertCount($delivered, iterator_to_array($transport->get()));
+        self::emptyAt($transport, [40, 41]);
+
+        self::assertCount(2, self::runWarnings($logger), 'a warning for each run');
+    }
+
+    /**
+     * @return iterable<string, array{\Closure(): Future<list<NatsMessage>>, int}>
+     */
+    public static function pullsThatEndOtherwise(): iterable
+    {
+        yield '408' => [static fn (): Future => Future::error(new JetStreamException('JetStream pull request ended with status 408: Request Timeout', 408)), 0];
+        yield '409 Leadership Change' => [static fn (): Future => Future::error(new JetStreamException('JetStream pull request ended with status 409: Leadership Change', 409)), 0];
+        yield 'a pull that delivers' => [static fn (): Future => Future::complete([new NatsMessage(
+            subject: 'orders.created',
+            sid: 1,
+            replyTo: '$JS.ACK.orders.worker.1.1.1.0.0',
+            payload: (new PhpSerializer())->encode(new Envelope(new \stdClass()))['body'],
+        )]), 1];
+    }
+
+    /**
+     * With auto_setup, the pull after provisioning again counts toward the run as well: in each get() the first 503's
+     * question finds no consumer, the consumer is provisioned again, and the next pull's 503 finds it (#216).
+     */
+    public function testThePullAfterProvisioningAgainCountsTowardTheRunOfPullsWhoseQuestionFindsTheConsumer(): void
+    {
+        $state = ConnectionState::Idle;
+        $client = $this->client($state);
+        $jetStream = $this->jetStream($client);
+        $client->method('jetStream')->willReturn($jetStream);
+        $jetStream->expects(self::exactly(4))->method('fetchBatch')->willReturnCallback(static fn (): Future => Future::error(new JetStreamException(self::PULL_503, 503)));
+        // setup() on first use, and again after the first pull's 503 of each get(): the consumer is missing each time.
+        $jetStream->expects(self::exactly(3))->method('getConsumer')->willReturnCallback(static fn (): Future => Future::error(self::consumerNotFound()));
+        $jetStream->expects(self::exactly(3))->method('addStream')->willReturn(Future::complete());
+        $jetStream->expects(self::exactly(3))->method('addConsumer')->willReturn(Future::complete(self::consumerInfo()));
+        $this->diagnose($jetStream, [
+            NoRespondersCause::ConsumerNotFound,
+            NoRespondersCause::ConsumerFound,
+            NoRespondersCause::ConsumerNotFound,
+            NoRespondersCause::ConsumerFound,
+        ]);
+        $transport = $this->transport($client, ['auto_setup' => true] + self::CLOCK_JUMPS);
+
+        self::emptyAt($transport, [0]);
+        $failure = self::failureAt($transport, 35);
+
+        self::assertInstanceOf(TransportException::class, $failure);
+        self::assertStringContainsString('"$JS.API.CONSUMER.MSG.NEXT.orders.worker"', $failure->getMessage());
+    }
+
+    /**
+     * The subject the TransportException names is the one the context sends its pulls to: under a JetStream domain or
+     * an API prefix, the domain's or the prefix's (#216).
+     *
+     * @param array<string, string> $options
+     */
+    #[DataProvider('apiSubjects')]
+    public function testTheRunOfPullsWhoseQuestionFindsTheConsumerNamesThePullSubjectOfTheContext(array $options, ?string $domain, ?string $apiPrefix, string $subject): void
+    {
+        $state = ConnectionState::Idle;
+        $client = $this->client($state);
+        $jetStream = $this->jetStream($client, $domain, $apiPrefix);
+        $client->method('jetStream')->willReturn($jetStream);
+        $jetStream->expects(self::exactly(2))->method('fetchBatch')->willReturnCallback(static fn (): Future => Future::error(new JetStreamException(self::PULL_503, 503)));
+        $this->diagnose($jetStream, [NoRespondersCause::ConsumerFound, NoRespondersCause::ConsumerFound]);
+        $transport = $this->transport($client, $options + self::CLOCK_JUMPS);
+
+        self::emptyAt($transport, [0]);
+        $failure = self::failureAt($transport, 35);
+
+        self::assertInstanceOf(TransportException::class, $failure);
+        self::assertStringContainsString('"' . $subject . '"', $failure->getMessage());
+    }
+
+    /**
+     * @return iterable<string, array{array<string, string>, string|null, string|null, string}>
+     */
+    public static function apiSubjects(): iterable
+    {
+        yield 'jetstream_domain' => [['jetstream_domain' => 'hub'], 'hub', null, '$JS.hub.API.CONSUMER.MSG.NEXT.orders.worker'];
+        yield 'jetstream_api_prefix' => [['jetstream_api_prefix' => 'JS.origin.API'], null, 'JS.origin.API', 'JS.origin.API.CONSUMER.MSG.NEXT.orders.worker'];
+    }
+
+    /**
+     * A transport without a logger stops the run all the same: the warning is left out, nothing else (#216).
+     */
+    public function testWithoutALoggerTheRunOfPullsWhoseQuestionFindsTheConsumerStillStopsTheWorker(): void
+    {
+        $state = ConnectionState::Idle;
+        $client = $this->client($state);
+        $jetStream = $this->jetStream($client);
+        $client->method('jetStream')->willReturn($jetStream);
+        $jetStream->expects(self::exactly(2))->method('fetchBatch')->willReturnCallback(static fn (): Future => Future::error(new JetStreamException(self::PULL_503, 503)));
+        $this->diagnose($jetStream, [NoRespondersCause::ConsumerFound, NoRespondersCause::ConsumerFound]);
+        $transport = $this->transport($client, self::CLOCK_JUMPS);
+
+        self::emptyAt($transport, [0]);
+        $failure = self::failureAt($transport, 35);
+
+        self::assertInstanceOf(TransportException::class, $failure);
+        self::assertStringContainsString('"$JS.API.CONSUMER.MSG.NEXT.orders.worker"', $failure->getMessage());
+    }
+
+    /**
      * The real client without `reconnect`, over a connection the server closes right after the question went out, as a
      * server that stops gracefully closes it: the pull is an empty batch, and the next one dials a new connection and
      * pulls there. Fails before #106 with the 503.
@@ -722,14 +920,16 @@ final class GracefulStopPullTest extends TestCase
     private const MAX_STATE_READS = 100;
 
     /**
-     * A client double whose state() reads $state, and whose connect() opens it, once: none of these tests dials again.
+     * A client double whose state() reads $state, whose connect() opens it, once (none of these tests dials again), and
+     * whose options() have the given request_timeout, which the run of pulls that find the consumer is bounded by.
      *
      * @return NatsClient&MockObject
      */
-    private function client(ConnectionState &$state): NatsClient
+    private function client(ConnectionState &$state, int $requestTimeoutMs = 10_000): NatsClient
     {
         $reads = 0;
         $client = $this->createMock(NatsClient::class);
+        $client->method('options')->willReturn(new NatsOptions(requestTimeoutMs: $requestTimeoutMs));
         $client->method('state')->willReturnCallback(static function () use (&$state, &$reads): ConnectionState {
             if (++$reads > self::MAX_STATE_READS) {
                 throw new \LogicException(sprintf('state() read more than %d times: a loop that never ends.', self::MAX_STATE_READS));
@@ -767,12 +967,69 @@ final class GracefulStopPullTest extends TestCase
     /**
      * @param array<string, mixed> $options
      */
-    private function transport(NatsClient $client, array $options = []): ClientInjectedNatsTransport
+    private function transport(NatsClient $client, array $options = [], ?LoggerInterface $logger = null): ClientInjectedNatsTransport
     {
-        $transport = new ClientInjectedNatsTransport(self::DSN, ['consumer' => 'worker'] + $options, new PhpSerializer());
+        $transport = new ClientInjectedNatsTransport(self::DSN, ['consumer' => 'worker'] + $options, new PhpSerializer(), $logger);
         $transport->setClient($client);
 
         return $transport;
+    }
+
+    /**
+     * A double of the JetStream context for the given domain or API prefix that answers apiSubject() as the real one
+     * does: every other method is doubled, as by createMock(), whose apiSubject() returns ''.
+     *
+     * @return JetStreamContext&MockObject
+     */
+    private function jetStream(NatsClient $client, ?string $domain = null, ?string $apiPrefix = null): JetStreamContext
+    {
+        $doubled = [];
+        foreach ((new \ReflectionClass(JetStreamContext::class))->getMethods(\ReflectionMethod::IS_PUBLIC) as $method) {
+            if (!$method->isStatic() && !$method->isConstructor() && $method->getName() !== 'apiSubject') {
+                $doubled[] = $method->getName();
+            }
+        }
+
+        return $this->getMockBuilder(JetStreamContext::class)
+            ->setConstructorArgs([$client, 3, 250, $domain, $apiPrefix])
+            ->onlyMethods($doubled)
+            ->getMock();
+    }
+
+    /**
+     * Calls get() at each of the moments, in seconds on the transport's clock, asserting that each is an empty batch.
+     *
+     * @param list<int> $moments
+     */
+    private static function emptyAt(ClientInjectedNatsTransport $transport, array $moments): void
+    {
+        foreach ($moments as $at) {
+            $transport->clockOffset = (float) $at;
+            self::assertSame([], iterator_to_array($transport->get()), sprintf('get() at %d s', $at));
+        }
+    }
+
+    /**
+     * Calls get() at the moment, in seconds on the transport's clock, and returns what it threw.
+     */
+    private static function failureAt(ClientInjectedNatsTransport $transport, int $at): \Throwable
+    {
+        $transport->clockOffset = (float) $at;
+
+        return self::failureOf(static fn () => iterator_to_array($transport->get()));
+    }
+
+    /**
+     * The warnings logged about a run of pulls whose 503 finds the consumer.
+     *
+     * @return list<string>
+     */
+    private static function runWarnings(RecordingLogger $logger): array
+    {
+        return array_values(array_filter(
+            $logger->messagesAt('warning'),
+            static fn (string $message): bool => str_contains($message, 'got no responders (503)'),
+        ));
     }
 
     private static function server(): SubscriptionLimitNatsServer

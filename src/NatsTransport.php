@@ -23,6 +23,7 @@ use IDCT\NATS\JetStream\Enum\DeliverPolicy;
 use IDCT\NATS\JetStream\Enum\NoRespondersCause;
 use IDCT\NATS\JetStream\Enum\ReplayPolicy;
 use IDCT\NATS\JetStream\Enum\RetentionPolicy;
+use IDCT\NATS\JetStream\JetStreamApi;
 use IDCT\NATS\JetStream\JetStreamContext;
 use IDCT\NATS\JetStream\Models\ConsumerInfo;
 use IDCT\NATS\JetStream\Models\JsMessageMetadata;
@@ -255,6 +256,24 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * connection is replaced or closed ({@see consumersMaxDeliver()}).
      */
     private bool $consumerUnreadableOnThisConnection = false;
+
+    /**
+     * How many times request_timeout a run of pulls whose 503 finds the consumer may last before get() throws
+     * ({@see continueTheRunOfPullsThatFoundTheConsumer()}, #216).
+     */
+    private const CONSUMER_FOUND_RUN_REQUEST_TIMEOUTS = 3;
+
+    /**
+     * When the current run of pulls whose 503 found the consumer began, in monotonic seconds; null while there is none
+     * ({@see continueTheRunOfPullsThatFoundTheConsumer()}, #216).
+     */
+    private ?float $consumerFoundSince = null;
+
+    /**
+     * Whether a pull of the current get() got a 503 whose question found the consumer, which keeps the run of such pulls
+     * going: get() ends the run when it is false.
+     */
+    private bool $pullFoundTheConsumer = false;
 
     /**
      * The JetStream API level (ADR-44) the account info reported on the current connection, null for a server before
@@ -1060,7 +1079,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * instead, in either mode ({@see pullEndedByTheServer()}). So is a 503 from a server that is going
      * away, in a graceful stop or lame duck mode, or from a cluster while the consumer's leader changes,
      * which the client's diagnosis of the 503 tells from a missing consumer
-     * ({@see pullMetAServerGoingAwayOrALeaderChange()}, #106, #201).
+     * ({@see pullMetAServerGoingAwayOrALeaderChange()}, #106, #201). A 503 whose diagnosis finds the consumer is empty
+     * only until such pulls in a row have lasted three times request_timeout: then it throws a TransportException that
+     * names the pull subject nothing serves, as an account import that leaves out `CONSUMER.MSG.NEXT` causes
+     * ({@see continueTheRunOfPullsThatFoundTheConsumer()}, #216).
      * With creds_file, a pull the server ended at the expiry of the JWT the connection logged in with
      * (`User Authentication Expired`) is an empty batch too while the file holds a JWT that has not expired, which the
      * next connection logs in with ({@see pullEndedByAnExpiryTheFileRenewed()}).
@@ -1083,7 +1105,8 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * @return iterable<Envelope>
      *
      * @throws TransportException If the pull fails because the connection is at its subscription limit, or because
-     *                            its user may not pull from the consumer.
+     *                            its user may not pull from the consumer, or because its pulls got 503 while the
+     *                            consumer exists for three times request_timeout in a row.
      */
     public function get(/* int $fetchSize = 1 */): iterable // @phpstan-ignore parameter.notFound (declared in a comment, as ReceiverInterface declares it until Symfony 9)
     {
@@ -1093,6 +1116,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
         $this->assertTheStreamKeepsDelayedMessages(null);
 
         try {
+            $this->pullFoundTheConsumer = false;
             $messages = $this->fetchBatchMessages();
         } catch (JetStreamException $exception) {
             $messages = $this->recoverFromFetchFailure($exception);
@@ -1106,6 +1130,12 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             }
 
             return [];
+        } finally {
+            // A pull that ended any other way than with a 503 whose question found the consumer (messages, an empty
+            // pull, another status, an exception) ends the run of such pulls (#216).
+            if (!$this->pullFoundTheConsumer) {
+                $this->consumerFoundSince = null;
+            }
         }
 
         foreach ($messages as $message) {
@@ -2150,7 +2180,9 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * may not be there. Not every 503 is that sign: a server that is going away sends the same 503 for a consumer it
      * has already stopped, and a cluster for a consumer whose leader is changing. The client's diagnosis of the 503
      * tells them from a missing consumer, and such a pull is an empty batch, with auto_setup without provisioning again
-     * ({@see pullMetAServerGoingAwayOrALeaderChange()}, #106, #201).
+     * ({@see pullMetAServerGoingAwayOrALeaderChange()}, #106, #201), until pulls whose 503 finds the consumer have gone
+     * on for three times request_timeout in a row, which throws a TransportException
+     * ({@see continueTheRunOfPullsThatFoundTheConsumer()}, #216).
      *
      * @return list<NatsMessage>|null
      */
@@ -2261,7 +2293,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * `409 Server Shutdown` (a recovery the client runs is left to it). NoAnswer, at the end of request_timeout on a
      * connection that stays, is asked once more, with the same budget. ConsumerFound, the answer to either question,
      * is an empty batch as well: the consumer exists, and nothing served its pulls for a moment; with auto_setup
-     * nothing is provisioned again. Any other answer - a 404 or another JetStream error - comes from a server that
+     * nothing is provisioned again. Such pulls in a row are bounded, as a moment is all a change of the consumer's
+     * leader takes: once they have lasted three times request_timeout, get() throws a TransportException instead
+     * ({@see continueTheRunOfPullsThatFoundTheConsumer()}, #216). Any other answer - a 404 or another JetStream error -
+     * comes from a server that
      * stays, and the 503 keeps its reading as a missing consumer: with auto_setup the consumer is provisioned again
      * and pulled from once more, without it the 503 propagates. So does NoAnswer to the question asked again (a
      * refused question, a server too busy to answer), after twice request_timeout: reading it as empty would hide a
@@ -2281,8 +2316,61 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
         if ($cause === NoRespondersCause::ServerGoingAway || $cause === NoRespondersCause::NoAnswer) {
             $this->checkBeforeNextUse = true;
         }
+        if ($cause === NoRespondersCause::ConsumerFound) {
+            $this->continueTheRunOfPullsThatFoundTheConsumer($this->jetStream, $exception);
+        }
 
         return $cause === NoRespondersCause::ServerGoingAway || $cause === NoRespondersCause::ConsumerFound;
+    }
+
+    /**
+     * Counts a pull whose 503 found the consumer toward the run of such pulls, and stops the worker once the run has
+     * lasted three times request_timeout (#216).
+     *
+     * A change of the consumer's leader leaves its pulls unserved for a moment (#201), but nothing ends a 503 that never
+     * stops: an account that reaches another account's JetStream through an import (jetstream_api_prefix) and imports
+     * consumer info but not the pull subject gets a 503 at every pull, and every question finds the consumer. Read as
+     * an empty batch each time, that worker idled for ever without a word, where up to 5.12.1 it stopped at its first
+     * pull with the 503. So a run starts at the first such pull, with a warning, and any pull of a get() that ends any
+     * other way ends it (get() resets it: messages, an empty pull, another status, ServerGoingAway, an exception). The
+     * pull after provisioning again counts as well. Once a pull's 503 finds the consumer three times request_timeout or
+     * more after the run began, it throws a TransportException naming the subject nothing serves, with the 503 as its
+     * previous exception, as a refused pull does (#130). The bound follows request_timeout, which the client's question
+     * waits for (its options, as diagnoseNoResponders() reads them): one pull during a leader change can spend two
+     * request_timeout in its two questions, and with request_timeout at 1 s a change is given up after 2 s anyway.
+     */
+    private function continueTheRunOfPullsThatFoundTheConsumer(JetStreamContext $jetStream, JetStreamException $noResponders): void
+    {
+        $this->pullFoundTheConsumer = true;
+        $now = $this->monotonicSeconds();
+        $boundSeconds = self::CONSUMER_FOUND_RUN_REQUEST_TIMEOUTS * $this->client->options()->requestTimeoutMs / 1000;
+
+        if ($this->consumerFoundSince === null) {
+            $this->consumerFoundSince = $now;
+            $this->logger?->warning(sprintf(
+                'A pull from NATS stream "%s", consumer "%s" got no responders (503), though consumer info finds the'
+                . ' consumer. That is normal for a moment while the consumer\'s leader changes; the worker stops if it'
+                . ' lasts %s s.',
+                $this->streamName,
+                $this->configuration->consumer(),
+                $boundSeconds,
+            ));
+        }
+
+        $lasted = $now - $this->consumerFoundSince;
+        if ($lasted < $boundSeconds) {
+            return;
+        }
+
+        throw new TransportException(sprintf(
+            'Cannot pull from NATS stream "%s", consumer "%s": for %.1f s every pull got no responders (503), though'
+            . ' consumer info finds the consumer, so nothing serves "%s". Check the account\'s import or export of that'
+            . ' subject, or a subject mapping.',
+            $this->streamName,
+            $this->configuration->consumer(),
+            $lasted,
+            $jetStream->apiSubject(JetStreamApi::CONSUMER_MSG_NEXT_PREFIX) . $this->streamName . '.' . $this->configuration->consumer(),
+        ), previous: $noResponders);
     }
 
     /**
