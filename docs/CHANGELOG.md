@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.18.1] - 2026-12-10
+
+A **patch** release with one fix. A worker whose pulls keep getting no responders (503) while consumer info finds its
+consumer now stops once such pulls in a row have lasted three times `request_timeout` (30 s at the default), with a
+`TransportException` that names the pull subject nothing serves, where since 5.13.0 it polled for ever without an error
+or a log line (#216). The case measured is an account that reaches another account's JetStream through an import
+(`jetstream_api_prefix`) of consumer info but not of `$JS.API.CONSUMER.MSG.NEXT.>`. The first such pull logs a
+warning. A change of the consumer's leader in a cluster still makes `get()` empty while it lasts, within that bound.
+No option is added, and the client floor stays `^2.39.1`. Docs: "Upgrading from 5.18.0", the `jetstream_api_prefix`
+paragraph of "JetStream Domains and Leaf Nodes", "Logging" and "Troubleshooting".
+
 ### Fixed
 
 - **A worker whose pulls keep getting 503 while consumer info finds the consumer stops after three times
