@@ -466,6 +466,8 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   - The process that runs them reads the stream and its consumer and deletes from the stream, with the transport's
     credentials, which need the three subjects named there.
 
+> **Tested by:** `testTheTransportIsListable`, `testRetryingEveryFailedMessageHandlesEachOnceAndEnds`, `testSettlingAListedEnvelopeDeletesItBySequenceOnly`, `testTheRetryOfAListedEnvelopeIsPublishedAndTheOriginalDeleted`, `testADeleteTheStreamDeniesNamesTheOption`, `testARefusedReadNamesTheSubjectToGrant`, `testARefusedDeleteNamesTheSubjectToGrant` (`ListableReceiverTest`), the Behat feature `nats_failed_messages.feature`, the example `failed-messages.php`.
+
 ### Logging
 
 The NATS client reports what it does with the connection through a PSR-3 logger: the connection's lifecycle
@@ -2065,6 +2067,11 @@ A worker's NATS user therefore needs, besides the subscribe permission for the c
   `get()` or `send()` that ran it, before the first pull or publish (`Failed to setup NATS stream '<stream>': ...`, the
   client's `PermissionViolationException` as the previous exception). A refused `$JS.API.CONSUMER.LIST.<stream>` is
   let through with the warning there too, and the pulls follow.
+
+Symfony's `messenger:show` and `messenger:failed:*` commands read a transport's messages by their stream sequence, and
+`messenger:failed:retry` and `messenger:failed:remove` delete them: the process that runs them needs, besides the
+consumer info above, `$JS.API.STREAM.MSG.GET.<stream>` and `$JS.API.STREAM.MSG.DELETE.<stream>` (see
+[Inspecting, Retrying and Removing Messages](#inspecting-retrying-and-removing-messages)).
 
 With `jetstream_domain` or `jetstream_api_prefix` set, every `$JS.API.` subject above goes out under
 `$JS.<domain>.API.` or under the prefix instead: with `jetstream_domain: hub`, a pull publishes to

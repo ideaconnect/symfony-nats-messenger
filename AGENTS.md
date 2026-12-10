@@ -32,7 +32,7 @@ composer test              # PHPStan + fast unit tests (run after every change)
 ```
 src/
 ├── IDCTNatsMessengerBundle.php                # Symfony bundle - auto-registers factory + serializer services
-├── NatsTransport.php                          # TransportInterface, MessageCountAwareInterface, SetupableTransportInterface
+├── NatsTransport.php                          # TransportInterface, MessageCountAwareInterface, SetupableTransportInterface, KeepaliveReceiverInterface, CloseableTransportInterface, ListableReceiverInterface
 ├── NatsTransportFactory.php                   # TransportFactoryInterface - DSN parsing, transport creation
 ├── TypeCoercion.php                           # Safe scalar type coercion helpers (final, static)
 ├── EventListener/

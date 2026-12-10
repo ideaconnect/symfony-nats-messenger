@@ -170,7 +170,7 @@ instead of run. The last two tests run Symfony's own `FailedMessagesRetryCommand
 Worker and listeners.
 
 Each of these wrong shapes, run on the whole unit suite, turns tests of this file red, and nothing else: `ack()` and
-`reject()` as on `main` (23 red), `send()` as on `main` (7), the walk from the floor instead of above it (5), the walks
+`reject()` as in 5.17.0 (23 red), `send()` as in 5.17.0 (7), the walk from the floor instead of above it (5), the walks
 not merged in stream order (2), the limit ignored (1), the walk read on from the listed message itself (13), `find()`
 at the floor (1), `find()` of any subject (1), the id not compared with the listed sequence (1), a delete of a message
 that is gone propagated (2), every 10057 taken for `deny_delete` (1), an unconfirmed delete passed (1), `find()` taking
@@ -781,8 +781,8 @@ through the test app's console (`--force` for retry and remove, and `--no-intera
 which Symfony refuses with it), on a NATS failure transport whose stream holds the messages
 that failed on the test transport (#217). The always-failing messages of `SendFailingMessagesCommand` fail once on the
 transport and are retried once (`max_retries: 1`), so the failure stream stores them as the stream sequences 1, 2, and
-so on. With `ack()` and `reject()` of a listed message as on `main`, the first three scenarios fail (the retried
-message stays stored, and the retry without ids runs into the step's 60 s timeout); with `send()` as on `main`, the
+so on. With `ack()` and `reject()` of a listed message as in 5.17.0, the first three scenarios fail (the retried
+message stays stored, and the retry without ids runs into the step's 60 s timeout); with `send()` as in 5.17.0, the
 third does (0 messages stored after the retry).
 
 | Feature | Scenarios |
