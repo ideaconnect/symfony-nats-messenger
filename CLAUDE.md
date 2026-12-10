@@ -253,7 +253,9 @@ composer nats:stop               # stop NATS
 - **Scheduled messages:** only when `scheduled_messages=true` does a `DelayStamp` route to
   `{topic}.delayed.{uuid}` with `Nats-Schedule` headers; otherwise the delay is ignored. A server before 2.12
   ignores the stream setting without rejecting it, so `setup()` and the send of a delayed message read the
-  server's version from the connection and refuse (`schedulesUnsupportedByTheServer()`).
+  server's version from the connection and refuse (`schedulesUnsupportedByTheServer()`). A waiting delayed message is a
+  message of the stream, so with `stream_max_age` N a delay above N - 1 s is refused for an application's own message
+  and cut to N - 1 s, with one warning, for Symfony's retry copy (`delayTheStreamKeeps()`, #218).
 - **Publish subject:** a `NatsSubjectStamp` (non-sendable) wins when the transport's consumer reads its subject
   (the topic, or a match of an `additional_subjects` pattern), as Symfony hands every transport a message is routed
   to the same envelope; then, for Symfony's retry, the subject `get()`

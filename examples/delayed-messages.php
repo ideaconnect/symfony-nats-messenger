@@ -19,6 +19,11 @@
  *   creates the stream. With the stream made by hand and a consumer on the delayed subjects that nobody pulls from,
  *   setup() goes on and the delayed message arrives. Up to 5.9.0 the setup passed, and every delayed message on such
  *   a stream was lost, Symfony's retry copies among them.
+ * - On NATS 2.12 and later, with `stream_max_age: 3`: a waiting delayed message is a message of the stream, which
+ *   removes it once it is 3 s old, before it is due (#218). So the send of a message with a delay of 6 s is refused
+ *   and stores nothing, one with 2 s, the longest delay that fits (`stream_max_age` less a second), arrives 2 to 3 s
+ *   later, and Symfony's retry copy of 10 s, under Symfony's own Worker, waits 2 s instead, with one warning. Up to
+ *   5.18.1 both long ones were acknowledged and then lost.
  * - On an older server, setup() with `scheduled_messages` is refused and creates no stream. On a stream that was
  *   set up without the option, the send of a delayed message is refused too, and stores nothing.
  *
@@ -32,7 +37,7 @@
 
 declare(strict_types=1);
 
-require __DIR__ . '/_bootstrap.php';
+require __DIR__ . '/_retry_via.php';
 
 use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\JetStream\Configuration\ConsumerConfiguration;
@@ -43,6 +48,7 @@ use IDCT\NATS\JetStream\JetStreamContext;
 use IDCT\NatsMessenger\NatsTransport;
 use Symfony\Component\Messenger\Envelope;
 use Symfony\Component\Messenger\Exception\TransportException;
+use Symfony\Component\Messenger\Retry\MultiplierRetryStrategy;
 use Symfony\Component\Messenger\Stamp\DelayStamp;
 use Symfony\Component\Messenger\Transport\Serialization\PhpSerializer;
 
@@ -150,6 +156,68 @@ if (serverHasMessageSchedules()) {
             $arrived[0]['after'],
             $refusal,
         );
+    } finally {
+        $transport->close();
+        deleteExampleStream($stream);
+    }
+
+    // A stream that keeps its messages 3 s: a waiting delayed message is one of them, so a delay must stay at least a
+    // second below stream_max_age (#218).
+    $stream = exampleStream('delayed_max_age');
+    $logger = new ExampleLogger();
+    $transport = retryTransport($stream, 'scheduled_messages=true&stream_max_age=3', $logger);
+    try {
+        $transport->setup();
+
+        // An application's own delayed message that does not fit is refused, before anything is published.
+        $tooLong = '';
+        try {
+            $transport->send(new Envelope(new ExampleMessage('in 6 s'), [new DelayStamp(6000)]));
+        } catch (TransportException $refused) {
+            $tooLong = $refused->getMessage();
+        }
+        assertExpected('the refusal of a delay of 6 s on a stream that keeps its messages 3 s', true, str_contains($tooLong, 'its delay of 6000 ms does not fit stream_max_age (3 s)'));
+        assertExpected('messages in the stream after the refused send', 0, storedMessages($stream));
+
+        // The longest delay that fits: stream_max_age less a second.
+        $sentAt = microtime(true);
+        $transport->send(new Envelope(new ExampleMessage('in 2 s'), [new DelayStamp(2000)]));
+        $arrived = $receive($transport, 1, $sentAt, 8.0);
+        assertExpected('the message sent with a delay of 2 s', ['in 2 s'], array_map(static fn (array $message): string => $message['text'], $arrived));
+        assertSecondsBetween('the message sent with a delay of 2 s', $arrived[0]['after'], 1.95, 5.0);
+
+        // Symfony's retry copy of 10 s, under Symfony's own Worker: cut to 2 s, with one warning.
+        $transport->send(new Envelope(new ExampleMessage('fails once')));
+        $run = runWorker(
+            $transport,
+            new MultiplierRetryStrategy(1, 10000, 1, 0, 0.0),
+            static function (ExampleMessage $message, WorkerRun $run): void {
+                if (count($run->received) === 1) {
+                    throw new RuntimeException('the payment provider did not answer');
+                }
+            },
+            static fn (WorkerRun $run): bool => $run->handled !== [],
+            seconds: 15.0,
+        );
+        assertExpected('the retry count of each run', [0, 1], $run->retryCounts());
+        assertSecondsBetween('the retry, a copy of 10 s cut to 2 s', $run->gaps()[0], 1.95, 5.0);
+        assertExpected('copies in the failure transport', 0, $run->failureCopies());
+        $warnings = warningsLogged($logger);
+        assertExpected(
+            'the warning that the retry waits 2000 ms instead of 10000 ms',
+            1,
+            count(array_filter($warnings, static fn (string $line): bool => str_contains($line, "Symfony's retry asked for a delay of 10000 ms") && str_contains($line, 'The retry waits 2000 ms instead'))),
+        );
+
+        printf(
+            "OK delayed-messages: on a stream with stream_max_age 3 s, the send of a message with a delay of 6 s was refused and stored nothing, one with 2 s arrived %.2f s later, and Symfony's retry copy of 10 s waited %.2f s, cut to stream_max_age less a second. The refusal and the warning:\n    %s\n",
+            $arrived[0]['after'],
+            $run->gaps()[0],
+            $tooLong,
+        );
+        foreach ($warnings as $line) {
+            echo '    ', $line, "\n";
+        }
     } finally {
         $transport->close();
         deleteExampleStream($stream);

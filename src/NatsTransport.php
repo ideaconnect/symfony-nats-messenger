@@ -414,7 +414,8 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * When scheduled messages are enabled and the envelope carries a {@see DelayStamp},
      * the message is published to a unique delayed subject under the topic with NATS
      * schedule headers, causing JetStream to hold it until the scheduled time before
-     * delivering it to the resolved subject.
+     * delivering it to the resolved subject. With stream_max_age, a delay the stream would not keep the schedule for is
+     * refused for an application's own message and cut for Symfony's retry copy ({@see delayTheStreamKeeps()}).
      *
      * With retry_handler=nats, the copy Symfony's retry sends of a message this transport received is not
      * published ({@see isRetryNatsRedeliversItself()}): the delivery it belongs to is remembered instead, so that
@@ -426,6 +427,8 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * NAK can carry it, as the consumer did not deliver it.
      *
      * @throws RuntimeException     If serialization fails and the envelope carries an ErrorDetailsStamp.
+     * @throws TransportException   If an application's own delayed message does not fit stream_max_age, or the
+     *                              server has no message schedules; nothing is published then.
      * @throws \Throwable           The original serializer exception when serialization fails and the
      *                              envelope carries no ErrorDetailsStamp (re-thrown unchanged).
      * @throws JetStreamException   If JetStream rejects the publish or returns an invalid ack.
@@ -486,6 +489,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
         $publishSubject = $targetSubject;
 
         $delayMs = $envelope->last(DelayStamp::class)?->getDelay();
+        if ($delayMs > 0 && $this->configuration->isScheduledMessagesEnabled()) {
+            $delayMs = $this->delayTheStreamKeeps($envelope, $delayMs, $targetSubject);
+        }
+
         if ($delayMs > 0 && !$this->configuration->isScheduledMessagesEnabled()) {
             $this->warnIfARetryLosesItsDelay($envelope, $delayMs, $hadADeliveryToken, $wasListed);
         }
@@ -614,6 +621,72 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
                 $this->topic,
                 $delayMs,
             ));
+    }
+
+    /**
+     * The delay a delayed message waits as a schedule, with scheduled_messages: the one it asked for, when it fits the
+     * stream's max age (#218).
+     *
+     * A waiting delayed message is a message of the stream, so stream_max_age removes it like any other once it is that
+     * old, and a schedule that is due later never fires (ADR-51, "Stream Retention Interaction"): the publish was
+     * acknowledged, and the message is lost without a word. So, with a stream_max_age of N seconds, a delay fits when it
+     * is at most N - 1 seconds. The comparison takes the delay itself, with no clock: send() rounds the due time up to
+     * the next whole second, which adds less than a second, so every delay up to N - 1 seconds is due before the schedule
+     * is N seconds old. It reads the option, not the live stream; setup() writes the option to the stream.
+     *
+     * - An application's own delayed message that does not fit is refused with a TransportException before anything is
+     *   published, so the dispatch fails where the caller sees it.
+     * - Symfony's retry copy ({@see isSymfonyRetry()}, the copy of `messenger:failed:retry` included) is neither refused
+     *   nor sent at once: its delay is cut to N - 1 seconds, as a retry strategy's max_delay of that value would, and
+     *   with N = 1 that is 0, so it is published at once. A refused copy would stop the worker with the delivery
+     *   unsettled (Symfony's retry listener catches nothing), and NATS would redeliver it with a higher retry count, so
+     *   a longer delay, refused again. The first cut is logged as a warning, once per transport object; a copy is only
+     *   ever sent by a worker.
+     *
+     * Without stream_max_age (0) every delay fits.
+     *
+     * @throws TransportException When an application's own delayed message does not fit.
+     */
+    private function delayTheStreamKeeps(Envelope $envelope, int $delayMs, string $subject): int
+    {
+        $maxAgeSeconds = $this->configuration->streamMaxAgeSeconds();
+        $longestDelayMs = ($maxAgeSeconds - 1) * 1000;
+        if ($maxAgeSeconds <= 0 || $delayMs <= $longestDelayMs) {
+            return $delayMs;
+        }
+
+        if (!$this->isSymfonyRetry($envelope)) {
+            throw new TransportException(sprintf(
+                'Stream "%s", subject "%s": the delayed message was not sent, as its delay of %d ms does not fit'
+                . ' stream_max_age (%d s). A delayed message waits in the stream, which removes it once it is %d s old,'
+                . ' before it is due. %s',
+                $this->streamName,
+                $subject,
+                $delayMs,
+                $maxAgeSeconds,
+                $maxAgeSeconds,
+                $longestDelayMs > 0
+                    ? sprintf('The longest delay that fits is %d ms (stream_max_age less a second, as the delay is rounded up to a whole second). Send it with a shorter delay or set a longer stream_max_age.', $longestDelayMs)
+                    : 'No delay fits: a delay must stay at least a second below stream_max_age. Send it without a delay or set a longer stream_max_age.',
+            ));
+        }
+
+        if ($this->firstReportOf('retry-delay-cut-to-max-age')) {
+            $this->logger?->warning(sprintf(
+                'Stream "%s", subject "%s": Symfony\'s retry asked for a delay of %d ms, longer than a delayed message can'
+                . ' wait with stream_max_age (%d s): the stream removes it once it is %d s old, before it is due. %s',
+                $this->streamName,
+                $subject,
+                $delayMs,
+                $maxAgeSeconds,
+                $maxAgeSeconds,
+                $longestDelayMs > 0
+                    ? sprintf('The retry waits %d ms instead (stream_max_age less a second). Give the retry strategy a max_delay of at most %d ms.', $longestDelayMs, $longestDelayMs)
+                    : 'No delay fits, so the retry was published at once. Set a stream_max_age of 2 s or more to let a retry wait.',
+            ));
+        }
+
+        return $longestDelayMs;
     }
 
     /**

@@ -32,7 +32,7 @@ A Symfony Messenger transport integration for [NATS JetStream](https://docs.nats
   an import (see [JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes))
 - ↩️ **Retries by Symfony or by NATS** - Symfony's retry strategy carried out as a new message or as a NAK with
   Symfony's delay (`retry_via`), or NATS's own redelivery (see [Retry Handler Behavior](#retry-handler-behavior))
-- 🧪 **Thoroughly Tested** - 2086 unit tests, ~99.9% coverage, mutation-tested (98.6% MSI)
+- 🧪 **Thoroughly Tested** - 2101 unit tests, ~99.9% coverage, mutation-tested (98.6% MSI)
 
 ## 🚀 This project looks for funding. Love my work? Support it! 💖
 
@@ -489,6 +489,24 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
 
 > **Tested by:** `testPullsWhoseQuestionFindsTheConsumerStopTheWorkerOnceTheyLastThreeTimesTheRequestTimeout`, `testAPullThatEndsOtherwiseEndsTheRunOfPullsWhoseQuestionFindsTheConsumer`, `testThePullAfterProvisioningAgainCountsTowardTheRunOfPullsWhoseQuestionFindsTheConsumer`, `testTheRunOfPullsWhoseQuestionFindsTheConsumerNamesThePullSubjectOfTheContext`, `testWithoutALoggerTheRunOfPullsWhoseQuestionFindsTheConsumerStillStopsTheWorker` (`GracefulStopPullTest`), the Behat scenario `A worker whose account imports the JetStream API without the pull subject stops naming that subject` (`nats_account_import.feature`).
 
+### Upgrading from 5.18.1
+
+- **With `scheduled_messages` and `stream_max_age`, a delayed message that the stream would not keep until it is due
+  is refused, and Symfony's retry copy waits at most `stream_max_age` less a second** (#218). A waiting delayed message
+  is a message of the stream, so the stream's max age removed it before it was due: the publish was acknowledged, and
+  the message was lost without an exception or a log line. A delay must now stay at least a second below
+  `stream_max_age` (the delivery time is rounded up to a whole second):
+  - A delayed `dispatch()` of the application's own that does not fit now throws a `TransportException`, where it used
+    to vanish, and nothing is published. Shorten the delay or set a longer `stream_max_age`.
+  - Symfony's retry copy whose delay does not fit waits `stream_max_age` less a second instead, as a `max_delay` of
+    that value would make it, and the first such retry of a worker logs a warning. Give the retry strategy that
+    `max_delay` to keep the warning away. With `stream_max_age: 1` no delay fits, and the copy is published at once.
+  - Without `stream_max_age` (0), or without `scheduled_messages`, nothing changes.
+
+  See [Delayed / Scheduled Messages](#delayed--scheduled-messages).
+
+> **Tested by:** `testAnApplicationsDelayedMessageTheStreamWouldNotKeepIsRefused`, `testRetriesTheStreamWouldNotKeepAreCutToTheLongestDelayThatFitsWithOneWarning` (`NatsTransportTest`), the Behat scenarios `A delayed message longer than the stream keeps it is refused, and nothing is stored` (`nats_delayed.feature`) and `With scheduled_messages a retry copy longer than stream_max_age waits stream_max_age less a second` (`nats_retry_copy.feature`), the example `delayed-messages.php`.
+
 ### Logging
 
 The NATS client reports what it does with the connection through a PSR-3 logger: the connection's lifecycle
@@ -506,6 +524,8 @@ The transport writes lines of its own to the same logger, each warning once per 
   `messenger:failed:retry` read by its id, which no NAK can carry), and with `retry_via: nak` when the
   consumer's `max_deliver` differs from the option or cannot be read
   (see [Retrying through a NAK](#retrying-through-a-nak-retry_via-nak));
+- a warning when a retry of Symfony's waits less than its delay with `scheduled_messages`, as the delay is longer than
+  `stream_max_age` less a second (see [Delayed / Scheduled Messages](#delayed--scheduled-messages));
 - a warning from `setup()` in nats mode on a stream from which NATS deletes a message that reached
   `max_deliver`, though not from the setup `auto_setup` runs for a send, which a PHP-FPM process runs once per
   request; and with `scheduled_messages` a warning when the stream and its consumers could not be read;
@@ -534,7 +554,7 @@ services:
 
 With signers as well, name the arguments, as the entry in [External Signer](#external-signer-nonce_signer) does.
 
-> **Tested by:** `testBuildPassesTheLoggerToTheClientAndNoneByDefault`, `createTransport_HandsTheFactorysLoggerToTheClient`, `theBundleHandsTheApplicationsLoggerToTheFactory`, `theFactoryIsTaggedForMonologsMessengerChannel`, `testAReconnectThatGivesUpWithABufferedAcknowledgementIsReportedToTheLoggerAndTheNextOperationFails`, `testNatsModeWarnsOnceThatSymfonysRetryStrategyIsOn`, `testGetWarnsOnceAboutANakDelayThatHasNoEffect`, `testSetupAloneWarnsOnceAboutANakDelayThatHasNoEffect`, `testSendNeverWarnsAboutANakDelayThatHasNoEffect`, `testNoNakDelayWarningFromGetSetupOrSend`, `testNakDelayWarningGoesNowhereWithoutALoggerAndGetSetupAndSendStillRun`, `testASendThatIsNoRetryLeavesTheDelayWarningForTheFirstRetry`, `testAConsumerUnreadableForTwoReasonsIsLoggedOnce`, `testAConsumersLimitThatChangesIsLoggedOnce`, `testPullsWhoseQuestionFindsTheConsumerStopTheWorkerOnceTheyLastThreeTimesTheRequestTimeout`, `testAPullThatEndsOtherwiseEndsTheRunOfPullsWhoseQuestionFindsTheConsumer`, the examples `reconnect.php` and `cluster-failover.php`
+> **Tested by:** `testBuildPassesTheLoggerToTheClientAndNoneByDefault`, `createTransport_HandsTheFactorysLoggerToTheClient`, `theBundleHandsTheApplicationsLoggerToTheFactory`, `theFactoryIsTaggedForMonologsMessengerChannel`, `testAReconnectThatGivesUpWithABufferedAcknowledgementIsReportedToTheLoggerAndTheNextOperationFails`, `testNatsModeWarnsOnceThatSymfonysRetryStrategyIsOn`, `testGetWarnsOnceAboutANakDelayThatHasNoEffect`, `testSetupAloneWarnsOnceAboutANakDelayThatHasNoEffect`, `testSendNeverWarnsAboutANakDelayThatHasNoEffect`, `testNoNakDelayWarningFromGetSetupOrSend`, `testNakDelayWarningGoesNowhereWithoutALoggerAndGetSetupAndSendStillRun`, `testASendThatIsNoRetryLeavesTheDelayWarningForTheFirstRetry`, `testRetriesTheStreamWouldNotKeepAreCutToTheLongestDelayThatFitsWithOneWarning`, `testAConsumerUnreadableForTwoReasonsIsLoggedOnce`, `testAConsumersLimitThatChangesIsLoggedOnce`, `testPullsWhoseQuestionFindsTheConsumerStopTheWorkerOnceTheyLastThreeTimesTheRequestTimeout`, `testAPullThatEndsOtherwiseEndsTheRunOfPullsWhoseQuestionFindsTheConsumer`, the examples `reconnect.php` and `cluster-failover.php`
 
 ### Development Setup
 
@@ -918,6 +938,7 @@ framework:
 
           # Stream Retention Policies
           stream_max_age: 86400             # Max message age in seconds (0 = unlimited, default: 0)
+                                            # With scheduled_messages, a delay must stay at least a second below it.
           stream_max_bytes: 1073741824      # Max storage size in bytes (null = unlimited)
           stream_max_messages: 1000000      # Max number of messages in the stream (null = unlimited)
           stream_max_messages_per_subject: 1000 # Max number of messages retained per subject (null = unlimited)
@@ -1567,7 +1588,7 @@ framework:
 | | `retry_via: copy` (default) | `retry_via: nak` | `retry_handler: nats` |
 |---|---|---|---|
 | Decides whether to retry | Symfony's retry strategy | Symfony's retry strategy | NATS, up to `max_deliver` |
-| Waits before a retry | Symfony's delay with `scheduled_messages` (NATS 2.12+), at a whole second rounded up; otherwise not at all (logged once) | Symfony's delay, to the millisecond, on any server | `nak_delay` |
+| Waits before a retry | Symfony's delay with `scheduled_messages` (NATS 2.12+), at a whole second rounded up, at most `stream_max_age` less a second; otherwise not at all (logged once) | Symfony's delay, to the millisecond, on any server | `nak_delay` |
 | A retry is | a new message in the stream | the same message, redelivered | the same message, redelivered |
 | `willRetry()` and the retry count | right | right, from the delivery count | false and 0, with `max_retries: 0` |
 | Given up on | a TERM, one failure-transport copy | a TERM, one failure-transport copy | NATS redelivers nothing after `max_deliver` and publishes `MAX_DELIVERIES`; the message stays on some streams only |
@@ -3368,6 +3389,37 @@ The `DelayStamp` delay (milliseconds) maps onto a NATS `@at` schedule, which has
 resolution**. The delay is rounded **up** to the next whole second, so a message is never delivered
 *before* the requested delay elapses (it may arrive up to ~1 second later); a sub-second delay therefore
 schedules at the next whole second rather than firing immediately.
+
+**A delay must stay at least a second below `stream_max_age`.** A waiting delayed message is a message of the
+stream, so the stream's limits apply to it as to any other: once it is `stream_max_age` old the server removes it,
+and a schedule due later never fires
+([ADR-51](https://github.com/nats-io/nats-architecture-and-design/blob/main/adr/ADR-51.md#stream-retention-interaction)).
+Its publish was acknowledged, so up to 5.18.1 such a message was lost without an error or a log line. As the delay is
+rounded up to a whole second, the transport compares the delay itself with `stream_max_age` less a second (with
+`stream_max_age: 3`, 2000 ms fits and 2001 ms does not), and the send of an application's own delayed message that
+does not fit throws, before anything is published:
+
+```text
+Stream "my-stream", subject "my-topic": the delayed message was not sent, as its delay of 172800000 ms does not fit stream_max_age (86400 s). A delayed message waits in the stream, which removes it once it is 86400 s old, before it is due. The longest delay that fits is 86399000 ms (stream_max_age less a second, as the delay is rounded up to a whole second). Send it with a shorter delay or set a longer stream_max_age.
+```
+
+Symfony's retry copy is not refused: the worker would stop with the delivery unsettled, and NATS would redeliver it
+with a higher retry count, so a longer delay, refused again. It waits `stream_max_age` less a second instead, as a
+retry strategy's `max_delay` of that value would make it, and the first such retry of a worker logs a warning. Give
+the strategy that `max_delay` (86399000 with `stream_max_age: 86400`). With `stream_max_age: 1` no delay fits, and the
+copy is published at once.
+
+```text
+Stream "my-stream", subject "my-topic": Symfony's retry asked for a delay of 172800000 ms, longer than a delayed message can wait with stream_max_age (86400 s): the stream removes it once it is 86400 s old, before it is due. The retry waits 86399000 ms instead (stream_max_age less a second). Give the retry strategy a max_delay of at most 86399000 ms.
+```
+
+The check reads the `stream_max_age` option, not the live stream. `setup()` writes the option to the stream, but a
+stream another configuration set up, or one changed by hand, may keep its messages for another time. The other
+limits can remove a waiting delayed message before it is due too: `stream_max_messages`, and `stream_max_bytes` with
+`stream_discard: old`; nothing checks for them. The due time is read from the sending machine's clock, so a clock
+ahead of the server's makes the wait that much longer.
+
+> **Tested by:** `testAnApplicationsDelayedMessageTheStreamWouldNotKeepIsRefused`, `testADelayedMessageTheStreamKeepsIsScheduledAsAsked`, `testWithoutAMaxAgeOrWithoutSchedulesADelayIsSentAsBefore`, `testRetriesTheStreamWouldNotKeepAreCutToTheLongestDelayThatFitsWithOneWarning`, `testWithAMaxAgeOfOneSecondARetryIsPublishedAtOnceWithOneWarning`, `testARetryTheStreamKeepsIsScheduledAsAskedWithoutAWarning`, `testWithoutALoggerARetryTheStreamWouldNotKeepIsStillCut`, the Behat scenarios `A delayed message longer than the stream keeps it is refused, and nothing is stored`, `Delayed messages at the longest delay the stream keeps arrive` (`nats_delayed.feature`) and `With scheduled_messages a retry copy longer than stream_max_age waits stream_max_age less a second` (`nats_retry_copy.feature`), the example `delayed-messages.php`
 
 When `scheduled_messages` is disabled (the default), any `DelayStamp` on the envelope is silently ignored and messages are published immediately. That includes the `DelayStamp` Symfony's retry adds, so retries run back to back, unless the transport has `retry_via: nak` (see [Retry Handler Behavior](#retry-handler-behavior)).
 

@@ -247,7 +247,7 @@ in [TESTS.md](TESTS.md).
 | Use `nak` | Stay on `copy` |
 |---|---|
 | on NATS 2.9 to 2.11, where a copy cannot wait | when many messages may wait at once with long delays: each waiting retry holds a `max_ack_pending` slot |
-| for delays shorter than a second, or exact ones | when the retries together may take longer than `stream_max_age`: a copy is a new message, with an age of its own |
+| for delays shorter than a second, or exact ones | when the retries together may take longer than `stream_max_age`: a copy is a new message, with an age of its own, though each single wait is cut to `stream_max_age` less a second |
 | when a retry must not add a message to the stream | |
 | when other consumers read the subject | |
 

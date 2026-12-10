@@ -114,7 +114,9 @@ tests/
 - **Scheduled messages**: `scheduled_messages` flag, `DelayStamp` → NATS schedule headers; refused at `setup()` and
   at the send of a delayed message when the JetStream API level (ADR-44) of the JetStream the transport uses, read
   once per connection under the domain or prefix, is below 2 (NATS before 2.12), or, when it cannot be read, when
-  the connected server's INFO version is before 2.12 (`schedulesUnsupportedByTheServer()`, #193)
+  the connected server's INFO version is before 2.12 (`schedulesUnsupportedByTheServer()`, #193); with
+  `stream_max_age` N, a delay above N - 1 s is refused for an application's own message and cut to N - 1 s, with one
+  warning, for Symfony's retry copy, as the stream would remove the waiting message first (`delayTheStreamKeeps()`, #218)
 - **Per-message subjects**: `NatsSubjectStamp` overrides the topic per message; `additional_subjects` adds the patterns the stream and the one consumer cover (`filter_subjects`); retries go back to the subject a message arrived on (`NatsReceivedSubjectStamp`)
 - **Option names**: an option that is not a `TransportOption` case (or `transport_name`) is refused, with the closest one
 - **TLS/mTLS**: full TLS config options including client certificates

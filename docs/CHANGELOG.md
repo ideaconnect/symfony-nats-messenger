@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.18.2] - 2026-12-10
+
+A **patch** release with one fix. With `scheduled_messages` and `stream_max_age`, a delayed message whose delay the
+stream would not keep until it is due is now refused with a `TransportException` before anything is published, where
+it was acknowledged and then removed by the stream's max age, without an error or a log line (#218). A delay fits
+when it is at most `stream_max_age` less a second, as the due time is rounded up to a whole second. Symfony's retry
+copy is not refused: its delay is cut to `stream_max_age` less a second, and the first such cut of a worker logs a
+warning that advises a `max_delay`. Without `stream_max_age`, or without `scheduled_messages`, nothing changes. No
+option is added, and the client floor stays `^2.39.1`. Docs: "Upgrading from 5.18.1", "Delayed / Scheduled
+Messages", "Logging", the retry table of "Retrying through a NAK" and `docs/symfony_retry_via.md`.
+
+### Fixed
+
+- **With `scheduled_messages` and `stream_max_age`, a delayed message the stream would not keep until it is due is
+  refused, and Symfony's retry copy waits at most `stream_max_age` less a second (#218).** A waiting delayed message is
+  a message of the stream, so the stream's max age removed it before it was due (ADR-51, "Stream Retention
+  Interaction"): `send()` checked the delay against nothing but zero, the publish was acknowledged, and the message was
+  lost without an exception or a log line, Symfony's retry copies among them. Measured on NATS 2.12.15, 2.14.10 and
+  2.15.3. With a `stream_max_age` of N seconds, a delay now fits when it is at most N - 1 seconds: the delivery time is
+  rounded up to a whole second, which adds less than one, so the delay itself is compared, with no clock. An
+  application's own delayed message that does not fit throws a `TransportException` naming the stream, the subject,
+  the delay, `stream_max_age` and the longest delay that fits, before anything is published. Symfony's retry copy
+  (the one `messenger:failed:retry` sends included) is not refused, which would stop the worker with the delivery
+  unsettled and NATS redelivering it with a longer delay each time: its delay is cut to N - 1 seconds, as a retry
+  strategy's `max_delay` of that value would cut it, and the first cut logs a warning once per transport object that
+  advises that `max_delay`; with `stream_max_age: 1` the copy is published at once. Without `stream_max_age`, or without
+  `scheduled_messages`, nothing changes. The check reads the option, not the live stream. Docs: "Upgrading from
+  5.18.1", "Delayed / Scheduled Messages" (with the stream's other limits, which nothing checks), "Logging", the retry
+  table of "Retrying through a NAK" and `docs/symfony_retry_via.md`. Tests: unit tests in `NatsTransportTest`, the Behat
+  scenarios in `nats_delayed.feature` and `nats_retry_copy.feature`, and the example `delayed-messages.php`.
+
 ## [5.18.1] - 2026-12-10
 
 A **patch** release with one fix. A worker whose pulls keep getting no responders (503) while consumer info finds its
