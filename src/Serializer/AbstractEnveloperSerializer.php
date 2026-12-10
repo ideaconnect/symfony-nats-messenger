@@ -21,6 +21,8 @@ use Symfony\Component\Messenger\Transport\Serialization\SerializerInterface;
  * MessageDecodingFailedException, as with Symfony's own serializers, which is what a
  * transport settles as a message that cannot be decoded. A warning or notice of the application's
  * code that unserializing runs (a __wakeup(), an autoloader) goes to the application's error handler.
+ * A message that decodes as __PHP_Incomplete_Class, because the worker does not have its class, is
+ * also a MessageDecodingFailedException, as with Symfony's PhpSerializer.
  *
  * @see IgbinarySerializer Concrete implementation using igbinary.
  */
@@ -33,7 +35,8 @@ abstract class AbstractEnveloperSerializer implements SerializerInterface
     private const PARSERS = ['igbinary_unserialize', 'unserialize'];
 
     /**
-     * Decodes a transport payload into an envelope.
+     * Decodes a transport payload into an envelope. A message whose class the worker does not have decodes as
+     * __PHP_Incomplete_Class, without a warning, and is thrown as a MessageDecodingFailedException naming the class.
      *
      * @param array<string, mixed> $encodedEnvelope
      */
@@ -51,6 +54,15 @@ abstract class AbstractEnveloperSerializer implements SerializerInterface
 
         if (!$envelope instanceof Envelope) {
             throw new MessageDecodingFailedException('Deserialized data is not a valid Symfony Messenger Envelope.');
+        }
+
+        $message = $envelope->getMessage();
+        if ($message instanceof \__PHP_Incomplete_Class) {
+            // Read through get_object_vars(): a property read on an incomplete object raises a warning and gives null.
+            $class = get_object_vars($message)['__PHP_Incomplete_Class_Name'] ?? null;
+            throw new MessageDecodingFailedException(is_string($class)
+                ? sprintf('Could not decode the envelope: the message decoded as __PHP_Incomplete_Class (class "%s").', $class)
+                : 'Could not decode the envelope: the message decoded as __PHP_Incomplete_Class.');
         }
 
         return $envelope;

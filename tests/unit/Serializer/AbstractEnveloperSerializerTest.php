@@ -778,6 +778,81 @@ class AbstractEnveloperSerializerTest extends TestCase
     }
 
     /**
+     * With the README's serializer, a message whose class the worker does not have decodes, through unserialize(),
+     * as __PHP_Incomplete_Class, with no warning raised, so decode() throws a MessageDecodingFailedException naming
+     * the missing class, under an error handler that lets warnings go as under one that throws them, and with none.
+     */
+    #[DataProvider('errorHandlersSeeingNoWarningForAMissingClass')]
+    #[Test]
+    public function readmeCustomSerializerExample_OfAMessageWhoseClassIsMissing_ThrowsMessageDecodingFailedNamingTheClass(string $handler): void
+    {
+        $serializer = new ReadmeExampleSerializer();
+        ['body' => $body, 'class' => $class] = AutoloadedInvoice::inABodyUnderANewName('invoice 17', $serializer);
+        $seen = [];
+        set_error_handler(match ($handler) {
+            'lets warnings go' => static function (int $type, string $message) use (&$seen): bool {
+                $seen[] = $message;
+
+                return true;
+            },
+            'throws them' => static function (int $type, string $message) use (&$seen): never {
+                $seen[] = $message;
+
+                throw new \ErrorException($message, 0, $type);
+            },
+            'none' => null,
+        });
+
+        try {
+            $serializer->decode(['body' => $body]);
+            $this->fail('decode() should have failed');
+        } catch (MessageDecodingFailedException $failure) {
+            $this->assertSame(
+                sprintf('Could not decode the envelope: the message decoded as __PHP_Incomplete_Class (class "%s").', $class),
+                $failure->getMessage(),
+            );
+        } finally {
+            restore_error_handler();
+        }
+
+        $this->assertSame([], $seen);
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function errorHandlersSeeingNoWarningForAMissingClass(): iterable
+    {
+        foreach (['lets warnings go', 'throws them', 'none'] as $handler) {
+            yield $handler => [$handler];
+        }
+    }
+
+    /**
+     * A body that names __PHP_Incomplete_Class directly while its class exists decodes the same way, as upstream's own
+     * test body does: Symfony's PhpSerializer refuses it too (symfony/symfony@4198752c). Patched from a plain
+     * serialize() of the message, so the test fails loudly if the format of that header ever changes.
+     */
+    #[Test]
+    public function readmeCustomSerializerExample_OfABodyThatWritesTheMessageAsAnIncompleteObject_ThrowsMessageDecodingFailed(): void
+    {
+        $serializer = new ReadmeExampleSerializer();
+        $placed = $serializer->encode(new Envelope(new AutoloadedInvoice('x')))['body'];
+        $header = sprintf('O:%d:"%s":1:{', strlen(AutoloadedInvoice::class), AutoloadedInvoice::class);
+        $body = str_replace(
+            $header,
+            'O:22:"__PHP_Incomplete_Class":2:{s:27:"__PHP_Incomplete_Class_Name";' . serialize(AutoloadedInvoice::class),
+            $placed,
+        );
+        $this->assertNotSame($placed, $body);
+
+        $this->expectException(MessageDecodingFailedException::class);
+        $this->expectExceptionMessage('Could not decode the envelope: the message decoded as __PHP_Incomplete_Class (class "' . AutoloadedInvoice::class . '").');
+
+        $serializer->decode(['body' => $body]);
+    }
+
+    /**
      * A notice an inherited deserialize() raises itself is the decoder's, and the decoding failure.
      */
     #[Test]

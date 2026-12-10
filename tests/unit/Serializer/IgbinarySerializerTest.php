@@ -373,6 +373,80 @@ class IgbinarySerializerTest extends TestCase
     }
 
     /**
+     * A message whose class the worker does not have decodes, through igbinary_unserialize(), as __PHP_Incomplete_Class,
+     * with no warning raised, so decode() throws a MessageDecodingFailedException naming the missing class, under an
+     * error handler that lets warnings go as under one that throws them, and with none.
+     */
+    #[DataProvider('errorHandlersSeeingNoWarningForAMissingClass')]
+    #[Test]
+    public function decode_OfAMessageWhoseClassIsMissing_ThrowsMessageDecodingFailedNamingTheClass(string $handler): void
+    {
+        ['body' => $body, 'class' => $class] = AutoloadedInvoice::inABodyUnderANewName('invoice 16', $this->serializer);
+        $seen = [];
+        set_error_handler(match ($handler) {
+            'lets warnings go' => static function (int $type, string $message) use (&$seen): bool {
+                $seen[] = $message;
+
+                return true;
+            },
+            'throws them' => static function (int $type, string $message) use (&$seen): never {
+                $seen[] = $message;
+
+                throw new \ErrorException($message, 0, $type);
+            },
+            'none' => null,
+        });
+
+        try {
+            $this->serializer->decode(['body' => $body]);
+            $this->fail('decode() should have failed');
+        } catch (MessageDecodingFailedException $failure) {
+            $this->assertSame(
+                sprintf('Could not decode the envelope: the message decoded as __PHP_Incomplete_Class (class "%s").', $class),
+                $failure->getMessage(),
+            );
+        } finally {
+            restore_error_handler();
+        }
+
+        $this->assertSame([], $seen);
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function errorHandlersSeeingNoWarningForAMissingClass(): iterable
+    {
+        foreach (['lets warnings go', 'throws them', 'none'] as $handler) {
+            yield $handler => [$handler];
+        }
+    }
+
+    /**
+     * A body that names __PHP_Incomplete_Class directly while its class exists decodes the same way, igbinary's own
+     * length byte for the class name patched to match, with no __PHP_Incomplete_Class_Name to read: the short text.
+     */
+    #[Test]
+    public function decode_OfABodyThatWritesTheMessageAsAnIncompleteObject_ThrowsMessageDecodingFailed(): void
+    {
+        $placed = $this->serializer->encode(new Envelope(new AutoloadedInvoice('x')))['body'];
+        $class = AutoloadedInvoice::class;
+        $position = strpos($placed, $class);
+        $this->assertIsInt($position);
+        $this->assertSame(strlen($class), ord($placed[$position - 1]));
+
+        $body = $placed;
+        $body[$position - 1] = chr(strlen('__PHP_Incomplete_Class'));
+        $body = substr_replace($body, '__PHP_Incomplete_Class', $position, strlen($class));
+        $this->assertNotSame($placed, $body);
+
+        $this->expectException(MessageDecodingFailedException::class);
+        $this->expectExceptionMessage('Could not decode the envelope: the message decoded as __PHP_Incomplete_Class.');
+
+        $this->serializer->decode(['body' => $body]);
+    }
+
+    /**
      * A subclass, in another file, whose deserialize() raises a warning itself: the warning is the decoder's, and the
      * decoding failure.
      */
