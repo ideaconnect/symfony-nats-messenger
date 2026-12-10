@@ -60,6 +60,13 @@ class FailingMessageHandler
             throw new \RuntimeException("Message {$message->messageId} fails on attempt {$attempt}, after its release.");
         }
 
+        // The test fixed what made this message fail, as a fix deployed before the failed messages are retried.
+        if (file_exists(sprintf('%s/message_%d.fixed', $this->retryStateDir, $message->messageId))) {
+            $this->succeed($message, $attempt);
+
+            return;
+        }
+
         if ($message->unrecoverable) {
             echo "[FAIL] Message {$message->messageId} attempt {$attempt} - unrecoverable\n";
             throw new UnrecoverableMessageHandlingException("Message {$message->messageId} can never be handled.");
@@ -78,7 +85,14 @@ class FailingMessageHandler
             throw new \RuntimeException("Message {$message->messageId} intentionally fails on attempt {$attempt}.");
         }
 
-        // Success on the first attempt that does not fail
+        $this->succeed($message, $attempt);
+    }
+
+    /**
+     * Success on the first attempt that does not fail: a marker file with the attempt it succeeded on.
+     */
+    private function succeed(FailingMessage $message, int $attempt): void
+    {
         $successFile = sprintf('%s/failing_message_%d.txt', $this->testFilesDir, $message->messageId);
         file_put_contents($successFile, sprintf(
             "Message ID: %d\nContent: %s\nAttempt: %d\nProcessed at: %s\n",
