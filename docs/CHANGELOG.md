@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A worker whose pulls keep getting 503 while consumer info finds the consumer stops after three times
+  `request_timeout` (#216).** Since 5.13.0 (#201) a pull whose 503 was followed by a question that found the consumer
+  was an empty batch every time, with no bound and no log line, so that a change of the consumer's leader in a cluster
+  no longer ended the worker. A 503 that never ends was read the same way: a worker in an account that reaches another
+  account's JetStream through an import (`jetstream_api_prefix`) of consumer info but not of
+  `$JS.API.CONSUMER.MSG.NEXT.>` polled for ever, while `messenger:stats` showed the messages waiting; up to 5.12.1 it
+  stopped at its first pull with the 503. Such pulls in a row are now one run. Its first pull logs a warning naming the
+  stream, the consumer and the bound, and any pull of a `get()` that ends another way (messages, an empty pull, another
+  status, an exception) ends it; the pull after provisioning again counts as well. A pull whose 503 finds the consumer
+  three times `request_timeout` or more after the run began throws a `TransportException` that names the stream, the
+  consumer, how long it lasted and the pull subject under the context's prefix (`... so nothing serves
+  "<prefix>CONSUMER.MSG.NEXT.<stream>.<consumer>". Check the account's import or export of that subject, or a subject
+  mapping.`), with the 503 as its previous exception. The bound follows the client's `request_timeout` (30 s at the
+  default), as one pull during a leader change can spend two of them in its two questions; no option is added. A new
+  test server, `nats-import` (port 4234, `tests/nats/nats-import.conf`), runs the Behat scenario.
+
 ## [5.18.0] - 2026-12-10
 
 A **minor** release with one feature: the transport implements Symfony Messenger's `ListableReceiverInterface` (#217).

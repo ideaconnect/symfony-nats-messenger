@@ -146,7 +146,9 @@ apply only with the option on.
   recovered or replaced, or its server in lame duck mode) is an empty batch and checks the connection next time;
   `NoAnswer`, on a connection that stays, is asked once more (#201: a cluster drops a question that arrives while the
   consumer's leader changes); the consumer (`ConsumerFound`), from either question, is an empty batch without
-  provisioning; `NoAnswer` twice keeps the handling above too (a user allowed to pull but not to ask for consumer info
+  provisioning until such pulls in a row have lasted three times `request_timeout`, when `get()` throws a
+  `TransportException` naming the pull subject nothing serves (#216: an account import without `CONSUMER.MSG.NEXT`
+  idled for ever); `NoAnswer` twice keeps the handling above too (a user allowed to pull but not to ask for consumer info
   must not poll a missing consumer forever) and checks the connection next time. The client's own unanswered-pull
   deadline is also a JetStream 408, distinguished by the prefix `No messages received within
   timeout`. It triggers a check next time. A server-answered empty pull counts as connection use.

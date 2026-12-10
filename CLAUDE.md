@@ -156,7 +156,9 @@ composer nats:stop               # stop NATS
   after a 503 the transport asks the client why (`pullMetAServerGoingAwayOrALeaderChange()`, the client's
   `diagnoseNoResponders()`, `^2.29`), which asks for the consumer while it watches the connection: a server that stays
   answers, and a 404 or another JetStream error keeps the 503's reading, while the consumer itself makes the pull an
-  empty batch (#201); a server going away leaves the question unanswered (Server.Shutdown() drops
+  empty batch (#201) until such pulls in a row have lasted three times `request_timeout`, when `get()` throws a
+  `TransportException` naming the pull subject nothing serves, as for an account import without `CONSUMER.MSG.NEXT`
+  (#216); a server going away leaves the question unanswered (Server.Shutdown() drops
   JetStream API replies before it stops the first consumer, lameDuckMode() stops JetStream before it sends the `ldm`
   INFO) and closes the connection or announces lame duck mode: `ServerGoingAway`, an empty batch, and the next
   operation checks the connection first. `NoAnswer`, on a connection that stays, is asked once more: a cluster leaves a

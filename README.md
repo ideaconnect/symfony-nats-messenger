@@ -350,7 +350,9 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   and the question the transport then asks about the consumer goes unanswered. Up to 5.12.1 the 503 propagated after
   `request_timeout` and `messenger:consume` stopped, with `reconnect: true` too. Now the transport asks once more, and
   a consumer that question finds makes that `get()` an empty one, of up to `request_timeout`. Nothing to change in
-  the configuration; a supervisor that restarted such workers restarts fewer.
+  the configuration; a supervisor that restarted such workers restarts fewer. Such empty `get()`s in a row now last at
+  most three times `request_timeout`, after which the worker stops (see
+  [Upgrading from 5.18.0](#upgrading-from-5180)).
 - **A worker whose user may pull but not ask for consumer info stops on a missing consumer after twice
   `request_timeout`** (#201, #131), where it stopped after `request_timeout`: the server refuses the question at once,
   the client watches the connection until `request_timeout`, and the transport now asks once more. With the grant of
@@ -468,6 +470,25 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
 
 > **Tested by:** `testTheTransportIsListable`, `testRetryingEveryFailedMessageHandlesEachOnceAndEnds`, `testSettlingAListedEnvelopeDeletesItBySequenceOnly`, `testTheRetryOfAListedEnvelopeIsPublishedAndTheOriginalDeleted`, `testADeleteTheStreamDeniesNamesTheOption`, `testARefusedReadNamesTheSubjectToGrant`, `testARefusedDeleteNamesTheSubjectToGrant` (`ListableReceiverTest`), the Behat feature `nats_failed_messages.feature`, the example `failed-messages.php`.
 
+### Upgrading from 5.18.0
+
+- **A worker whose pulls keep getting 503 while its consumer exists stops after three times `request_timeout`**
+  (#216). Since 5.13.0 a pull whose 503 is followed by a question that finds the consumer is an empty `get()`, as
+  while the consumer's leader changes in a cluster (#201), and nothing bounded that. A worker in an account that
+  imports another account's JetStream API (`jetstream_api_prefix`) with consumer info but without
+  `$JS.API.CONSUMER.MSG.NEXT.>` got such a 503 at every pull, and polled for ever without an error or a log line while
+  `messenger:stats` showed the messages waiting. Now the first such pull logs a warning, any pull that ends another way
+  (messages, an empty pull, another status, an error) starts the count again, and once such pulls in a row have
+  lasted three times `request_timeout` (30 s at the default 10 s) `get()` throws a `TransportException`, and
+  `messenger:consume` stops, as up to 5.12.1 it stopped at the first pull with the 503:
+  `Cannot pull from NATS stream "<stream>", consumer "<consumer>": for <N> s every pull got no responders (503), though
+  consumer info finds the consumer, so nothing serves "<pull subject>". Check the account's import or export of that
+  subject, or a subject mapping.` If a worker stops with it, let the account reach the subject it names (see
+  [JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes)). The leader changes measured for #201 and
+  again for #216 kept one `get()` empty, well within the bound.
+
+> **Tested by:** `testPullsWhoseQuestionFindsTheConsumerStopTheWorkerOnceTheyLastThreeTimesTheRequestTimeout`, `testAPullThatEndsOtherwiseEndsTheRunOfPullsWhoseQuestionFindsTheConsumer`, `testThePullAfterProvisioningAgainCountsTowardTheRunOfPullsWhoseQuestionFindsTheConsumer`, `testTheRunOfPullsWhoseQuestionFindsTheConsumerNamesThePullSubjectOfTheContext`, `testWithoutALoggerTheRunOfPullsWhoseQuestionFindsTheConsumerStillStopsTheWorker` (`GracefulStopPullTest`), the Behat scenario `A worker whose account imports the JetStream API without the pull subject stops naming that subject` (`nats_account_import.feature`).
+
 ### Logging
 
 The NATS client reports what it does with the connection through a PSR-3 logger: the connection's lifecycle
@@ -492,6 +513,9 @@ The transport writes lines of its own to the same logger, each warning once per 
   failed message and Symfony's own retry strategy times the retry (#117); from `get()` and from `setup()` run
   directly (`messenger:setup-transports`), not from the setup a send's `auto_setup` runs, for the same reason as
   above (see [Retry Handler Behavior](#retry-handler-behavior));
+- a warning from `get()` when a pull gets no responders (503) though consumer info finds the consumer, once for each
+  run of such pulls rather than once per transport object: normal for a moment while the consumer's leader changes, and
+  the worker stops if it lasts three times `request_timeout` (see [Upgrading from 5.18.0](#upgrading-from-5180));
 
 With the bundle, the application's `logger` service is handed to the factory, tagged for Monolog's
 `messenger` channel, so the client's lines land next to the worker's. Without that service, or without the
@@ -510,7 +534,7 @@ services:
 
 With signers as well, name the arguments, as the entry in [External Signer](#external-signer-nonce_signer) does.
 
-> **Tested by:** `testBuildPassesTheLoggerToTheClientAndNoneByDefault`, `createTransport_HandsTheFactorysLoggerToTheClient`, `theBundleHandsTheApplicationsLoggerToTheFactory`, `theFactoryIsTaggedForMonologsMessengerChannel`, `testAReconnectThatGivesUpWithABufferedAcknowledgementIsReportedToTheLoggerAndTheNextOperationFails`, `testNatsModeWarnsOnceThatSymfonysRetryStrategyIsOn`, `testGetWarnsOnceAboutANakDelayThatHasNoEffect`, `testSetupAloneWarnsOnceAboutANakDelayThatHasNoEffect`, `testSendNeverWarnsAboutANakDelayThatHasNoEffect`, `testNoNakDelayWarningFromGetSetupOrSend`, `testNakDelayWarningGoesNowhereWithoutALoggerAndGetSetupAndSendStillRun`, `testASendThatIsNoRetryLeavesTheDelayWarningForTheFirstRetry`, `testAConsumerUnreadableForTwoReasonsIsLoggedOnce`, `testAConsumersLimitThatChangesIsLoggedOnce`, the examples `reconnect.php` and `cluster-failover.php`
+> **Tested by:** `testBuildPassesTheLoggerToTheClientAndNoneByDefault`, `createTransport_HandsTheFactorysLoggerToTheClient`, `theBundleHandsTheApplicationsLoggerToTheFactory`, `theFactoryIsTaggedForMonologsMessengerChannel`, `testAReconnectThatGivesUpWithABufferedAcknowledgementIsReportedToTheLoggerAndTheNextOperationFails`, `testNatsModeWarnsOnceThatSymfonysRetryStrategyIsOn`, `testGetWarnsOnceAboutANakDelayThatHasNoEffect`, `testSetupAloneWarnsOnceAboutANakDelayThatHasNoEffect`, `testSendNeverWarnsAboutANakDelayThatHasNoEffect`, `testNoNakDelayWarningFromGetSetupOrSend`, `testNakDelayWarningGoesNowhereWithoutALoggerAndGetSetupAndSendStillRun`, `testASendThatIsNoRetryLeavesTheDelayWarningForTheFirstRetry`, `testAConsumerUnreadableForTwoReasonsIsLoggedOnce`, `testAConsumersLimitThatChangesIsLoggedOnce`, `testPullsWhoseQuestionFindsTheConsumerStopTheWorkerOnceTheyLastThreeTimesTheRequestTimeout`, `testAPullThatEndsOtherwiseEndsTheRunOfPullsWhoseQuestionFindsTheConsumer`, the examples `reconnect.php` and `cluster-failover.php`
 
 ### Development Setup
 
@@ -2830,6 +2854,14 @@ lists. These grants, on a leaf node and through an import, were measured end to 
 `inbox_prefix`, the subscribe grant is `<inbox_prefix>.>` in place of `_INBOX.>` (see
 [A User Limited to Its Own Inbox Prefix](#a-user-limited-to-its-own-inbox-prefix)).
 
+The account's imports must cover the pull subject, `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` (under the
+prefix, `JS.from-a.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`), as well as consumer info. An import that leaves the
+pull subject out gets every pull answered with no responders (503), while the question the transport then asks finds
+the consumer. The transport reads such a pull as an empty batch, as during a change of the consumer's leader, so the
+worker logs a warning at the first one and, once they have lasted three times `request_timeout`, stops with a
+`TransportException` that names the subject (#216; see [Troubleshooting](#troubleshooting)). Measured on nats-server
+2.10.29, 2.11.17, 2.12.15, 2.14.10 and 2.15.3.
+
 What is different on a leaf node, measured on nats-server 2.10.29, 2.11.17, 2.12.15, 2.14.10 and 2.15.3 (and, for
 `additional_subjects`, with hubs and leaf nodes of 2.9.25 as well):
 
@@ -3424,6 +3456,17 @@ The worker's NATS user may not pull from the consumer: let it publish to the sub
 `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` (see [Permissions a Worker Needs](#permissions-a-worker-needs)).
 
 > **Tested by:** `testPullRefusedForLackOfPermissionFailsWithATransportExceptionAndLeavesTheUsualIdleCheck`, Behat scenario `A worker whose user may not pull stops with the permission it needs`
+
+**Error: "Cannot pull from NATS stream ...: for ... s every pull got no responders (503), though consumer info finds the consumer, so nothing serves ..."**
+
+Every pull of the worker met no responders for three times `request_timeout`, while consumer info found the
+consumer: nothing serves the pull subject the message names, though the consumer exists. The cause measured is an
+account import of the JetStream API (`jetstream_api_prefix`) that covers consumer info but not `CONSUMER.MSG.NEXT`:
+import that subject too (see [JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes)). A subject
+mapping or a partial export on the account that holds the stream may give the same answers. A change of the
+consumer's leader gives the same 503 for a moment, which is why the worker waits that long before it stops (#216).
+
+> **Tested by:** `testPullsWhoseQuestionFindsTheConsumerStopTheWorkerOnceTheyLastThreeTimesTheRequestTimeout`, Behat scenario `A worker whose account imports the JetStream API without the pull subject stops naming that subject`
 
 **Error: "Reconnect attempts exhausted"**
 
