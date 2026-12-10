@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.18.0] - 2026-12-10
+
+A **minor** release with one feature: the transport implements Symfony Messenger's `ListableReceiverInterface` (#217).
+`messenger:failed:show`, `messenger:failed:retry <id>` and `messenger:failed:remove` now work on a NATS failure
+transport, where Symfony refused them, and `messenger:show` (Symfony Messenger 8.2) on any NATS transport. The id of a
+message is its stream sequence. A message these commands retry, remove or redispatch is deleted from the stream, and
+`messenger:failed:retry` without ids now goes through every waiting message and ends. The process that runs the
+commands needs publish permission to three subjects of the JetStream API (README, "Upgrading from 5.17.0"). No option
+is added, and the client floor stays `^2.39.1`.
+
 ### Added
 
 - **The transport implements Symfony Messenger's `ListableReceiverInterface` (#217).** `messenger:failed:show`,
