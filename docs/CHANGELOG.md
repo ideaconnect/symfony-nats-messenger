@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.18.3] - 2026-12-10
+
+A **patch** release with one fix. A message whose class the worker does not have, as when a producer is deployed
+with a new message type before its consumers, is now a decoding failure that names the class (#219).
+`IgbinarySerializer` and serializers built on `AbstractEnveloperSerializer` passed it to the bus as
+`__PHP_Incomplete_Class`: on a bus with `allow_no_handlers` it was acknowledged and lost without a failure-transport
+copy, and on any other bus it failed without naming the class. The transport now settles it as any message that
+cannot be decoded, which loses something in two cases: in nats mode, on a bus without `allow_no_handlers`, it was
+NAKed and redelivered until a worker with the class took it, and is now TERMed; before Symfony Messenger 8.1 it is
+TERMed and stops the worker, with no failure-transport copy. Deploy the consumers of a new message type before its
+producers. No option is added, and the client floor stays `^2.39.1`. Docs: "Upgrading from 5.18.2", "Creating Custom
+Serializers", "Retry Handler Behavior" and `docs/TESTS.md`.
+
 ### Fixed
 
 - **A message whose class the worker does not have is now a decoding failure, naming the class** (#219).
