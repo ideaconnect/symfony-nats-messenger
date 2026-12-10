@@ -6646,6 +6646,229 @@ final class NatsTransportTest extends TestCase
         self::assertLessThanOrEqual(3602, $delaySeconds);
     }
 
+    /**
+     * With scheduled_messages and a stream_max_age of N seconds, an application's own delayed message whose delay is
+     * longer than N - 1 seconds is refused before anything is published (#218): the stream would remove the schedule
+     * before it is due, after JetStream acknowledged the publish. Nothing is logged, and the delivery time is never
+     * asked for. (3, 2001) and (1, 1) fail on a comparison without the second's margin, `delay >= N * 1000`.
+     */
+    #[DataProvider('delaysTheStreamDoesNotKeep')]
+    public function testAnApplicationsDelayedMessageTheStreamWouldNotKeepIsRefused(int $maxAgeSeconds, int $delayMs): void
+    {
+        $logger = new RecordingLogger();
+        $transport = $this->transportWithAMaxAge(['stream_max_age' => $maxAgeSeconds], $publishes, $logger);
+
+        try {
+            $transport->send(new Envelope(new \stdClass(), [new DelayStamp($delayMs)]));
+            self::fail('A delayed message the stream would not keep was sent.');
+        } catch (TransportException $refusal) {
+            self::assertSame(self::refusalOfADelayTheStreamWouldNotKeep($maxAgeSeconds, $delayMs), $refusal->getMessage());
+        }
+
+        self::assertSame([], $publishes);
+        self::assertSame([], $transport->delays);
+        self::assertSame([], $logger->records);
+    }
+
+    /**
+     * @return iterable<string, array{int, int}>
+     */
+    public static function delaysTheStreamDoesNotKeep(): iterable
+    {
+        yield 'a millisecond past the longest delay that fits' => [3, 2001];
+        yield 'any delay with a max age of 1 s' => [1, 1];
+        yield 'the max age itself' => [3, 3000];
+        yield 'twice the max age' => [3, 6000];
+        yield 'a day on a stream that keeps a day' => [86400, 86_400_000];
+    }
+
+    /**
+     * A delay of at most N - 1 seconds is scheduled as it was asked for, and nothing is logged. (3, 2000) and
+     * (86400, 86399000) fail on `>=` written for `>`; (3, 1) on a comparison with N - 1 seconds divided instead of
+     * multiplied.
+     */
+    #[DataProvider('delaysTheStreamKeeps')]
+    public function testADelayedMessageTheStreamKeepsIsScheduledAsAsked(int $maxAgeSeconds, int $delayMs): void
+    {
+        $logger = new RecordingLogger();
+        $transport = $this->transportWithAMaxAge(['stream_max_age' => $maxAgeSeconds], $publishes, $logger);
+
+        $transport->send(new Envelope(new \stdClass(), [new DelayStamp($delayMs)]));
+
+        self::assertCount(1, $publishes);
+        self::assertMatchesRegularExpression('/^test-topic\.delayed\.[0-9a-f-]{36}$/', $publishes[0]['subject']);
+        self::assertSame('@at 2026-11-02T12:00:05Z', $publishes[0]['headers']['Nats-Schedule'] ?? null);
+        self::assertSame([$delayMs], $transport->delays);
+        self::assertSame([], $logger->records);
+    }
+
+    /**
+     * @return iterable<string, array{int, int}>
+     */
+    public static function delaysTheStreamKeeps(): iterable
+    {
+        yield 'the longest delay that fits' => [3, 2000];
+        yield 'the longest delay that fits a day' => [86400, 86_399_000];
+        yield 'a millisecond' => [3, 1];
+    }
+
+    /**
+     * Nothing changes without a max age or without schedules: a delay of 10^9 ms is scheduled as asked with
+     * stream_max_age unset or 0 (a missing `N > 0` guard fails these), and without scheduled_messages the message goes
+     * to the topic at once, as any delay is ignored there, with no exception and no warning (a check that ignores
+     * scheduled_messages fails that row).
+     *
+     * @param array<string, mixed> $options
+     */
+    #[DataProvider('sendsWithoutAMaxAgeOrWithoutSchedules')]
+    public function testWithoutAMaxAgeOrWithoutSchedulesADelayIsSentAsBefore(array $options, bool $scheduled): void
+    {
+        $logger = new RecordingLogger();
+        $transport = $this->transportWithAMaxAge($options, $publishes, $logger);
+
+        $transport->send(new Envelope(new \stdClass(), [new DelayStamp(1_000_000_000)]));
+
+        self::assertCount(1, $publishes);
+        if ($scheduled) {
+            self::assertMatchesRegularExpression('/^test-topic\.delayed\.[0-9a-f-]{36}$/', $publishes[0]['subject']);
+            self::assertSame([1_000_000_000], $transport->delays);
+        } else {
+            self::assertSame('test-topic', $publishes[0]['subject']);
+            self::assertArrayNotHasKey('Nats-Schedule', $publishes[0]['headers']);
+            self::assertSame([], $transport->delays);
+        }
+        self::assertSame([], $logger->records);
+    }
+
+    /**
+     * @return iterable<string, array{array<string, mixed>, bool}>
+     */
+    public static function sendsWithoutAMaxAgeOrWithoutSchedules(): iterable
+    {
+        yield 'stream_max_age unset' => [[], true];
+        yield 'stream_max_age 0' => [['stream_max_age' => 0], true];
+        yield 'stream_max_age 3 without scheduled_messages' => [['stream_max_age' => 3, 'scheduled_messages' => false], false];
+    }
+
+    /**
+     * Symfony's retry copy that the stream would not keep is neither refused nor sent at once: its delay is cut to
+     * N - 1 seconds, as a retry strategy's max_delay of that value would cut it, and the first cut is logged once per
+     * transport object. Fails on a refused copy, a copy sent at once, a cut to N seconds, and a warning per retry or
+     * none.
+     */
+    public function testRetriesTheStreamWouldNotKeepAreCutToTheLongestDelayThatFitsWithOneWarning(): void
+    {
+        $logger = new RecordingLogger();
+        $transport = $this->transportWithAMaxAge(['stream_max_age' => 3], $publishes, $logger);
+
+        foreach ([[10000, 1], [20000, 2]] as [$delayMs, $retry]) {
+            $transport->send(new Envelope(new \stdClass(), [new ReceivedStamp('async'), new TransportMessageIdStamp('delivery-' . $retry), new DelayStamp($delayMs), new RedeliveryStamp($retry)]));
+        }
+
+        self::assertSame([2000, 2000], $transport->delays);
+        self::assertCount(2, $publishes);
+        foreach ($publishes as $publish) {
+            self::assertMatchesRegularExpression('/^test-topic\.delayed\.[0-9a-f-]{36}$/', $publish['subject']);
+            self::assertSame('test-topic', $publish['headers']['Nats-Schedule-Target'] ?? null);
+        }
+        self::assertSame([
+            'Stream "test-stream", subject "test-topic": Symfony\'s retry asked for a delay of 10000 ms, longer than a'
+            . ' delayed message can wait with stream_max_age (3 s): the stream removes it once it is 3 s old, before it is'
+            . ' due. The retry waits 2000 ms instead (stream_max_age less a second). Give the retry strategy a max_delay of'
+            . ' at most 2000 ms.',
+        ], $logger->messagesAt('warning'));
+        self::assertCount(1, $logger->records);
+    }
+
+    /**
+     * With a max age of 1 s no delay fits, so Symfony's retry copy is published to its subject at once, without a
+     * schedule, and the warning says so.
+     */
+    public function testWithAMaxAgeOfOneSecondARetryIsPublishedAtOnceWithOneWarning(): void
+    {
+        $logger = new RecordingLogger();
+        $transport = $this->transportWithAMaxAge(['stream_max_age' => 1], $publishes, $logger);
+
+        $transport->send(new Envelope(new \stdClass(), [new ReceivedStamp('async'), new TransportMessageIdStamp('delivery-1'), new DelayStamp(5000), new RedeliveryStamp(1)]));
+
+        self::assertCount(1, $publishes);
+        self::assertSame('test-topic', $publishes[0]['subject']);
+        self::assertArrayNotHasKey('Nats-Schedule', $publishes[0]['headers']);
+        self::assertSame([], $transport->delays);
+        self::assertSame([
+            'Stream "test-stream", subject "test-topic": Symfony\'s retry asked for a delay of 5000 ms, longer than a'
+            . ' delayed message can wait with stream_max_age (1 s): the stream removes it once it is 1 s old, before it is'
+            . ' due. No delay fits, so the retry was published at once. Set a stream_max_age of 2 s or more to let a retry'
+            . ' wait.',
+        ], $logger->messagesAt('warning'));
+        self::assertCount(1, $logger->records);
+    }
+
+    /** A retry of exactly N - 1 seconds fits: it is scheduled as asked, and nothing is logged. */
+    public function testARetryTheStreamKeepsIsScheduledAsAskedWithoutAWarning(): void
+    {
+        $logger = new RecordingLogger();
+        $transport = $this->transportWithAMaxAge(['stream_max_age' => 3], $publishes, $logger);
+
+        $transport->send(new Envelope(new \stdClass(), [new ReceivedStamp('async'), new TransportMessageIdStamp('delivery-1'), new DelayStamp(2000), new RedeliveryStamp(1)]));
+
+        self::assertCount(1, $publishes);
+        self::assertMatchesRegularExpression('/^test-topic\.delayed\.[0-9a-f-]{36}$/', $publishes[0]['subject']);
+        self::assertSame([2000], $transport->delays);
+        self::assertSame([], $logger->records);
+    }
+
+    /** Without a logger the retry is still cut to the longest delay that fits, and sent. */
+    public function testWithoutALoggerARetryTheStreamWouldNotKeepIsStillCut(): void
+    {
+        $transport = $this->transportWithAMaxAge(['stream_max_age' => 3], $publishes);
+
+        $transport->send(new Envelope(new \stdClass(), [new ReceivedStamp('async'), new TransportMessageIdStamp('delivery-1'), new DelayStamp(10000), new RedeliveryStamp(1)]));
+
+        self::assertCount(1, $publishes);
+        self::assertMatchesRegularExpression('/^test-topic\.delayed\.[0-9a-f-]{36}$/', $publishes[0]['subject']);
+        self::assertSame([2000], $transport->delays);
+    }
+
+    /**
+     * A transport with scheduled_messages (unless $options say otherwise) whose delayed messages are due at a fixed
+     * time, on a JetStream of API level 4 that records each publish.
+     *
+     * @param array<string, mixed> $options
+     * @param list<array{subject: string, headers: array<string, string>, msgId: ?string}>|null $publishes
+     */
+    private function transportWithAMaxAge(array $options, ?array &$publishes, ?RecordingLogger $logger = null): DeliveryTimeNatsTransport
+    {
+        $jetStream = $this->jetStreamRecordingPublishes($publishes);
+        self::answerTheApiLevel($jetStream);
+
+        $transport = new DeliveryTimeNatsTransport(self::VALID_DSN, $options + ['scheduled_messages' => true], $this->encodingSerializer(), $logger);
+        $transport->setJetStreamContext($jetStream);
+        $transport->dueAt = new \DateTimeImmutable('2026-11-02T12:00:05.000000+00:00');
+
+        return $transport;
+    }
+
+    /** What send() says when an application's own delayed message does not fit the stream's max age. */
+    private static function refusalOfADelayTheStreamWouldNotKeep(int $maxAgeSeconds, int $delayMs): string
+    {
+        return sprintf(
+            'Stream "test-stream", subject "test-topic": the delayed message was not sent, as its delay of %d ms does not'
+            . ' fit stream_max_age (%d s). A delayed message waits in the stream, which removes it once it is %d s old,'
+            . ' before it is due. ',
+            $delayMs,
+            $maxAgeSeconds,
+            $maxAgeSeconds,
+        ) . ($maxAgeSeconds === 1
+            ? 'No delay fits: a delay must stay at least a second below stream_max_age. Send it without a delay or set a'
+                . ' longer stream_max_age.'
+            : sprintf(
+                'The longest delay that fits is %d ms (stream_max_age less a second, as the delay is rounded up to a whole'
+                . ' second). Send it with a shorter delay or set a longer stream_max_age.',
+                ($maxAgeSeconds - 1) * 1000,
+            ));
+    }
+
     public function testSendPublishesLargePayloadWithoutTruncation(): void
     {
         // 1 MiB body - exercises that the transport never truncates or mangles a large serialized
