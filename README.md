@@ -32,7 +32,7 @@ A Symfony Messenger transport integration for [NATS JetStream](https://docs.nats
   an import (see [JetStream Domains and Leaf Nodes](#jetstream-domains-and-leaf-nodes))
 - ↩️ **Retries by Symfony or by NATS** - Symfony's retry strategy carried out as a new message or as a NAK with
   Symfony's delay (`retry_via`), or NATS's own redelivery (see [Retry Handler Behavior](#retry-handler-behavior))
-- 🧪 **Thoroughly Tested** - 2101 unit tests, ~99.9% coverage, mutation-tested (98.6% MSI)
+- 🧪 **Thoroughly Tested** - 2113 unit tests, ~99.9% coverage, mutation-tested (98.6% MSI)
 
 ## 🚀 This project looks for funding. Love my work? Support it! 💖
 
@@ -507,6 +507,29 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
 
 > **Tested by:** `testAnApplicationsDelayedMessageTheStreamWouldNotKeepIsRefused`, `testRetriesTheStreamWouldNotKeepAreCutToTheLongestDelayThatFitsWithOneWarning` (`NatsTransportTest`), the Behat scenarios `A delayed message longer than the stream keeps it is refused, and nothing is stored` (`nats_delayed.feature`) and `With scheduled_messages a retry copy longer than stream_max_age waits stream_max_age less a second` (`nats_retry_copy.feature`), the example `delayed-messages.php`.
 
+### Upgrading from 5.18.2
+
+- **A message whose class the worker does not have is now a decoding failure, naming the class** (#219). Before, the
+  parsers (`igbinary_unserialize()`, PHP's `unserialize()`) returned it as an object of class `__PHP_Incomplete_Class`,
+  which no handler takes:
+  - On Symfony Messenger 8.1 and later, **in symfony mode**: with `allow_no_handlers` it was acknowledged and gone,
+    without a failure-transport copy; it is now TERMed, with one failure copy naming the class. Without
+    `allow_no_handlers` it was already TERMed with one failure copy, holding `__PHP_Incomplete_Class`; the copy now
+    names the class instead.
+  - On Symfony Messenger 8.1 and later, **in nats mode**: with `allow_no_handlers` it was acknowledged per delivery
+    and gone; it is now TERMed. Without `allow_no_handlers` it was NAKed per delivery, so NATS redelivered it until a
+    worker with the class took it; it is now TERMed instead, so it is not redelivered.
+  - **Before Messenger 8.1**, in every mode, it passed to the bus as before (the rows above, under "main"); `get()`
+    now throws the decoding error itself, naming the class, which TERMs the message and stops the worker process, as
+    for any message that cannot be decoded before 8.1 - with no failure-transport copy, since the worker never
+    reaches the bus.
+  - Listing such a message (`all()`, `find()`, `messenger:failed:show` on a NATS failure transport) now shows the
+    decoding failure from Messenger 8.1 on, and deletes it before 8.1, as for any message that cannot be decoded.
+  - Deploy the consumers of a new message type before its producers, so none of them meet a message they do not
+    have the class for yet. See [Creating Custom Serializers](#creating-custom-serializers).
+
+> **Tested by:** `decode_OfAMessageWhoseClassIsMissing_ThrowsMessageDecodingFailedNamingTheClass`, `readmeCustomSerializerExample_OfAMessageWhoseClassIsMissing_ThrowsMessageDecodingFailedNamingTheClass`, `readmeCustomSerializerExample_OfABodyThatWritesTheMessageAsAnIncompleteObject_ThrowsMessageDecodingFailed`, `decode_OfABodyThatWritesTheMessageAsAnIncompleteObject_ThrowsMessageDecodingFailed`, `testFromMessenger81AMessageWhoseClassIsMissingGoesOnAsTheDecodingFailure`, `testBeforeMessenger81AMessageWhoseClassIsMissingIsTermedAndItsErrorThrown`, `testAMessageWhoseClassIsMissingIsNotAcknowledgedThroughTheWorker`.
+
 ### Logging
 
 The NATS client reports what it does with the connection through a PSR-3 logger: the connection's lifecycle
@@ -742,6 +765,19 @@ and later narrow it through FrameworkBundle). Symfony's error handler throws a w
 suppressed as an `ErrorException` in debug mode.
 
 > **Tested by:** `readmeCustomSerializerExample_OfAMessageWhoseRestoreRaisesAnError_DecodesAndPassesTheErrorOn`, `readmeCustomSerializerExample_OfAMessageWhoseClassAnAutoloaderLoadsWithAWarning_DecodesAndPassesTheWarningOn`, `decode_OfAPayloadWithATrailingByte_ThrowsMessageDecodingFailedWhereverUnserializeIsCalled`, `decode_OfAPayloadCutShort_ThrowsMessageDecodingFailedWhereverUnserializeIsCalled`, `decode_OfAMessageWhoseClassAClosureOfDeserializeLoads_DecodesAndPassesTheWarningOn`, `decode_WhoseInheritedDeserializeRaisesANotice_ThrowsMessageDecodingFailed`, `decode_WhoseCodecHelperRaisesAWarningItself_PassesItOnAndDecodes`, `decode_WhoseErrorHandlerThereWasThrows_PropagatesItsExceptionAsItIs`, `decode_WhoseErrorHandlerThereWasLeavesTheErrorToPhp_DecodesAndPhpRecordsIt`, `decode_OfAPayloadIgbinaryCannotRead_ThrowsMessageDecodingFailedWithItsWarning`, `testAMessageWhoseWakeupRaisesASuppressedWarningIsHandledAndAcknowledgedOnce`, `testAnExceptionOfTheApplicationsErrorHandlerPropagatesFromGetWithTheMessageUnsettled`, the Behat scenarios `A message whose __wakeup raises a suppressed warning is handled and acknowledged in nats mode` and `A message whose __wakeup raises a suppressed warning is handled and acknowledged in symfony mode`.
+
+**A message whose class the worker does not have.** `igbinary_unserialize()` and PHP's `unserialize()` turn such a message into
+a `__PHP_Incomplete_Class` object, without a warning: a producer deployed with a new message type before its
+consumers is a common way to meet one. `decode()` makes it a `MessageDecodingFailedException` naming the class, read
+from the object's `__PHP_Incomplete_Class_Name` (`Could not decode the envelope: the message decoded as
+__PHP_Incomplete_Class (class "App\Message\OrderPlaced").`), or the same text without the parenthesis when a body
+names `__PHP_Incomplete_Class` directly and that name is missing too. Symfony's `PhpSerializer` refuses both the same
+way (`symfony/symfony@4198752c`). Before this check, the message reached the bus as an object of class
+`__PHP_Incomplete_Class`: a bus with `allow_no_handlers` acknowledged it and it was gone, and any other bus failed it
+as `No handler for message "__PHP_Incomplete_Class".`, without naming the class. Deploy the consumers of a new
+message type before its producers.
+
+> **Tested by:** `decode_OfAMessageWhoseClassIsMissing_ThrowsMessageDecodingFailedNamingTheClass`, `readmeCustomSerializerExample_OfAMessageWhoseClassIsMissing_ThrowsMessageDecodingFailedNamingTheClass`, `readmeCustomSerializerExample_OfABodyThatWritesTheMessageAsAnIncompleteObject_ThrowsMessageDecodingFailed`, `decode_OfABodyThatWritesTheMessageAsAnIncompleteObject_ThrowsMessageDecodingFailed`.
 
 For reference implementations, see:
 - `src/Serializer/IgbinarySerializer.php` - Binary serialization
@@ -1420,7 +1456,8 @@ the in-memory one.
 
 **A message that cannot be decoded is handled as Symfony's own transports handle it** (Doctrine, Redis, AMQP), in
 either mode. A message that cannot be decoded is one whose serializer throws a `MessageDecodingFailedException`, which
-this transport's serializers throw for every way their decoder fails, warnings included. A warning or notice of the
+this transport's serializers throw for every way their decoder fails, warnings included, and for a message whose
+class the worker does not have (see [Creating Custom Serializers](#creating-custom-serializers)). A warning or notice of the
 application's own code that runs while a message is unserialized, such as the message's `__wakeup()`, goes to the
 application's error handler instead, and the message decodes (see
 [Creating Custom Serializers](#creating-custom-serializers)).
@@ -1566,7 +1603,7 @@ framework:
           max_retries: 0
 ```
 
-> **Tested by:** `testRejectUsesTermByDefault`, `testRejectUsesNakWhenRetryHandlerIsNats`, `testBeforeMessenger81AMessageThatCannotBeDecodedIsTermedAndItsErrorThrown`, `testBeforeMessenger81ATermThatFailsLeavesTheDecodeErrorThrown`, `testAnErrorOfTheSerializerOtherThanADecodingFailurePropagatesWithTheMessageUnsettled`, `testTheWorkerReadingTheWholePullFirstLeavesNoMessageHandledWhenTheSecondsDecodeFails`, `testFromMessenger81AMessageThatCannotBeDecodedGoesOnAsTheDecodingFailure`, `testNatsModeTermsAMessageThatCouldNotBeDecodedWhenTheWorkerSettlesIt`, `testSymfonyModeLeavesAMessageThatCouldNotBeDecodedToSymfonysRetryStrategy`, `testNatsModeTermsAnUnrecoverableFailureAndNaksTheRest`, `testNatsModeRunsAnUnrecoverableFailureOnceThroughTheWorker`, the Behat scenarios `A message that cannot be decoded is TERMed in nats mode, so no worker gets it again`, `A message that cannot be decoded is settled in symfony mode` and `An unrecoverable failure runs once in nats mode`, `testHandleFailedDeliveryUsesNakWithDelayWhenConfigured`, `testSetupAppliesConsumerRetryTuning`, `testBuildAcceptsNatsRetryTuningOptions`, `testBuildUsesRetryHandlerFromQuery`, `testNatsModeDoesNotPublishTheCopySymfonysRetrySends`, `testWorkerRetryInNatsModeNaksTheOriginalWithoutPublishingACopy`, `testWorkerInNatsModeNaksOnlyTheDeliveryItSentForRetry`, `testAckNaksADeliveryWhoseRetryCopyNatsModeLeftOut`, `testSymfonyModeAcksADeliveryItPublishedTheRetryCopyOf`, `testNatsModeWarnsOnceThatSymfonysRetryStrategyIsOn`, `testNatsModeWithoutSymfonysRetriesLogsNoWarning`, `testNoWarningWhenSendLeavesOutNoRetryCopy`, `testEachTransportWarnsOnceAboutItsOwnStreamAndSubject`, Behat scenarios `nats_nak.feature` (with `A message that fails once is redelivered with Symfony's default retry strategy`), `nats_term.feature` and `Symfony's retry strategy is ignored with the NATS retry handler`, the example `nats-retry.php`; the Behat feature `nats_retry_copy.feature` (symfony mode with `retry_via: copy`), the scenarios `A message stopped at max_deliver on a <retention> stream, across a restart of the server`, `A backoff spaces out the redeliveries of nats mode when the NAKs carry nak_delay <nak_delay>` and `A worker whose handler fails while its server goes away carries on through another server, in <mode> mode`, and the examples `retry-via-copy.php` and `nats-retry-backoff.php`
+> **Tested by:** `testRejectUsesTermByDefault`, `testRejectUsesNakWhenRetryHandlerIsNats`, `testBeforeMessenger81AMessageThatCannotBeDecodedIsTermedAndItsErrorThrown`, `testBeforeMessenger81ATermThatFailsLeavesTheDecodeErrorThrown`, `testAnErrorOfTheSerializerOtherThanADecodingFailurePropagatesWithTheMessageUnsettled`, `testTheWorkerReadingTheWholePullFirstLeavesNoMessageHandledWhenTheSecondsDecodeFails`, `testFromMessenger81AMessageThatCannotBeDecodedGoesOnAsTheDecodingFailure`, `testNatsModeTermsAMessageThatCouldNotBeDecodedWhenTheWorkerSettlesIt`, `testSymfonyModeLeavesAMessageThatCouldNotBeDecodedToSymfonysRetryStrategy`, `testNatsModeTermsAnUnrecoverableFailureAndNaksTheRest`, `testNatsModeRunsAnUnrecoverableFailureOnceThroughTheWorker`, `testFromMessenger81AMessageWhoseClassIsMissingGoesOnAsTheDecodingFailure`, `testBeforeMessenger81AMessageWhoseClassIsMissingIsTermedAndItsErrorThrown`, `testAMessageWhoseClassIsMissingIsNotAcknowledgedThroughTheWorker`, the Behat scenarios `A message that cannot be decoded is TERMed in nats mode, so no worker gets it again`, `A message that cannot be decoded is settled in symfony mode` and `An unrecoverable failure runs once in nats mode`, `testHandleFailedDeliveryUsesNakWithDelayWhenConfigured`, `testSetupAppliesConsumerRetryTuning`, `testBuildAcceptsNatsRetryTuningOptions`, `testBuildUsesRetryHandlerFromQuery`, `testNatsModeDoesNotPublishTheCopySymfonysRetrySends`, `testWorkerRetryInNatsModeNaksTheOriginalWithoutPublishingACopy`, `testWorkerInNatsModeNaksOnlyTheDeliveryItSentForRetry`, `testAckNaksADeliveryWhoseRetryCopyNatsModeLeftOut`, `testSymfonyModeAcksADeliveryItPublishedTheRetryCopyOf`, `testNatsModeWarnsOnceThatSymfonysRetryStrategyIsOn`, `testNatsModeWithoutSymfonysRetriesLogsNoWarning`, `testNoWarningWhenSendLeavesOutNoRetryCopy`, `testEachTransportWarnsOnceAboutItsOwnStreamAndSubject`, Behat scenarios `nats_nak.feature` (with `A message that fails once is redelivered with Symfony's default retry strategy`), `nats_term.feature` and `Symfony's retry strategy is ignored with the NATS retry handler`, the example `nats-retry.php`; the Behat feature `nats_retry_copy.feature` (symfony mode with `retry_via: copy`), the scenarios `A message stopped at max_deliver on a <retention> stream, across a restart of the server`, `A backoff spaces out the redeliveries of nats mode when the NAKs carry nak_delay <nak_delay>` and `A worker whose handler fails while its server goes away carries on through another server, in <mode> mode`, and the examples `retry-via-copy.php` and `nats-retry-backoff.php`
 
 #### Retrying through a NAK (`retry_via: nak`)
 

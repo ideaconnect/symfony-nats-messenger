@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.18.3] - 2026-12-10
+
+A **patch** release with one fix. A message whose class the worker does not have, as when a producer is deployed
+with a new message type before its consumers, is now a decoding failure that names the class (#219).
+`IgbinarySerializer` and serializers built on `AbstractEnveloperSerializer` passed it to the bus as
+`__PHP_Incomplete_Class`: on a bus with `allow_no_handlers` it was acknowledged and lost without a failure-transport
+copy, and on any other bus it failed without naming the class. The transport now settles it as any message that
+cannot be decoded, which loses something in two cases: in nats mode, on a bus without `allow_no_handlers`, it was
+NAKed and redelivered until a worker with the class took it, and is now TERMed; before Symfony Messenger 8.1 it is
+TERMed and stops the worker, with no failure-transport copy. Deploy the consumers of a new message type before its
+producers. No option is added, and the client floor stays `^2.39.1`. Docs: "Upgrading from 5.18.2", "Creating Custom
+Serializers", "Retry Handler Behavior" and `docs/TESTS.md`.
+
+### Fixed
+
+- **A message whose class the worker does not have is now a decoding failure, naming the class** (#219).
+  `IgbinarySerializer` and the README's `unserialize()` serializer passed such a message to the bus as an object of
+  class `__PHP_Incomplete_Class`, which no handler takes: on a bus with `allow_no_handlers`, as event buses usually
+  have, the worker acknowledged it as handled and it was lost without a failure-transport copy; on any other bus it
+  failed as `No handler for message "__PHP_Incomplete_Class".`, without naming the missing class.
+  `AbstractEnveloperSerializer::decode()` now throws a `MessageDecodingFailedException` naming the class, read from
+  the incomplete object's `__PHP_Incomplete_Class_Name`, the same way for a body that names `__PHP_Incomplete_Class`
+  directly while its class exists, as Symfony's `PhpSerializer` now refuses both
+  (`symfony/symfony@4198752c`). The transport then settles the message as it settles any message that cannot be
+  decoded: from Symfony Messenger 8.1 on, a failure-transport copy in symfony mode and a TERM in nats mode (where
+  it used to be NAKed and redelivered without `allow_no_handlers`); before 8.1, a TERM with the error thrown, as
+  for any message that cannot be decoded. Tests: `decode_OfAMessageWhoseClassIsMissing_ThrowsMessageDecodingFailedNamingTheClass`
+  and `readmeCustomSerializerExample_OfAMessageWhoseClassIsMissing_ThrowsMessageDecodingFailedNamingTheClass`
+  (the missing-class case, under every error handler), `decode_OfABodyThatWritesTheMessageAsAnIncompleteObject_ThrowsMessageDecodingFailed`
+  and `readmeCustomSerializerExample_OfABodyThatWritesTheMessageAsAnIncompleteObject_ThrowsMessageDecodingFailed`
+  (a body that writes `__PHP_Incomplete_Class` directly), `testFromMessenger81AMessageWhoseClassIsMissingGoesOnAsTheDecodingFailure`,
+  `testBeforeMessenger81AMessageWhoseClassIsMissingIsTermedAndItsErrorThrown` and
+  `testAMessageWhoseClassIsMissingIsNotAcknowledgedThroughTheWorker` (the transport and Worker level). Docs:
+  "Creating Custom Serializers", "Retry Handler Behavior", "Upgrading from 5.18.2" and `docs/TESTS.md`.
+
 ## [5.18.2] - 2026-12-10
 
 A **patch** release with one fix. With `scheduled_messages` and `stream_max_age`, a delayed message whose delay the

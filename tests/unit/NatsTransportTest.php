@@ -31,6 +31,7 @@ use IDCT\NatsMessenger\Serializer\IgbinarySerializer;
 use IDCT\NatsMessenger\Stamp\DeduplicationIdStamp;
 use IDCT\NatsMessenger\Stamp\ReceivedInNatsModeStamp;
 use IDCT\NatsMessenger\Stamp\UnrecoverableFailureStamp;
+use IDCT\NatsMessenger\Tests\Support\AutoloadedInvoice;
 use IDCT\NatsMessenger\Tests\Support\NoticeOnWakeup;
 use IDCT\NatsMessenger\Tests\Support\RecordedErrors;
 use IDCT\NatsMessenger\Tests\Support\RecordingLogger;
@@ -63,6 +64,7 @@ use Symfony\Component\Messenger\EventListener\StopWorkerOnMessageLimitListener;
 use Symfony\Component\Messenger\Handler\HandlerDescriptor;
 use Symfony\Component\Messenger\Handler\HandlersLocator;
 use Symfony\Component\Messenger\MessageBus;
+use Symfony\Component\Messenger\Middleware\DecodeFailedMessageMiddleware;
 use Symfony\Component\Messenger\Middleware\HandleMessageMiddleware;
 use Symfony\Component\Messenger\Retry\MultiplierRetryStrategy;
 use Symfony\Component\Messenger\Stamp\DelayStamp;
@@ -858,6 +860,44 @@ final class NatsTransportTest extends TestCase
     }
 
     /**
+     * Before Symfony Messenger 8.1, a message whose class the worker does not have is TERMed the same way as any
+     * message that cannot be decoded: the real igbinary serializer decodes it as __PHP_Incomplete_Class, decode()
+     * throws the MessageDecodingFailedException naming the class, and get() throws it, stopping the worker.
+     */
+    public function testBeforeMessenger81AMessageWhoseClassIsMissingIsTermedAndItsErrorThrown(): void
+    {
+        $serializer = new IgbinarySerializer();
+        ['body' => $body, 'class' => $class] = AutoloadedInvoice::inABodyUnderANewName('invoice 19', $serializer);
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->method('fetchBatch')->willReturn(Future::complete([
+            new NatsMessage(subject: 'test-topic', sid: 1, replyTo: '$JS.ACK.test-stream.client.1.7.1.0.0', payload: $body),
+        ]));
+        $jetStream->expects(self::never())->method('nak');
+        $jetStream->expects(self::never())->method('nakWithDelay');
+        $jetStream->expects(self::once())->method('term')
+            ->with(self::callback(static fn (NatsMessage $message): bool => $message->replyTo === '$JS.ACK.test-stream.client.1.7.1.0.0'))
+            ->willReturn(Future::complete());
+
+        $transport = new class (self::VALID_DSN, [], $serializer) extends RuntimeTestableNatsTransport {
+            protected function messengerPassesOnDecodeFailures(): bool
+            {
+                return false;
+            }
+        };
+        $transport->setJetStreamContext($jetStream);
+
+        try {
+            iterator_to_array($transport->get(), false);
+            self::fail('get() should have thrown the decode error');
+        } catch (MessageDecodingFailedException $thrown) {
+            self::assertSame(
+                sprintf('Could not decode the envelope: the message decoded as __PHP_Incomplete_Class (class "%s").', $class),
+                $thrown->getMessage(),
+            );
+        }
+    }
+
+    /**
      * Before Messenger 8.1, a TERM that fails, as on a connection that dropped, never replaces the decode error: that is
      * the cause an operator needs, and the message comes back after ack_wait.
      */
@@ -1045,6 +1085,81 @@ final class NatsTransportTest extends TestCase
     }
 
     /**
+     * Through Symfony's Worker, with the real igbinary serializer and a bus of DecodeFailedMessageMiddleware followed
+     * by HandleMessageMiddleware (the bus FrameworkBundle builds for a decoding failure), a message whose class the
+     * worker does not have is never handled: DecodeFailedMessageMiddleware re-decodes the same bytes, decode() throws
+     * the same MessageDecodingFailedException again, and the middleware turns it into an UnrecoverableMessageHandlingException
+     * before HandleMessageMiddleware runs, whatever allow_no_handlers says. In symfony mode that failure is TERMed and
+     * its one failure-transport copy names the missing class; in nats mode, without allow_no_handlers, two independent
+     * deliveries are both TERMed rather than NAKed. Skipped before Symfony Messenger 8.1, which has no
+     * DecodeFailedMessageMiddleware.
+     *
+     * @param array<string, mixed> $options
+     * @param list<string> $expectedSettlements
+     */
+    #[DataProvider('modesOfAMessageWhoseClassIsMissingThroughTheWorker')]
+    public function testAMessageWhoseClassIsMissingIsNotAcknowledgedThroughTheWorker(array $options, bool $allowNoHandlers, int $deliveries, array $expectedSettlements): void
+    {
+        if (!class_exists(DecodeFailedMessageMiddleware::class)) {
+            self::markTestSkipped('Symfony Messenger before 8.1 has no DecodeFailedMessageMiddleware.');
+        }
+
+        $serializer = new IgbinarySerializer();
+        ['body' => $body] = AutoloadedInvoice::inABodyUnderANewName('invoice 20', $serializer);
+        $settled = [];
+        $messages = [];
+        for ($i = 1; $i <= $deliveries; ++$i) {
+            $messages[] = new NatsMessage(subject: 'test-topic', sid: $i, replyTo: sprintf('$JS.ACK.test-stream.client.1.%d.%d.0.0', $i, $i), payload: $body);
+        }
+        $jetStream = $this->createStub(JetStreamContext::class);
+        $jetStream->method('fetchBatch')->willReturn(Future::complete($messages));
+        foreach (['term', 'nak', 'nakWithDelay', 'ack', 'ackSync'] as $method) {
+            $jetStream->method($method)->willReturnCallback(static function (NatsMessage $message) use (&$settled, $method): Future {
+                $settled[] = $method;
+
+                return Future::complete();
+            });
+        }
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, $options, $serializer);
+        $transport->setJetStreamContext($jetStream);
+        $failureTransport = new InMemoryTransport();
+        $bus = new MessageBus([
+            new DecodeFailedMessageMiddleware(self::singleServiceLocator($serializer)),
+            new HandleMessageMiddleware(new HandlersLocator([]), $allowNoHandlers),
+        ]);
+        $dispatcher = new EventDispatcher();
+        $dispatcher->addSubscriber(new AddErrorDetailsStampListener());
+        $dispatcher->addSubscriber(new SendFailedMessageForRetryListener(
+            self::singleServiceLocator($transport),
+            self::singleServiceLocator(new MultiplierRetryStrategy(0)),
+        ));
+        $dispatcher->addSubscriber(new SendFailedMessageToFailureTransportListener(self::singleServiceLocator($failureTransport)));
+        $dispatcher->addSubscriber(new AddUnrecoverableFailureStampListener());
+        $dispatcher->addSubscriber(new StopWorkerOnMessageLimitListener($deliveries));
+
+        (new Worker(['async' => $transport], $bus, $dispatcher))->run(['sleep' => 0]);
+
+        self::assertSame($expectedSettlements, $settled);
+        if ($allowNoHandlers) {
+            $sent = $failureTransport->getSent();
+            self::assertCount(1, $sent);
+            $failure = $sent[0]->getMessage();
+            self::assertInstanceOf(MessageDecodingFailedException::class, $failure);
+            self::assertStringContainsString('the message decoded as __PHP_Incomplete_Class', $failure->getMessage());
+        }
+    }
+
+    /**
+     * @return iterable<string, array{array<string, mixed>, bool, int, list<string>}>
+     */
+    public static function modesOfAMessageWhoseClassIsMissingThroughTheWorker(): iterable
+    {
+        yield 'symfony mode, allow_no_handlers' => [['ping_after_idle' => 0], true, 1, ['term']];
+        yield 'nats mode, without allow_no_handlers, two deliveries' => [self::NATS_MODE, false, 2, ['term', 'term']];
+    }
+
+    /**
      * An exception the application's error handler throws for a warning or notice of the message's own code propagates
      * from get() as it is, with the delivery left unsettled for redelivery, as any exception of the serializer other
      * than a MessageDecodingFailedException. On 5.10.0 it was a decode failure (#122).
@@ -1119,6 +1234,41 @@ final class NatsTransportTest extends TestCase
         self::assertSame(42, $failure->getCode());
         self::assertSame($decodeError, $failure->getPrevious());
         self::assertSame(['body' => 'broken', 'headers' => []], $failure->encodedEnvelope);
+        self::assertSame('$JS.ACK.test-stream.client.1.7.1.0.0', $envelopes[0]->last(TransportMessageIdStamp::class)?->getId());
+    }
+
+    /**
+     * From Symfony Messenger 8.1 on, a message whose class the worker does not have goes on the same way: the real
+     * igbinary serializer decodes it as __PHP_Incomplete_Class, decode() throws the MessageDecodingFailedException
+     * naming the class, and get() settles nothing yet, as for any message that cannot be decoded.
+     */
+    public function testFromMessenger81AMessageWhoseClassIsMissingGoesOnAsTheDecodingFailure(): void
+    {
+        if (!(new \ReflectionClass(MessageDecodingFailedException::class))->hasMethod('wrap')) {
+            self::markTestSkipped('Symfony Messenger before 8.1 has no MessageDecodingFailedException::wrap().');
+        }
+
+        $serializer = new IgbinarySerializer();
+        ['body' => $body, 'class' => $class] = AutoloadedInvoice::inABodyUnderANewName('invoice 18', $serializer);
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->method('fetchBatch')->willReturn(Future::complete([
+            new NatsMessage(subject: 'test-topic', sid: 1, replyTo: '$JS.ACK.test-stream.client.1.7.1.0.0', payload: $body),
+        ]));
+        $jetStream->expects(self::never())->method('term');
+        $jetStream->expects(self::never())->method('nak');
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, self::NATS_MODE, $serializer);
+        $transport->setJetStreamContext($jetStream);
+        $envelopes = array_values(iterator_to_array($transport->get(), false));
+
+        self::assertCount(1, $envelopes);
+        $failure = $envelopes[0]->getMessage();
+        self::assertInstanceOf(MessageDecodingFailedException::class, $failure);
+        self::assertSame(
+            sprintf('Could not decode the envelope: the message decoded as __PHP_Incomplete_Class (class "%s").', $class),
+            $failure->getMessage(),
+        );
+        self::assertSame(['body' => $body, 'headers' => []], $failure->encodedEnvelope);
         self::assertSame('$JS.ACK.test-stream.client.1.7.1.0.0', $envelopes[0]->last(TransportMessageIdStamp::class)?->getId());
     }
 
