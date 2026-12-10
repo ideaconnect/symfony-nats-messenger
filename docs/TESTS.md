@@ -162,34 +162,36 @@ wire test, whose pull inbox stays `_INBOX.JS.FETCH`).
 
 `all()` and `find()` of Symfony Messenger's `ListableReceiverInterface`, and what a listed envelope does in `ack()`,
 `reject()` and `send()` (#217). The JetStream double serves a stream held in the test: the leader's `STREAM.MSG.GET` by
-sequence and by subject from a sequence on, a consumer info with an ack floor and the live filters, deletes by sequence
-and publishes, and records every request it answers. It answers at most 50 stream reads, so a listing that never ends
-fails the test instead of hanging it. The transport is a subclass with that double and no connection, a switch for the
-Symfony Messenger release it acts as around decoding failures (before 8.1 or from 8.1 on), and `setup()` counted
-instead of run. The last two tests run Symfony's own `FailedMessagesRetryCommand` through `CommandTester`, with its
-Worker and listeners.
+sequence and by subject from a sequence on, a consumer info with an ack floor (or none) and the live filters, deletes by
+sequence and publishes, and records every request it answers. It answers at most 50 stream reads, so a listing that
+never ends fails the test instead of hanging it. The transport is a subclass with that double and no connection, a
+switch for the Symfony Messenger release it acts as around decoding failures (before 8.1 or from 8.1 on), and `setup()`
+counted instead of run; the double notes that count at each consumer info read. The last two tests run Symfony's own
+`FailedMessagesRetryCommand` through `CommandTester`, with its Worker and listeners.
 
 Each of these wrong shapes, run on the whole unit suite, turns tests of this file red, and nothing else: `ack()` and
 `reject()` as in 5.17.0 (23 red), `send()` as in 5.17.0 (7), the walk from the floor instead of above it (5), the walks
 not merged in stream order (2), the limit ignored (1), the walk read on from the listed message itself (13), `find()`
 at the floor (1), `find()` of any subject (1), the id not compared with the listed sequence (1), a delete of a message
 that is gone propagated (2), every 10057 taken for `deny_delete` (1), an unconfirmed delete passed (1), `find()` taking
-`filter_var()` alone (5), an empty payload decoded (2), no auto_setup in `all()` (1) or in `find()` (1), the listed
-warning unused (4), a consumer without filters walking nothing (2), a missing stream's 404 taken for no message (2),
-and an undecodable listed message not deleted before 8.1 (2).
+`filter_var()` alone (5), an empty payload decoded (2), no auto_setup in `all()` (1) or in `find()` (1), auto_setup after
+the consumer info read in `all()` (1) or in `find()` (1), the listed warning unused (4), a consumer without filters
+walking nothing (2), a missing stream's 404 taken for no message (2), an undecodable listed message not deleted before
+8.1 (2), a consumer info without an ack floor taken as a floor of 1 (1) or of -1 (1), and the id of an envelope with
+the listing's stamp read without `?->` (1).
 
 | Feature | Tests |
 |---------|-------|
 | **Listable, in stream order, the sequence as the id** | `testTheTransportIsListable`, `testAllListsTheStoredMessagesInStreamOrderWithTheirSequenceAsTheId` (ids `1` and `2`, a `ListedFromStreamStamp` each), `testAListedEnvelopeCarriesNoStampOfADelivery` (data provider: symfony mode, `retry_via: nak`, nats mode: no `ReceivedInNatsModeStamp`, no retry count from a delivery count) |
 | **The limit** | `testAllStopsAtTheLimitWithoutReadingFurther` (no read past the limit), `testAllWithALimitBelowOneListsNothingAndReadsNothing` (data provider: 0, -1) |
-| **The consumer's floor and live filters** | `testAllMergesTheWalksOfTwoFiltersInStreamOrder` (with `additional_subjects`, each envelope with its `NatsReceivedSubjectStamp`), `testAllWalksTheFiltersTheLiveConsumerHas` (a filter the configuration does not have), `testAllStartsAboveTheAckFloor` (the first read from floor + 1), `testAllSkipsTheSubjectsNoFilterTakes` (another transport's subject, a delayed message's), `testAllOfAnEmptyStreamListsNothing`, `testAllOfAConsumerWithoutFiltersWalksTheWholeStream` (`>`), `testAllLeavesOutAMessageWithAnEmptyPayload` (not counted towards the limit) |
+| **The consumer's floor and live filters** | `testAllMergesTheWalksOfTwoFiltersInStreamOrder` (with `additional_subjects`, each envelope with its `NatsReceivedSubjectStamp`), `testAllWalksTheFiltersTheLiveConsumerHas` (a filter the configuration does not have), `testAllStartsAboveTheAckFloor` (the first read from floor + 1), `testAllSkipsTheSubjectsNoFilterTakes` (another transport's subject, a delayed message's), `testAllOfAnEmptyStreamListsNothing`, `testAllOfAConsumerWithoutFiltersWalksTheWholeStream` (`>`), `testAllLeavesOutAMessageWithAnEmptyPayload` (not counted towards the limit), `testAConsumerInfoWithoutAnAckFloorIsTakenAsAFloorOfZero` (the walk from 1, `find('1')` reads it) |
 | **Lazy, so `messenger:failed:remove --all` reads on past each delete** | `testAllReadsOnPastAMessageTheCallerDeleted` |
-| **auto_setup** | `testAllRunsAutoSetupBeforeItReads`, `testFindRunsAutoSetupBeforeItReads` |
+| **auto_setup** | `testAllRunsAutoSetupBeforeItReads`, `testFindRunsAutoSetupBeforeItReads`, `testAutoSetupRunsBeforeTheConsumerInfoIsRead` (data provider: `all()`, `find()`: one setup counted at the consumer info read) |
 | **A message that cannot be decoded, as `get()` and Symfony's own transports handle it** | `testFromMessenger81AMessageThatCannotBeDecodedIsListedAsTheFailure` (nothing deleted), `testBeforeMessenger81AMessageThatCannotBeDecodedIsDeletedAndItsErrorThrown`, `testBeforeMessenger81ADeleteThatFailsLeavesTheDecodeErrorThrown`, `testBeforeMessenger81FindDeletesAMessageThatCannotBeDecoded`, `testAnErrorOfTheSerializerOtherThanADecodingFailurePropagates` (data provider: before 8.1 and from 8.1 on; nothing deleted) |
 | **Reads that fail** | `testAMissingConsumerSaysToSetTheTransportUp` (data provider: `all()` and `find()`, no consumer (10014) and no stream (10059): a `TransportException` saying to run `messenger:setup-transports`), `testAnotherFailureOfTheConsumerInfoPropagates`, `testARefusedReadNamesTheSubjectToGrant` (data provider: the consumer info and the stream read of `all()` and of `find()`: `$JS.API.CONSUMER.INFO.<stream>.<consumer>`, `$JS.API.STREAM.MSG.GET.<stream>`), `testAReadOfAStreamThatIsGonePropagates` (data provider: `all()`, `find()`: a 404 that is not "no message found") |
 | **`find()` by the sequence, and null for anything else** | `testFindReadsAMessageByItsSequence` (data provider: `'2'`, `2`), `testFindOfAnIdThatIsNoSequenceIsNull` (data provider: 14 ids, among them letters, `0`, `-1`, `007`, `+5`, `' 5'`, `"5\n"`, a number beyond an int, a float, null and a delivery token of `get()`: null without a request), `testFindOfAMessageAtOrBelowTheAckFloorIsNull` (data provider: below, at), `testFindOfAMessageAboveTheAckFloorReadsIt`, `testFindOfAMessageThatIsNoLongerStoredIsNull`, `testFindOfAMessageOnASubjectNoFilterTakesIsNull`, `testFindOfAConsumerWithoutFiltersTakesEverySubject`, `testFindOfAMessageWithAnEmptyPayloadIsNull`, `testFindAddsTheSubjectStampWithAdditionalSubjects` |
 | **`ack()` and `reject()` of a listed envelope delete it** | `testSettlingAListedEnvelopeDeletesItBySequenceOnly` (data provider: three modes by `ack()` and `reject()`: one delete request, nothing else), `testAnEnvelopeWhoseIdIsNotItsListedSequenceIsSettledAsADelivery` (the copy `send()` gave an id of its own), `testSettlingAListedEnvelopeOfAMessageThatIsGoneSucceeds` (10043), `testADeleteTheStreamDeniesNamesTheOption` (10057 "message delete not permitted": the whole message), `testAnotherFailureOfTheDeletePropagates` (data provider: 10057 with the store's error, 10059), `testARefusedDeleteNamesTheSubjectToGrant` (`$JS.API.STREAM.MSG.DELETE.<stream>`), `testADeleteTheServerDidNotConfirmIsAnError` (the message stays) |
-| **The retry of a listed envelope is published in every mode** | `testTheRetryOfAListedEnvelopeIsPublishedAndTheOriginalDeleted` (data provider: three modes by `ack()` and `reject()`: the copy on the subject the message was stored on, with its retry count and without the listing's stamp, then the delete), `testTheRetryOfAListedEnvelopeWarnsThatItLosesItsDelay` (data provider: three modes: one warning of its own wording for two retries), `testTheListedWarningLeavesTheDeliveryWarningToADelivery` |
+| **The retry of a listed envelope is published in every mode** | `testTheRetryOfAListedEnvelopeIsPublishedAndTheOriginalDeleted` (data provider: three modes by `ack()` and `reject()`: the copy on the subject the message was stored on, with its retry count and without the listing's stamp, then the delete), `testTheRetryOfAListedEnvelopeWarnsThatItLosesItsDelay` (data provider: three modes: one warning of its own wording for two retries), `testTheListedWarningLeavesTheDeliveryWarningToADelivery`, `testAnEnvelopeWithTheListedStampButNoIdIsNoListedOne` (no `TransportMessageIdStamp`: published, and warned of with a delivery's wording) |
 | **Symfony's `messenger:failed:retry`** | `testRetryingEveryFailedMessageHandlesEachOnceAndEnds` (without ids and `--force`: each handler once, the stream empty; with `ack()` of a listed envelope settling a delivery it never ended), `testRetryingAFailedMessageByIdThatFailsAgainKeepsItsCopy` (`retry_via: nak`, with Symfony's retry listener: the copy stored, the original gone) |
 
 ### Reconnect Mode (`tests/unit/ReconnectModeTest.php`)

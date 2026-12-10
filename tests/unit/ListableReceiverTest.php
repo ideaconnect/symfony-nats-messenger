@@ -125,8 +125,8 @@ final class ListableReceiverTest extends TestCase
     /** @var array<int, array{subject: string, payload: string}> The stored messages, by stream sequence. */
     private array $stored = [];
 
-    /** The consumer's ack floor: every message at or below it is acknowledged. */
-    private int $floor = 0;
+    /** The consumer's ack floor: every message at or below it is acknowledged; null: the consumer info has none. */
+    private ?int $floor = 0;
 
     /** @var list<string> The live consumer's filters; none takes the whole stream. */
     private array $filters = ['failed'];
@@ -135,6 +135,11 @@ final class ListableReceiverTest extends TestCase
     private array $requests = [];
 
     private int $reads = 0;
+
+    /** @var list<int|null> The setups of the transport {@see transport()} gave last, at each consumer info read. */
+    private array $setupsAtInfo = [];
+
+    private ?ListingNatsTransport $current = null;
 
     private SerializerInterface $serializer;
 
@@ -266,6 +271,22 @@ final class ListableReceiverTest extends TestCase
     }
 
     /**
+     * A consumer info without `ack_floor.stream_seq` is taken as a floor of 0: all() walks from sequence 1, and find()
+     * reads the first message.
+     */
+    public function testAConsumerInfoWithoutAnAckFloorIsTakenAsAFloorOfZero(): void
+    {
+        $this->floor = null;
+        $this->store(1, 'failed', 'first');
+        $this->store(2, 'failed', 'second');
+        $transport = $this->transport();
+
+        self::assertSame(['first', 'second'], array_map(self::nameOf(...), iterator_to_array($transport->all(), false)));
+        self::assertSame(['info', 'next failed 1', 'next failed 2', 'next failed 3'], $this->requests);
+        self::assertSame('first', self::nameOf($transport->find('1') ?? self::fail('Not found')));
+    }
+
+    /**
      * Another transport's messages on the same stream, and the delayed messages of scheduled_messages, are on subjects
      * the consumer's filters do not take.
      */
@@ -324,6 +345,32 @@ final class ListableReceiverTest extends TestCase
 
         self::assertSame(['first', 'second', 'third'], $removed);
         self::assertSame([], $this->stored);
+    }
+
+    /**
+     * auto_setup runs before the consumer info is read: on a transport whose consumer does not exist yet, the read
+     * would otherwise fail with "run messenger:setup-transports" instead of the setup creating it.
+     */
+    #[DataProvider('listings')]
+    public function testAutoSetupRunsBeforeTheConsumerInfoIsRead(string $listing): void
+    {
+        $this->store(1, 'failed', 'first');
+        $transport = $this->transport(['auto_setup' => true]);
+
+        if ($listing === 'all') {
+            iterator_to_array($transport->all(), false);
+        } else {
+            $transport->find('1');
+        }
+
+        self::assertSame([1], $this->setupsAtInfo);
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function listings(): iterable
+    {
+        yield 'all()' => ['all'];
+        yield 'find()' => ['find'];
     }
 
     public function testAllRunsAutoSetupBeforeItReads(): void
@@ -892,6 +939,23 @@ final class ListableReceiverTest extends TestCase
     }
 
     /**
+     * An envelope with a ListedFromStreamStamp but without any TransportMessageIdStamp is no listed envelope: its retry
+     * is published and warned of as a delivery's, without the listed wording.
+     */
+    public function testAnEnvelopeWithTheListedStampButNoIdIsNoListedOne(): void
+    {
+        $logger = new RecordingLogger();
+        $transport = $this->transport([], logger: $logger);
+
+        $transport->send(new Envelope(new \stdClass(), [new ReceivedStamp('failed'), new ListedFromStreamStamp(1), new DelayStamp(1000), new RedeliveryStamp(1)]));
+
+        self::assertSame(['publish failed'], $this->requests);
+        $warnings = $logger->messagesAt('warning');
+        self::assertCount(1, $warnings);
+        self::assertStringStartsWith('retry_via=copy on stream "failed-stream"', $warnings[0]);
+    }
+
+    /**
      * Symfony's `messenger:failed:retry --force` without ids, as it runs for a listable receiver: it lists one message,
      * handles it, and lists again until nothing is left. It ends, and each handler runs once. With ack() and reject() of
      * a listed envelope settling a delivery, it never ended (7409 to 9561 handler runs in 8 s, #217): the read cap of
@@ -955,6 +1019,7 @@ final class ListableReceiverTest extends TestCase
     {
         $transport = new ListingNatsTransport(self::DSN, $options, $this->serializer, $logger);
         $transport->setJetStreamContext($jetStream ?? $this->storedStream());
+        $this->current = $transport;
 
         return $transport;
     }
@@ -982,6 +1047,7 @@ final class ListableReceiverTest extends TestCase
 
         $jetStream->method('getConsumer')->willReturnCallback(function (string $stream, string $consumer) use ($consumerInfo, $refused): Future {
             $this->requests[] = 'info';
+            $this->setupsAtInfo[] = $this->current?->setups;
             $failure = $refused['getConsumer'] ?? $consumerInfo;
             if ($failure !== null) {
                 return Future::error($failure);
@@ -992,14 +1058,18 @@ final class ListableReceiverTest extends TestCase
                 $config['filter_subjects'] = $this->filters;
             }
 
-            return Future::complete(ConsumerInfo::fromArray([
+            $info = [
                 'stream_name' => $stream,
                 'name' => $consumer,
                 'config' => $config,
-                'ack_floor' => ['consumer_seq' => $this->floor, 'stream_seq' => $this->floor],
                 'num_pending' => count($this->stored),
                 'num_ack_pending' => 0,
-            ]));
+            ];
+            if ($this->floor !== null) {
+                $info['ack_floor'] = ['consumer_seq' => $this->floor, 'stream_seq' => $this->floor];
+            }
+
+            return Future::complete(ConsumerInfo::fromArray($info));
         });
 
         $jetStream->method('getNextMessageForSubject')->willReturnCallback(function (string $stream, string $subject, int $start) use ($refused): Future {
