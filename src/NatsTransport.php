@@ -26,6 +26,7 @@ use IDCT\NATS\JetStream\Enum\RetentionPolicy;
 use IDCT\NATS\JetStream\JetStreamContext;
 use IDCT\NATS\JetStream\Models\ConsumerInfo;
 use IDCT\NATS\JetStream\Models\JsMessageMetadata;
+use IDCT\NATS\JetStream\Models\StoredMessage;
 use IDCT\NATS\JetStream\Models\StreamInfo;
 use IDCT\NATS\JetStream\Schedule;
 use IDCT\NatsMessenger\Options\NatsTransportConfiguration;
@@ -34,6 +35,7 @@ use IDCT\NatsMessenger\Options\RetryHandler;
 use IDCT\NatsMessenger\Options\RetryVia;
 use IDCT\NatsMessenger\Serializer\IgbinarySerializer;
 use IDCT\NatsMessenger\Stamp\DeduplicationIdStamp;
+use IDCT\NatsMessenger\Stamp\ListedFromStreamStamp;
 use IDCT\NatsMessenger\Stamp\NatsReceivedSubjectStamp;
 use IDCT\NatsMessenger\Stamp\NatsSubjectStamp;
 use IDCT\NatsMessenger\Stamp\ReceivedInNatsModeStamp;
@@ -53,6 +55,7 @@ use Symfony\Component\Messenger\Stamp\RedeliveryStamp;
 use Symfony\Component\Messenger\Stamp\SentToFailureTransportStamp;
 use Symfony\Component\Messenger\Stamp\TransportMessageIdStamp;
 use Symfony\Component\Messenger\Transport\Receiver\KeepaliveReceiverInterface;
+use Symfony\Component\Messenger\Transport\Receiver\ListableReceiverInterface;
 use Symfony\Component\Messenger\Transport\Receiver\MessageCountAwareInterface;
 use Symfony\Component\Messenger\Transport\Serialization\PhpSerializer;
 use Symfony\Component\Messenger\Transport\CloseableTransportInterface;
@@ -73,10 +76,14 @@ use function Amp\delay;
  * Connection to NATS is established lazily on the first transport operation.
  * All JetStream interactions use explicit ACK policy with pull-based consumers.
  *
+ * The messages the consumer has still to handle can be listed and read by their stream sequence ({@see all()},
+ * {@see find()}), which Symfony's `messenger:show` and `messenger:failed:*` commands need; an envelope read so is
+ * settled by deleting it from the stream ({@see ListedFromStreamStamp}).
+ *
  * @see NatsTransportFactory     Creates instances of this transport from Symfony DSN configuration.
  * @see NatsTransportConfiguration  Holds the resolved, immutable runtime settings.
  */
-class NatsTransport implements TransportInterface, MessageCountAwareInterface, SetupableTransportInterface, KeepaliveReceiverInterface, CloseableTransportInterface
+class NatsTransport implements TransportInterface, MessageCountAwareInterface, SetupableTransportInterface, KeepaliveReceiverInterface, CloseableTransportInterface, ListableReceiverInterface
 {
     /** Conversion factor for stream max_age (seconds → nanoseconds as required by JetStream API). */
     private const SECONDS_TO_NANOSECONDS = 1_000_000_000;
@@ -145,6 +152,25 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
 
     /** The pause before each of those requests, in seconds. */
     private const CLUSTER_SETTLE_PAUSE = 0.1;
+
+    /**
+     * JetStream err_code of "no message found" (JSNoMessageFoundErr), with status 404: a stream read by sequence, or by
+     * subject from a sequence on, that found nothing ({@see find()}, {@see all()}).
+     */
+    private const JS_ERR_NO_MESSAGE_FOUND = 10037;
+
+    /**
+     * JetStream err_code of "sequence N not found" (JSSequenceNotFoundErrF), with status 400: a message delete of a
+     * sequence that is no longer stored, such as one deleted already ({@see deleteListedMessage()}).
+     */
+    private const JS_ERR_SEQUENCE_NOT_FOUND = 10043;
+
+    /**
+     * JetStream err_code of a message delete the stream refused (JSStreamMsgDeleteFailedF), with status 500: its
+     * description is "message delete not permitted" on a stream with deny_delete, and the store's error otherwise
+     * ({@see deleteListedMessage()}).
+     */
+    private const JS_ERR_MESSAGE_DELETE_FAILED = 10057;
 
     /**
      * When an operation last used the connection, in monotonic seconds; null while the transport has none.
@@ -377,6 +403,8 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * warning that Symfony's retry strategy is on ({@see warnThatSymfonysRetryStrategyIsOn()}). With retry_via=nak
      * the copy is left out the same way when a NAK can carry the retry, and the delay Symfony computed for it is
      * remembered with the delivery, for the NAK to carry; nothing is logged, since the strategy is on by intent.
+     * The retry of an envelope {@see all()} or {@see find()} read from the stream is published in every mode: no
+     * NAK can carry it, as the consumer did not deliver it.
      *
      * @throws RuntimeException     If serialization fails and the envelope carries an ErrorDetailsStamp.
      * @throws \Throwable           The original serializer exception when serialization fails and the
@@ -411,6 +439,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
 
         // Read before the copy gets its own id: with retry_via=nak a retry is published here for want of a token.
         $hadADeliveryToken = $envelope->last(TransportMessageIdStamp::class) !== null;
+        $wasListed = self::listedSequence($envelope) !== null;
         $uuid = (string) Uuid::v4();
         $envelope = $envelope->with(new TransportMessageIdStamp($uuid));
 
@@ -439,7 +468,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
 
         $delayMs = $envelope->last(DelayStamp::class)?->getDelay();
         if ($delayMs > 0 && !$this->configuration->isScheduledMessagesEnabled()) {
-            $this->warnIfARetryLosesItsDelay($envelope, $delayMs, $hadADeliveryToken);
+            $this->warnIfARetryLosesItsDelay($envelope, $delayMs, $hadADeliveryToken, $wasListed);
         }
 
         if ($delayMs > 0 && $this->configuration->isScheduledMessagesEnabled()) {
@@ -502,10 +531,35 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * Logged once per transport object, so once per worker, through the logger the transport was given. A failure
      * transport's copy carries no delay and an application's own delayed message no retry count, so neither is
      * concerned.
+     *
+     * The retry of an envelope read from the stream by {@see all()} or {@see find()}, as `messenger:failed:retry` reads
+     * it ($wasListed, {@see listedSequence()} before send() gave the copy its own id), has a wording of its own, logged
+     * once as well: no NAK can carry it in any mode, as the consumer did not deliver it, so neither raising max_deliver
+     * nor retry_via: nak helps.
      */
-    private function warnIfARetryLosesItsDelay(Envelope $envelope, int $delayMs, bool $hadADeliveryToken): void
+    private function warnIfARetryLosesItsDelay(Envelope $envelope, int $delayMs, bool $hadADeliveryToken, bool $wasListed): void
     {
-        if ($envelope->last(ReceivedStamp::class) === null || RedeliveryStamp::getRetryCountFromEnvelope($envelope) <= 0 || !$this->firstReportOf('retry-delay-dropped')) {
+        if ($envelope->last(ReceivedStamp::class) === null || RedeliveryStamp::getRetryCountFromEnvelope($envelope) <= 0) {
+            return;
+        }
+
+        if ($wasListed) {
+            if ($this->firstReportOf('listed-retry-delay-dropped')) {
+                $this->logger?->warning(sprintf(
+                    'Stream "%s", subject "%s": the retry of a message read from the stream by its sequence'
+                    . ' (messenger:failed:retry) was published as a copy at once, without its delay of %d ms. The consumer'
+                    . ' did not deliver that message, so no NAK can carry its retry, whatever retry_via says.'
+                    . ' scheduled_messages: true (NATS 2.12+, not on an interest stream) makes the copy wait.',
+                    $this->streamName,
+                    $this->topic,
+                    $delayMs,
+                ));
+            }
+
+            return;
+        }
+
+        if (!$this->firstReportOf('retry-delay-dropped')) {
             return;
         }
 
@@ -631,11 +685,14 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * published, as with retry_via=copy, so a retry Symfony decided on always happens.
      *
      * A copy for the failure transport carries a retry count of 0 and is still sent, as is anything that was
-     * not received in this process.
+     * not received in this process. So is the retry of an envelope {@see all()} or {@see find()} read from the stream
+     * ({@see listedSequence()}), whatever the mode: the consumer did not deliver it, so NATS cannot redeliver it, and
+     * its ack() or reject() deletes it from the stream. Left out, such a copy was lost with the original: with
+     * `messenger:failed:retry <id>` and a handler that failed again, retry_via=nak or nats mode left 0 messages stored.
      */
     private function isRetryNatsRedeliversItself(Envelope $envelope): bool
     {
-        if (!$this->isSymfonyRetry($envelope)) {
+        if (!$this->isSymfonyRetry($envelope) || self::listedSequence($envelope) !== null) {
             return false;
         }
 
@@ -1148,6 +1205,338 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     }
 
     /**
+     * Lists the messages the consumer has still to handle, oldest first, without consuming them: Symfony's
+     * `messenger:show` and `messenger:failed:show`, `messenger:failed:remove` and `messenger:failed:retry` read them so.
+     *
+     * One consumer info read gives the consumer's ack floor (`ack_floor.stream_seq`, below which every message is
+     * acknowledged) and its filters, the live ones, not this configuration's (a consumer without a filter takes the
+     * whole stream). Each filter is walked from the floor on with the leader's `$JS.API.STREAM.MSG.GET` (one request per
+     * message, on any stream, without `allow_direct`), and the walks are merged in stream order, up to $limit messages.
+     * Nothing about the consumer changes: no delivery, no count. The delayed messages of scheduled_messages wait on
+     * `{topic}.delayed.<uuid>`, which no filter of the transport takes, so they are not listed.
+     *
+     * Lazy: each message is read when the caller asks for it, so `messenger:failed:remove --all`, which deletes each one
+     * as it goes, reads on from the one it deleted, and a limit stops the reads.
+     *
+     * What is listed is what lies above the floor, which is more than Doctrine lists (only what nobody is handling): on a
+     * limits or interest stream a message acknowledged out of order above the floor is listed too, and so is one a worker
+     * is handling at that moment. Consumer info carries no per-message state, so nothing better is cheap.
+     *
+     * Each envelope carries its stream sequence as its id, in a TransportMessageIdStamp, and in a
+     * {@see ListedFromStreamStamp}, by which ack() and reject() delete it instead of settling a delivery; with
+     * additional_subjects also the {@see NatsReceivedSubjectStamp} of its subject. None of a delivery's: no
+     * ReceivedInNatsModeStamp, and no retry count from a delivery count. A message the serializer cannot decode is
+     * handled as get() and Symfony's own transports handle it ({@see listedEnvelope()}), and one with an empty payload,
+     * which get() TERMs, is not listed.
+     *
+     * @param int|null $limit The most messages to list; null for all of them, and below 1 for none
+     *
+     * @return iterable<Envelope>
+     *
+     * @throws TransportException When the consumer does not exist, or the user may not ask for its info or read the
+     *                            stream's messages (naming the subject to grant)
+     */
+    public function all(?int $limit = null): iterable
+    {
+        if ($limit !== null && $limit < 1) {
+            return;
+        }
+
+        $this->autoSetupIfEnabled();
+        [$floor, $filters] = $this->consumersFloorAndFilters();
+
+        // A walk for each filter, with the next message it takes; a walk that found none is done.
+        $walks = [];
+        foreach ($filters as $filter) {
+            $message = $this->nextStoredMessage($filter, $floor + 1);
+            if ($message !== null) {
+                $walks[] = ['filter' => $filter, 'message' => $message];
+            }
+        }
+
+        $listed = 0;
+        while ($walks !== []) {
+            usort($walks, static fn (array $one, array $other): int => $one['message']->sequence <=> $other['message']->sequence);
+            ['filter' => $filter, 'message' => $message] = $walks[0];
+
+            $envelope = $this->listedEnvelope($message->sequence, $message->subject, $message->payload, $message->rawHeaders);
+            if ($envelope !== null) {
+                yield $envelope;
+
+                if (++$listed === $limit) {
+                    return;
+                }
+            }
+
+            // Read once the caller asks for more, past the message just listed, which it may have deleted meanwhile.
+            $following = $this->nextStoredMessage($filter, $message->sequence + 1);
+            if ($following === null) {
+                array_shift($walks);
+            } else {
+                $walks[0]['message'] = $following;
+            }
+        }
+    }
+
+    /**
+     * Reads one message the consumer has still to handle by its id, the stream sequence {@see all()} gives, with the
+     * stamps all() gives it.
+     *
+     * The id is an int, or a string of decimal digits without a sign, spaces or a leading zero, as all() writes it.
+     * Anything else is no id of this transport's and gives null, which Symfony reports as "not found": among others the
+     * delivery token a TransportMessageIdStamp of get() holds, which no Symfony command passes here. Null as well when
+     * the message is at or below the consumer's ack floor (handled), is no longer stored, or is on a subject no filter
+     * of the consumer takes, such as another transport's on the same stream, and for an empty payload.
+     *
+     * @throws TransportException When the consumer does not exist, or the user may not ask for its info or read the
+     *                            stream's messages (naming the subject to grant)
+     */
+    public function find(mixed $id): ?Envelope
+    {
+        $sequence = self::streamSequenceOf($id);
+        if ($sequence === null) {
+            return null;
+        }
+
+        $this->autoSetupIfEnabled();
+        [$floor, $filters] = $this->consumersFloorAndFilters();
+        if ($sequence <= $floor) {
+            return null;
+        }
+
+        try {
+            $message = $this->awaitOnConnection(fn (): Future => $this->jetStream()->getStreamMessage($this->streamName, $sequence));
+        } catch (JetStreamException $exception) {
+            if (self::foundNoMessage($exception)) {
+                return null;
+            }
+
+            throw $exception;
+        } catch (PermissionViolationException $refused) {
+            throw $this->readingRefused($refused);
+        }
+
+        if (!self::matchedByOneOf($filters, $message->subject)) {
+            return null;
+        }
+
+        return $this->listedEnvelope($sequence, $message->subject, $message->payload, $message->rawHeaders);
+    }
+
+    /**
+     * The stream sequence an id of {@see find()} names: a positive int, or a string of decimal digits without a sign,
+     * spaces or a leading zero that fits an int. Null for anything else.
+     */
+    private static function streamSequenceOf(mixed $id): ?int
+    {
+        if (is_int($id)) {
+            return $id > 0 ? $id : null;
+        }
+
+        // filter_var() alone would take a sign and surrounding spaces.
+        if (!is_string($id) || preg_match('/\A[1-9][0-9]*\z/', $id) !== 1) {
+            return null;
+        }
+
+        $sequence = filter_var($id, FILTER_VALIDATE_INT);
+
+        return is_int($sequence) ? $sequence : null;
+    }
+
+    /**
+     * The consumer's ack floor, the stream sequence at and below which every message is acknowledged, and its filters
+     * (`>` for a consumer without one), from one consumer info read, for {@see all()} and {@see find()}.
+     *
+     * No client release up to 2.43.0 has a reader for the floor, so it is read from the raw info.
+     *
+     * @return array{int, non-empty-list<string>}
+     *
+     * @throws TransportException When the stream or the consumer does not exist, or the user may not ask for the
+     *                            consumer's info
+     */
+    private function consumersFloorAndFilters(): array
+    {
+        try {
+            $consumer = $this->awaitOnConnection(fn (): Future => $this->jetStream()->getConsumer($this->streamName, $this->configuration->consumer()));
+        } catch (PermissionViolationException $refused) {
+            throw $this->readingRefused($refused);
+        } catch (JetStreamException $missing) {
+            if ($missing->getCode() !== 404) {
+                throw $missing;
+            }
+
+            throw new TransportException(sprintf(
+                'Cannot read the messages of NATS stream "%s", consumer "%s": %s. Run messenger:setup-transports to create the stream and its consumer.',
+                $this->streamName,
+                $this->configuration->consumer(),
+                $missing->getMessage(),
+            ), previous: $missing);
+        }
+
+        $ackFloor = is_array($consumer->raw['ack_floor'] ?? null) ? $consumer->raw['ack_floor'] : [];
+        $filters = $consumer->filterSubjects();
+
+        return [TypeCoercion::intValue($ackFloor['stream_seq'] ?? 0), $filters === [] ? ['>'] : $filters];
+    }
+
+    /**
+     * The first message stored at or after $sequence on a subject $filter takes, or null when there is none.
+     *
+     * @throws TransportException When the user may not read the stream's messages
+     */
+    private function nextStoredMessage(string $filter, int $sequence): ?StoredMessage
+    {
+        try {
+            return $this->awaitOnConnection(fn (): Future => $this->jetStream()->getNextMessageForSubject($this->streamName, $filter, $sequence));
+        } catch (JetStreamException $exception) {
+            if (self::foundNoMessage($exception)) {
+                return null;
+            }
+
+            throw $exception;
+        } catch (PermissionViolationException $refused) {
+            throw $this->readingRefused($refused);
+        }
+    }
+
+    /**
+     * Whether a stream read found no message: 404 with err_code 10037. A 404 for a stream that does not exist (10059)
+     * is not that.
+     */
+    private static function foundNoMessage(JetStreamException $exception): bool
+    {
+        return $exception->getCode() === 404 && $exception->getErrCode() === self::JS_ERR_NO_MESSAGE_FOUND;
+    }
+
+    /**
+     * The TransportException for a consumer info or stream read the server refused for lack of permission, naming the
+     * subject to grant, as a refused pull does (#130).
+     */
+    private function readingRefused(PermissionViolationException $refused): TransportException
+    {
+        return new TransportException(sprintf(
+            'Cannot read the messages of NATS stream "%s", consumer "%s". Grant this user permission to publish to "%s".',
+            $this->streamName,
+            $this->configuration->consumer(),
+            $refused->getSubject(),
+        ), previous: $refused);
+    }
+
+    /**
+     * The envelope of a message read from the stream by {@see all()} or {@see find()}, or null for an empty payload,
+     * which can never decode into one (get() TERMs it).
+     *
+     * A message the serializer cannot decode (a MessageDecodingFailedException) is handled as get() and Symfony's own
+     * transports handle it: from Symfony Messenger 8.1 on it is listed as the decoding failure, whose `messenger:show`
+     * says "The message could not be decoded"; before 8.1 it is deleted from the stream and the decode error thrown, as
+     * Doctrine's all() and find() do on 7.4 ({@see deleteListedMessageAndThrow()}), so the next listing shows the rest.
+     * Any other exception of the serializer propagates.
+     */
+    private function listedEnvelope(int $sequence, string $subject, string $payload, ?string $rawHeaders): ?Envelope
+    {
+        if ($payload === '') {
+            return null;
+        }
+
+        $encoded = ['body' => $payload, 'headers' => self::stringNamedHeaders(NatsHeaders::fromWireBlock($rawHeaders))];
+        try {
+            $decoded = $this->serializer->decode($encoded);
+        } catch (MessageDecodingFailedException $e) {
+            if (!$this->messengerPassesOnDecodeFailures()) {
+                $this->deleteListedMessageAndThrow($sequence, $e);
+            }
+
+            $decoded = self::decodingFailure($encoded, $e);
+        }
+
+        $stamps = [new TransportMessageIdStamp((string) $sequence), new ListedFromStreamStamp($sequence)];
+        if ($this->configuration->additionalSubjects() !== []) {
+            $stamps[] = new NatsReceivedSubjectStamp($subject);
+        }
+
+        return $decoded->with(...$stamps);
+    }
+
+    /**
+     * Before Symfony Messenger 8.1: deletes a listed message that cannot be decoded, and throws the decode error. A
+     * delete that fails never replaces the decode error, the cause an operator needs.
+     */
+    private function deleteListedMessageAndThrow(int $sequence, MessageDecodingFailedException $failure): never
+    {
+        try {
+            $this->deleteListedMessage($sequence);
+        } catch (\Throwable) {
+            // The decode error below is the failure to report.
+        }
+
+        throw $failure;
+    }
+
+    /**
+     * The stream sequence of an envelope {@see all()} or {@see find()} read, which ack() and reject() delete and send()
+     * never takes for a delivery; null for any other envelope. It has to carry a {@see ListedFromStreamStamp}, and its
+     * last TransportMessageIdStamp has to hold the same sequence: a copy send() made of it has an id of its own.
+     */
+    private static function listedSequence(Envelope $envelope): ?int
+    {
+        $listed = $envelope->last(ListedFromStreamStamp::class);
+        if ($listed === null) {
+            return null;
+        }
+
+        $id = TypeCoercion::stringValue($envelope->last(TransportMessageIdStamp::class)?->getId());
+
+        return $id === (string) $listed->sequence ? $listed->sequence : null;
+    }
+
+    /**
+     * Deletes a message {@see all()} or {@see find()} read from the stream, by its sequence (`$JS.API.STREAM.MSG.DELETE`):
+     * the ack() and reject() of a listed envelope, in every mode and whatever retry_via says.
+     *
+     * The consumer goes on without it: a message it holds ack-pending leaves its count, and the late ACK of that delivery
+     * still succeeds; one it has not delivered yet is never delivered (measured on nats-server 2.10.29 and 2.14.10, on
+     * limits and work-queue streams). A message that is no longer stored (err_code 10043), deleted by another process
+     * or handled on a work-queue stream, counts as deleted, as Doctrine's delete of a row that is gone. A stream with
+     * deny_delete (the stream_deny_delete option) refuses every delete; that, a refusal for lack of permission and a
+     * delete the server did not confirm are TransportExceptions, and the message stays.
+     *
+     * @throws TransportException If the stream refuses the delete
+     */
+    private function deleteListedMessage(int $sequence): void
+    {
+        try {
+            $deleted = $this->awaitOnConnection(fn (): Future => $this->jetStream()->deleteMessage($this->streamName, $sequence));
+        } catch (JetStreamException $refused) {
+            if ($refused->getErrCode() === self::JS_ERR_SEQUENCE_NOT_FOUND) {
+                return;
+            }
+
+            if ($refused->getErrCode() !== self::JS_ERR_MESSAGE_DELETE_FAILED || !str_contains($refused->getMessage(), 'not permitted')) {
+                throw $refused;
+            }
+
+            throw new TransportException(sprintf(
+                'Cannot delete message %d from NATS stream "%s": the stream refuses message deletes (stream_deny_delete,'
+                . ' which NATS cannot turn off on an existing stream). The message stays in the stream; a failure'
+                . ' transport whose messages are removed or retried by id needs a stream without it.',
+                $sequence,
+                $this->streamName,
+            ), previous: $refused);
+        } catch (PermissionViolationException $refused) {
+            throw new TransportException(sprintf(
+                'Cannot delete message %d from NATS stream "%s". Grant this user permission to publish to "%s".',
+                $sequence,
+                $this->streamName,
+                $refused->getSubject(),
+            ), previous: $refused);
+        }
+
+        if (!$deleted) {
+            throw new TransportException(sprintf('NATS did not confirm the delete of message %d from stream "%s".', $sequence, $this->streamName));
+        }
+    }
+
+    /**
      * Sends a NAK to request redelivery in JetStream.
      *
      * When a positive nak_delay is configured, the NAK carries that delay so JetStream waits before
@@ -1224,11 +1613,23 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * NATS redelivers it: Symfony Messenger 7.4.22, 8.1.10 and later acknowledge a message they sent for retry
      * (#90). With retry_via=nak the NAK carries Symfony's delay ({@see nakForRetry()}).
      *
+     * An envelope {@see all()} or {@see find()} read from the stream is no delivery: it is deleted from the stream by
+     * its sequence ({@see deleteListedMessage()}), in every mode. That is how `messenger:failed:retry` and a
+     * redispatch drop a failed message they handled or sent on.
+     *
      * @throws LogicException If the envelope lacks a TransportMessageIdStamp
+     * @throws TransportException If the stream refuses to delete a listed message
      */
     public function ack(Envelope $envelope): void
     {
         $id = TypeCoercion::stringValue($this->findReceivedStamp($envelope)->getId());
+
+        $listed = self::listedSequence($envelope);
+        if ($listed !== null) {
+            $this->deleteListedMessage($listed);
+
+            return;
+        }
 
         $retry = $this->natsRedeliversTheRetryOf($envelope, $id);
         if ($retry !== null) {
@@ -1263,11 +1664,24 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * Symfony Messenger up to 7.4.21 and 8.1.9 rejects, is NAKed, with Symfony's delay under retry_via=nak
      * ({@see nakForRetry()}).
      *
+     * An envelope {@see all()} or {@see find()} read from the stream is deleted from the stream by its sequence instead
+     * ({@see deleteListedMessage()}), in every mode: that is how `messenger:failed:remove` removes a failed message,
+     * and how `messenger:failed:retry` drops one whose handler failed again.
+     *
      * @throws LogicException If the envelope lacks a TransportMessageIdStamp
+     * @throws TransportException If the stream refuses to delete a listed message
      */
     public function reject(Envelope $envelope): void
     {
         $id = TypeCoercion::stringValue($this->findReceivedStamp($envelope)->getId());
+
+        $listed = self::listedSequence($envelope);
+        if ($listed !== null) {
+            $this->deleteListedMessage($listed);
+
+            return;
+        }
+
         // The delivery whose retry copy send() left out, which Symfony Messenger up to 7.4.21 / 8.1.9 rejects.
         $retry = $this->natsRedeliversTheRetryOf($envelope, $id);
         $this->checkTheConnectionBeforeSettlingAFailure();
