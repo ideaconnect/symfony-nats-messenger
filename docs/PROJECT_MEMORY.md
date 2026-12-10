@@ -146,7 +146,9 @@ apply only with the option on.
   recovered or replaced, or its server in lame duck mode) is an empty batch and checks the connection next time;
   `NoAnswer`, on a connection that stays, is asked once more (#201: a cluster drops a question that arrives while the
   consumer's leader changes); the consumer (`ConsumerFound`), from either question, is an empty batch without
-  provisioning; `NoAnswer` twice keeps the handling above too (a user allowed to pull but not to ask for consumer info
+  provisioning until such pulls in a row have lasted three times `request_timeout`, when `get()` throws a
+  `TransportException` naming the pull subject nothing serves (#216: an account import without `CONSUMER.MSG.NEXT`
+  idled for ever); `NoAnswer` twice keeps the handling above too (a user allowed to pull but not to ask for consumer info
   must not poll a missing consumer forever) and checks the connection next time. The client's own unanswered-pull
   deadline is also a JetStream 408, distinguished by the prefix `No messages received within
   timeout`. It triggers a check next time. A server-answered empty pull counts as connection use.
@@ -986,3 +988,24 @@ These are posted recommendations; the tests and proposed issue-summary edits are
 - Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
   git did not move its entries into `[5.18.0]` without a conflict marker. Their README bullets go into a new "Upgrading
   from 5.18.0" section, and their lines that say "up to 5.17.0" about a behaviour they change say 5.18.0.
+- **5.18.1, a patch release,** ships #216 (PR #223): pulls in a row whose 503 is followed by a question that finds the
+  consumer (`ConsumerFound`) are one run, counted from its first pull in monotonic seconds; any pull of a `get()` that
+  ends another way ends the run, and the pull after provisioning again counts toward it. Its first pull logs one
+  warning; a pull that finds the run three times the client's `request_timeout` old or older throws a
+  `TransportException` naming the context's `CONSUMER.MSG.NEXT` subject, with the 503 as its previous exception. The
+  run is kept after the throw. A patch: no option, and the client floor stays `^2.39.1`. A new test server,
+  `nats-import` (port 4234), runs the Behat scenario. The changelog cut is on the branch of #223, and the tag is on its
+  merge commit.
+- Its checks, on PR #223's CI (run 48486935567, head d004316; the cut adds only docs): PHPStan clean; 2086 tests on
+  PHP 8.5 with client 2.44.0 and Symfony Messenger 8.2.0, also stopped at random moments, and 2085, 9 of them skipped,
+  on PHP 8.2 with the lowest releases (client 2.39.1, Messenger 7.4.0); coverage 99.85 % (2097/2100); Infection killed
+  2520 of 2550 mutants: the 29 survivors of `main`'s push run of be93e44, and one on a line #223 adds, `<=` for `<` in
+  the bound check, which no test can tell apart, since the run's length is real time plus the test's offset and does
+  not land on the bound exactly (`docs/TESTS.md` still lists 29); Behat 178 of 178 on both PHP jobs and 168 of 168 on
+  nats-server 2.10.29; 35 of 35 examples on each job. The PHP 8.5 job finished in 39 minutes.
+- Measured at the review on release binaries with the PR's `src/` (d004316, client 2.44.0), the issue's two accounts
+  (`TARGET` imports INFO, STREAM.INFO and CONSUMER.INFO under `JS.origin.API`, not CONSUMER.MSG.NEXT) with
+  `request_timeout: 1`: on nats-server 2.10.29, 2.11.17, 2.12.15, 2.14.10 and 2.15.3 one warning at the first pull,
+  six empty `get()`s half a second apart, and the seventh, at 3.03 s, threw the `TransportException` naming
+  `JS.origin.API.CONSUMER.MSG.NEXT.<stream>.worker`, the 503 as its previous exception; with the pull subject imported
+  as well, 2.10.29 and 2.15.3 delivered all three messages.

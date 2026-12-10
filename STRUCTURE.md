@@ -92,13 +92,15 @@ tests/
 │   │                                           # stream_limits, nkey, jwt, token, pull_permission, ack_sync,
 │   │                                           # auto_setup, deduplicate, idle_connection, keepalive, large_messages,
 │   │                                           # leaf_node, max_deliver, reconnect, stream_placement, subjects, type_coercion,
-│   │                                           # stream_metadata, inbox_prefix, failed_messages
+│   │                                           # stream_metadata, inbox_prefix, failed_messages, account_import
 │   ├── tests/Behat/NatsSetupContext.php        # all step definitions
 │   └── src/, config/, bin/, public/            # a minimal Symfony app exercising the transport end-to-end
 └── nats/                                       # Docker Compose + NATS configs + test TLS certificate generator
                                                 # (nats-cluster*.conf: the three-server cluster "east" for the examples;
                                                 # nats-jwt.conf: the server in operator mode; nats-token.conf: the server
                                                 # with a token; auth/: the generator of the NKey and JWT credentials)
+                                                # nats-import.conf: two accounts, the second importing the first's
+                                                # JetStream API without the pull subject (#216)
                                                 # consumer-info-proxy.php: drops consumer info requests (#127)
 
 examples/                                       # Runnable scripts, one per behaviour (composer examples)

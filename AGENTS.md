@@ -76,6 +76,7 @@ tests/
 │   │   ├── nats_jwt.feature                    # Logins with a JWT and its seed on a server in operator mode
 │   │   ├── nats_token.feature                  # Logins with a token
 │   │   ├── nats_pull_permission.feature        # A worker whose user may not pull stops with the permission it needs
+│   │   ├── nats_account_import.feature         # A worker whose account imports the JetStream API without the pull subject stops
 │   │   ├── nats_inbox_prefix.feature           # A user limited to its own inbox prefix works with inbox_prefix
 │   │   ├── nats_failed_messages.feature        # messenger:failed:show/retry/remove and messenger:show by stream sequence
 │   │   └── nats_leaf_node.feature              # A transport on a leaf node with the hub's JetStream domain
@@ -85,6 +86,7 @@ tests/
     ├── nats.conf / nats-tls.conf / nats-mtls.conf
     ├── nats-jwt.conf / nats-token.conf         # operator mode and token logins
     ├── nats-hub.conf / nats-leaf.conf          # a hub with JetStream under the domain "hub", and its leaf node
+    ├── nats-import.conf                        # two accounts, one importing the other's JetStream API without the pull subject
     ├── auth/                                   # generate.sh for the test NKey and JWT credentials (generated, not committed)
     └── certs/                                  # generate.sh for the test TLS certificates (generated, not committed)
 ```
@@ -176,7 +178,9 @@ composer nats:stop               # Stop NATS
   the transport asks the client why
   (`pullMetAServerGoingAwayOrALeaderChange()`, the client's `diagnoseNoResponders()`, `^2.29`, #106): a 404 or another
   JetStream error keeps the 503's reading as a missing consumer; the consumer (`ConsumerFound`) and `ServerGoingAway` (no
-  answer, with the connection closed, being recovered or replaced, or in lame duck mode) are an empty batch; `NoAnswer`
+  answer, with the connection closed, being recovered or replaced, or in lame duck mode) are an empty batch, the consumer
+  only until such pulls in a row have lasted three times `request_timeout`, when `get()` throws a `TransportException`
+  naming the pull subject nothing serves (an account import without `CONSUMER.MSG.NEXT`, #216); `NoAnswer`
   is asked once more, as a question that arrives during a leader change goes unanswered, and twice keeps the 503's
   reading. The server refuses the question of a user who may not ask for consumer info at once,
   and the client watches the connection until `request_timeout` all the same; client 2.30.1 (#131) keeps to that with
