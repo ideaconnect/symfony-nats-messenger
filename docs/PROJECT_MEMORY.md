@@ -1009,3 +1009,23 @@ These are posted recommendations; the tests and proposed issue-summary edits are
   six empty `get()`s half a second apart, and the seventh, at 3.03 s, threw the `TransportException` naming
   `JS.origin.API.CONSUMER.MSG.NEXT.<stream>.worker`, the 503 as its previous exception; with the pull subject imported
   as well, 2.10.29 and 2.15.3 delivered all three messages.
+- **5.18.2, a patch release,** ships #218 (PR #225): with `scheduled_messages` and a `stream_max_age` of N seconds,
+  `send()` passes a positive delay through `delayTheStreamKeeps()` right after it reads the `DelayStamp`. A delay
+  above N - 1 seconds is refused with a `TransportException` before anything is published for an application's own
+  message, and cut to N - 1 seconds for Symfony's retry copy (`isSymfonyRetry()`), with one warning per transport
+  object (`retry-delay-cut-to-max-age`); with N = 1 the copy goes out at once. The comparison takes the delay itself,
+  with no clock. A patch, as 5.11.1 and 5.18.1 were: a silent loss becomes an exception, no option is added, and the
+  client floor stays `^2.39.1`. The changelog cut is on the branch of #225, and the tag is on its merge commit.
+- Its checks, on PR #225's CI (run 48518568194, head bd9432d; the cut adds only docs): PHPStan clean; 2101 tests on
+  PHP 8.5 with client 2.44.2 and Symfony Messenger 8.2.0, also stopped at random moments, and 2100, 9 of them skipped,
+  on PHP 8.2 with the lowest releases (client 2.39.1, Messenger 7.4.0); coverage 99.85 % (2131/2134); Infection killed
+  2557 of 2587 mutants: the 30 survivors of `main`'s push run of 33e8239, none on a line #225 adds; Behat 181 of 181
+  on both PHP jobs and 168 of 168 on nats-server 2.10.29; 35 of 35 examples on each job. The PHP 8.5 job finished in
+  43 minutes.
+- Measured at the review, unit suite only (no NATS server): the head's 2101 tests and `main`'s 2086 on one install
+  (client 2.44.2, Messenger 8.2.0); the 15 new tests on `main`'s `src/`, 8 red and 7 green, as the pull request
+  says; and both messages naming the topic instead of the resolved target subject pass all 2101 tests, as no test
+  sends a delayed message to a subject other than the topic.
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.18.2]` without a conflict marker. Their README bullets go into a new "Upgrading
+  from 5.18.2" section, and their lines that say "up to 5.18.1" about a behaviour they change say 5.18.2.
