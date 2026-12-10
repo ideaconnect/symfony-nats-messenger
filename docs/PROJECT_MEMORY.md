@@ -41,8 +41,8 @@ point for future sessions, not a replacement for source or current issue status.
 | Client `AGENTS.md`, `README.md`, `TESTS.md`, `CHANGELOG.md` | Upstream workflow, APIs, coverage and changes |
 
 Prefer source and manifests when documentation disagrees. For example, this transport now also
-implements `KeepaliveReceiverInterface` and `CloseableTransportInterface`, and includes a
-`Stamp/` directory and `StreamCompression` enum beyond the abbreviated AGENTS structure.
+implements `KeepaliveReceiverInterface`, `CloseableTransportInterface` and `ListableReceiverInterface` (#217), and
+includes a `Stamp/` directory and `StreamCompression` enum beyond the abbreviated AGENTS structure.
 
 ## Architecture and ownership boundary
 
@@ -960,3 +960,29 @@ These are posted recommendations; the tests and proposed issue-summary edits are
 - Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
   git did not move its entries into `[5.17.0]` without a conflict marker. Their README bullets go into a new "Upgrading
   from 5.17.0" section, and their lines that say "up to 5.16.0" about a behaviour they change say 5.17.0.
+
+## Dated snapshot: 2026-12-10
+
+- **5.18.0, a minor release,** ships #217 (PR #220): the transport implements Symfony Messenger's
+  `ListableReceiverInterface`. `all()` reads the consumer info once (the ack floor and the live filters), walks each
+  filter from floor + 1 with the leader's `STREAM.MSG.GET` and merges the walks in stream order, lazily, up to the
+  limit; `find()` reads one message by its stream sequence. A listed envelope carries the new `ListedFromStreamStamp`:
+  its `ack()` and `reject()` delete it by sequence in every mode, and Symfony's retry of it is always published as a
+  copy. A minor: a new interface and a new public stamp, no option, and the client floor stays `^2.39.1`. The
+  changelog cut is on the branch of #220, and the tag is on its merge commit.
+- Its checks, on PR #220's CI (run 48456910160, head a099bde; the cut adds only docs): PHPStan clean; 2076 tests on
+  PHP 8.5 with client 2.43.0 and Symfony Messenger 8.2.0, also stopped at random moments, and 2075, 9 of them skipped,
+  on PHP 8.2 with the lowest releases (client 2.39.1, Messenger 7.4.0); coverage 99.85 % (2067/2070); Infection killed
+  2485 of 2514 mutants, the same 29 survivors as `main`'s push run of fd02acd (none on a line #220 adds); Behat 177 of
+  177 on both PHP jobs and 167 of 167 on nats-server 2.10.29; 35 of 35 examples on each job. The PHP 8.5 job finished
+  in 42 minutes.
+- Symfony's own commands, Worker and listeners through `CommandTester`, measured at the review on release binaries with
+  the PR's `src/` (unchanged from 2bd9fd7 to a099bde): nats-server 2.10.29 and 2.15.3 with Messenger 8.2.0, 2.14.10
+  with Messenger 7.4.0 and client 2.39.1. `messenger:failed:show`, show by id and `messenger:show` list by sequence;
+  retry by id and remove delete; the retry without ids ends, each handler run once; the `copy`, `nak` and nats-mode
+  retry of a listed message leaves 1 message stored; `stream_deny_delete: true` fails the delete with the
+  `TransportException` that names the option. `all(50)` took 0.01 s, `all()` over 1000 messages 0.17 s. Not run: a
+  cluster, permission refusals on a real server, Messenger 8.0 and 8.1.
+- Open pull requests with entries under `[Unreleased]`, which this cut emptied: when each next merges `main`, check that
+  git did not move its entries into `[5.18.0]` without a conflict marker. Their README bullets go into a new "Upgrading
+  from 5.18.0" section, and their lines that say "up to 5.17.0" about a behaviour they change say 5.18.0.

@@ -71,6 +71,8 @@ class NatsSetupContext implements Context
     private ?Process $natsProcess = null;
     private ?Process $setupProcess = null;
     private ?Process $consumerProcess = null;
+    /** The console command a step of the listing scenarios ran last (#217), with its output. */
+    private ?Process $listingCommand = null;
     /** @var Process[] */
     private array $consumerProcesses = [];
     /** @var list<array{'exit code': int|null, 'error output': string}> How each consumer the last When step ran ended. */
@@ -4040,6 +4042,7 @@ class NatsSetupContext implements Context
         $this->messagesSent = 0;
         $this->messagesConsumed = 0;
         $this->consumerProcess = null;
+        $this->listingCommand = null;
         $this->useTls = false;
         $this->useMtls = false;
         $this->useStaleServer = false;
@@ -5699,6 +5702,249 @@ class NatsSetupContext implements Context
                 }
                 usleep(500000);
             }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------------------------------
+    // Listing (#217): Symfony's messenger:failed:* commands and messenger:show on a NATS transport, which reads its
+    // messages by their stream sequence (ListableReceiverInterface).
+    // -----------------------------------------------------------------------------------------------------------------
+
+    /**
+     * The transports of "I have a messenger transport with failure transport configured", with retry_via: nak on the
+     * failure transport, which retries a message that fails there with Symfony's default strategy (3 retries). A message
+     * `messenger:failed:retry` reads by its id is no delivery, so no NAK can carry its retry: the transport has to publish
+     * the copy before the original is deleted.
+     */
+    #[Given('I have a messenger transport with failure transport configured, whose failure transport retries with retry_via nak')]
+    public function iHaveAMessengerTransportWithAFailureTransportThatRetriesWithNak(): void
+    {
+        $configContent = sprintf(
+            "framework:\n    messenger:\n        failure_transport: failed_transport\n        transports:\n            test_transport:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900'\n                serializer: 'messenger.transport.native_php_serializer'\n                retry_strategy:\n                    max_retries: 1\n                    delay: 100\n                    multiplier: 1\n            failed_transport:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900&retry_via=nak'\n                serializer: 'messenger.transport.native_php_serializer'\n        routing:\n            'App\\Async\\FailingMessage': test_transport\n",
+            $this->testStreamName,
+            $this->testSubject,
+            $this->failedStreamName,
+            $this->failedSubject,
+        );
+
+        file_put_contents(__DIR__ . '/../../config/packages/test_messenger.yaml', $configContent);
+        $this->resetSymfonyCache();
+    }
+
+    #[When('I list the failed messages')]
+    public function iListTheFailedMessages(): void
+    {
+        $this->runListingCommand(['messenger:failed:show', '--no-interaction']);
+    }
+
+    /**
+     * The table `messenger:failed:show` printed: a row for each expected id, holding a FailingMessage and its error, and
+     * no other row.
+     */
+    #[Then('the failed messages listed should be:')]
+    public function theFailedMessagesListedShouldBe(TableNode $expected): void
+    {
+        $output = $this->outputOfTheListingCommand();
+        $rows = $expected->getHash();
+        $listed = preg_match_all('/^\s*\d+\s+App\\\\Async\\\\FailingMessage\s/m', $output);
+        if ($listed !== count($rows)) {
+            throw new \RuntimeException(sprintf("Expected %d failed message(s) listed, found %d.\nOutput: %s", count($rows), $listed, $output));
+        }
+
+        foreach ($rows as $row) {
+            $pattern = sprintf('/^\s*%s\s+App\\\\Async\\\\FailingMessage\s.*%s\s*$/m', preg_quote($row['id'], '/'), preg_quote($row['error'], '/'));
+            if (preg_match($pattern, $output) !== 1) {
+                throw new \RuntimeException(sprintf("Expected the failed message %s listed with the error \"%s\".\nOutput: %s", $row['id'], $row['error'], $output));
+            }
+        }
+    }
+
+    #[When('I show the failed message :id')]
+    public function iShowTheFailedMessage(string $id): void
+    {
+        $this->runListingCommand(['messenger:failed:show', $id, '--no-interaction']);
+    }
+
+    #[Then('the failed message shown should have failed with :class saying :error')]
+    public function theFailedMessageShownShouldHaveFailedWith(string $class, string $error): void
+    {
+        $output = $this->outputOfTheListingCommand();
+        foreach (['App\\Async\\FailingMessage', $class, $error] as $expected) {
+            if (!str_contains($output, $expected)) {
+                throw new \RuntimeException(sprintf("Expected the failed message shown with \"%s\".\nOutput: %s", $expected, $output));
+            }
+        }
+    }
+
+    /**
+     * As a fix deployed before the failed messages are retried: the handler of FailingMessage succeeds for this message
+     * from now on.
+     */
+    #[When('the failing message :id is fixed')]
+    public function theFailingMessageIsFixed(int $id): void
+    {
+        if (!is_dir($this->retryStateDir)) {
+            mkdir($this->retryStateDir, 0755, true);
+        }
+        touch(sprintf('%s/message_%d.fixed', $this->retryStateDir, $id));
+    }
+
+    #[When('I retry the failed message :id')]
+    public function iRetryTheFailedMessage(string $id): void
+    {
+        $this->runListingCommand(['messenger:failed:retry', $id, '--force', '--no-interaction']);
+        $this->assertTheListingCommandSucceeded();
+    }
+
+    /**
+     * `messenger:failed:retry --force` without ids, which runs only in an interactive session: for a listable receiver
+     * Symfony lists one message, handles it, and lists again until nothing is left. The process's time limit bounds a run
+     * that never ends, as one did while ack() and reject() took a listed message for a delivery (#217).
+     */
+    #[When('I retry every failed message')]
+    public function iRetryEveryFailedMessage(): void
+    {
+        $this->runListingCommand(['messenger:failed:retry', '--force']);
+        $this->assertTheListingCommandSucceeded();
+    }
+
+    #[When('I remove the failed message :id')]
+    public function iRemoveTheFailedMessage(string $id): void
+    {
+        $this->runListingCommand(['messenger:failed:remove', $id, '--force', '--no-interaction']);
+        $this->assertTheListingCommandSucceeded();
+    }
+
+    #[Then('the failing message :id should have been handled on attempt :attempt')]
+    public function theFailingMessageShouldHaveBeenHandledOnAttempt(int $id, int $attempt): void
+    {
+        $successFile = sprintf('%s/failing_message_%d.txt', $this->testFilesDir, $id);
+        $content = file_exists($successFile) ? (string) file_get_contents($successFile) : '';
+        if (!str_contains($content, 'Attempt: ' . $attempt . "\n")) {
+            throw new \RuntimeException(sprintf(
+                "Expected the failing message %d handled on attempt %d, the marker says: %s\nCommand output: %s",
+                $id,
+                $attempt,
+                $content === '' ? '(no marker)' : $content,
+                $this->listingCommand?->getOutput() ?? 'N/A',
+            ));
+        }
+    }
+
+    #[When('I show the pending messages of the transport')]
+    public function iShowThePendingMessagesOfTheTransport(): void
+    {
+        $this->runListingCommand(['messenger:show', 'test_transport', '--no-interaction']);
+    }
+
+    #[When('I show the pending message :id of the transport')]
+    public function iShowThePendingMessageOfTheTransport(string $id): void
+    {
+        $this->runListingCommand(['messenger:show', 'test_transport', $id, '--no-interaction', '-vv']);
+    }
+
+    /**
+     * `messenger:show` came with Symfony Messenger 8.2. On an earlier release the command does not exist, which is what
+     * the step checks there.
+     *
+     * @param string $ids The stream sequences, such as "1, 2, 3"
+     */
+    #[Then('the pending messages shown should be the test messages :ids from Symfony Messenger 8.2 on')]
+    public function thePendingMessagesShownShouldBeTheTestMessages(string $ids): void
+    {
+        if (!$this->messengerHasTheShowCommand()) {
+            $this->assertTheShowCommandIsMissing();
+
+            return;
+        }
+
+        $output = $this->outputOfTheListingCommand();
+        $expected = array_map('trim', explode(',', $ids));
+        preg_match_all('/^\s*(\d+)\s+App\\\\Async\\\\TestMessage\s*$/m', $output, $matches);
+        if ($matches[1] !== $expected) {
+            throw new \RuntimeException(sprintf("Expected the pending messages %s listed, found [%s].\nOutput: %s", $ids, implode(', ', $matches[1]), $output));
+        }
+    }
+
+    #[Then('the pending message shown should be :content from Symfony Messenger 8.2 on')]
+    public function thePendingMessageShownShouldBe(string $content): void
+    {
+        if (!$this->messengerHasTheShowCommand()) {
+            $this->assertTheShowCommandIsMissing();
+
+            return;
+        }
+
+        $output = $this->outputOfTheListingCommand();
+        if (!str_contains($output, 'App\\Async\\TestMessage') || !str_contains($output, $content)) {
+            throw new \RuntimeException(sprintf("Expected the message \"%s\" shown.\nOutput: %s", $content, $output));
+        }
+    }
+
+    /**
+     * Listing changes nothing about the consumer: no delivery, and every message still pending.
+     */
+    #[Then('the transport\'s consumer should still have :count messages pending, none delivered')]
+    public function theTransportsConsumerShouldStillHaveMessagesPendingNoneDelivered(int $count): void
+    {
+        $client = $this->createNatsClient();
+        try {
+            $info = $client->jetStream()->getConsumer($this->testStreamName, 'client')->await();
+        } finally {
+            $client->disconnect()->await();
+        }
+
+        $delivered = is_array($info->raw['delivered'] ?? null) ? $info->raw['delivered'] : [];
+        $state = [
+            'pending' => $info->raw['num_pending'] ?? null,
+            'ack pending' => $info->raw['num_ack_pending'] ?? null,
+            'delivered up to' => $delivered['stream_seq'] ?? null,
+        ];
+        $expected = ['pending' => $count, 'ack pending' => 0, 'delivered up to' => 0];
+        if ($state !== $expected) {
+            throw new \RuntimeException('Expected the consumer untouched by the listing, got ' . json_encode($state));
+        }
+    }
+
+    /**
+     * @param list<string> $arguments
+     */
+    private function runListingCommand(array $arguments): void
+    {
+        $this->listingCommand = new Process(['php', 'bin/console', ...$arguments, '--env=test'], __DIR__ . '/../..');
+        $this->listingCommand->setTimeout(60);
+        $this->listingCommand->run();
+    }
+
+    private function outputOfTheListingCommand(): string
+    {
+        $this->assertTheListingCommandSucceeded();
+
+        return $this->listingCommand?->getOutput() ?? '';
+    }
+
+    private function assertTheListingCommandSucceeded(): void
+    {
+        if ($this->listingCommand === null || !$this->listingCommand->isSuccessful()) {
+            throw new \RuntimeException(sprintf(
+                "The console command failed. Exit code: %s.\nOutput: %s\nError output: %s",
+                var_export($this->listingCommand?->getExitCode(), true),
+                $this->listingCommand?->getOutput() ?? 'N/A',
+                $this->listingCommand?->getErrorOutput() ?? 'N/A',
+            ));
+        }
+    }
+
+    private function messengerHasTheShowCommand(): bool
+    {
+        return class_exists(\Symfony\Component\Messenger\Command\ShowMessagesCommand::class);
+    }
+
+    private function assertTheShowCommandIsMissing(): void
+    {
+        $output = ($this->listingCommand?->getOutput() ?? '') . ($this->listingCommand?->getErrorOutput() ?? '');
+        if ($this->listingCommand === null || $this->listingCommand->isSuccessful() || !str_contains($output, '"messenger:show" is not defined')) {
+            throw new \RuntimeException("Expected no messenger:show command before Symfony Messenger 8.2.\nOutput: " . $output);
         }
     }
 }

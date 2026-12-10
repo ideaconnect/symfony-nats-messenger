@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.18.0] - 2026-12-10
+
+A **minor** release with one feature: the transport implements Symfony Messenger's `ListableReceiverInterface` (#217).
+`messenger:failed:show`, `messenger:failed:retry <id>` and `messenger:failed:remove` now work on a NATS failure
+transport, where Symfony refused them, and `messenger:show` (Symfony Messenger 8.2) on any NATS transport. The id of a
+message is its stream sequence. A message these commands retry, remove or redispatch is deleted from the stream, and
+`messenger:failed:retry` without ids now goes through every waiting message and ends. The process that runs the
+commands needs publish permission to three subjects of the JetStream API (README, "Upgrading from 5.17.0"). No option
+is added, and the client floor stays `^2.39.1`.
+
+### Added
+
+- **The transport implements Symfony Messenger's `ListableReceiverInterface` (#217).** `messenger:failed:show`,
+  `messenger:failed:retry <id>` and `messenger:failed:remove` work on a NATS failure transport, where they were
+  refused, and `messenger:show` (Symfony Messenger 8.2) on any NATS transport, with 8.2's `FailedMessageRepository` and
+  the filters `--class-filter`, `--failed-after` and `--failed-before`. The id of a message is its stream sequence.
+  `all()` lists the messages the consumer has still to handle: those above its ack floor, on its live filters, read
+  with the leader's `$JS.API.STREAM.MSG.GET` (one request per message) and merged in stream order, without touching the
+  consumer. `find()` reads one by its sequence, and gives null for an id that is no stream sequence, a message at or
+  below the ack floor, one no longer stored, and one on a subject no filter takes. A listed envelope carries the new
+  `ListedFromStreamStamp`: its `ack()` and `reject()` delete it from the stream by sequence, in every mode, since it was
+  read, not delivered, and Symfony's retry of it is always published as a copy, also with `retry_via: nak` and in nats
+  mode, where leaving the copy out would lose the message once the original is deleted (measured: 0 messages stored).
+  Before this, `messenger:failed:retry` without ids took one message per run and waited for the next; it now goes
+  through all of them and ends. A stream with `stream_deny_delete: true` refuses the delete, which fails with a
+  `TransportException` naming the option. The commands need publish permission to
+  `$JS.API.CONSUMER.INFO.<stream>.<consumer>`, `$JS.API.STREAM.MSG.GET.<stream>` and
+  `$JS.API.STREAM.MSG.DELETE.<stream>` (README, "Inspecting, Retrying and Removing Messages" and "Upgrading from
+  5.17.0"). Tests: `ListableReceiverTest`, the Behat feature `nats_failed_messages.feature`, the example
+  `failed-messages.php`.
+
 ## [5.17.0] - 2026-12-04
 
 A **minor** release with one fix that changes when `setup()` refuses `additional_subjects` and which filters it

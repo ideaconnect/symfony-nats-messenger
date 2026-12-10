@@ -7,7 +7,8 @@ for Claude Code. For architecture see [STRUCTURE.md](STRUCTURE.md); for human on
 ## What this is
 
 A Symfony Messenger **transport** for NATS JetStream. It implements `TransportInterface`,
-`MessageCountAwareInterface`, and `SetupableTransportInterface`, bridging Symfony's message bus to
+`MessageCountAwareInterface`, `SetupableTransportInterface`, `KeepaliveReceiverInterface`,
+`CloseableTransportInterface` and `ListableReceiverInterface`, bridging Symfony's message bus to
 NATS via the async `idct/php-nats-jetstream-client` (`^2.39.1`, amphp-based). It ships
 `IDCTNatsMessengerBundle` (auto-enabled by Flex), which registers the transport factory
 and the igbinary serializer so projects need no manual wiring.

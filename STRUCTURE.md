@@ -14,8 +14,9 @@ Symfony Messenger  ──dispatch──▶  NatsTransportFactory ──▶ NatsT
 ```
 
 - **Symfony side:** the library implements `TransportInterface`, `MessageCountAwareInterface`,
-  and `SetupableTransportInterface`, so it plugs into `messenger:consume`, `messenger:setup-transports`,
-  and the failure/retry machinery like any first-party transport.
+  `SetupableTransportInterface` and `ListableReceiverInterface`, so it plugs into `messenger:consume`,
+  `messenger:setup-transports`, `messenger:show`, the `messenger:failed:*` commands and the failure/retry machinery
+  like any first-party transport.
 - **NATS side:** every operation goes through the async `idct/php-nats-jetstream-client` (`^2.39.1`,
   amphp-based). Calls return `Amp\Future`; the transport resolves them synchronously with `->await()`
   because Symfony Messenger's transport contract is blocking.
@@ -38,6 +39,7 @@ src/
 │   └── TransportOption.php                     # Enum of every recognized option key
 ├── Stamp/
 │   ├── DeduplicationIdStamp.php                # The id JetStream deduplicates a message by (Nats-Msg-Id)
+│   ├── ListedFromStreamStamp.php               # The stream sequence all()/find() read a message at; ack/reject delete it (not sent)
 │   ├── NatsSubjectStamp.php                    # Publish one message to a chosen subject instead of the default
 │   ├── NatsReceivedSubjectStamp.php            # The subject get() received a message on; retries go back to it
 │   ├── ReceivedInNatsModeStamp.php             # Marks a delivery received in nats mode, with its token (not sent)
@@ -71,6 +73,7 @@ tests/
 │   ├── UnansweredPullTest.php                  # a pull the server never answered calls for a connection check
 │   ├── GracefulStopPullTest.php                # a pull's 503 from a server going away or a change of the consumer's leader is an empty batch (#106, #201)
 │   ├── ReconnectModeTest.php                   # reconnect: true, the real client over a connection that fails like a real one
+│   ├── ListableReceiverTest.php                # all()/find() by stream sequence, a listed envelope deleted on ack/reject, its retry published (#217)
 │   ├── RunTestsWithPausesTest.php              # composer test:unit:paused really stops the tests and keeps PHPUnit's exit code
 │   ├── LoginCombinationsTest.php               # every combination of credentials: refused when built, or through the real client
 │   ├── TestNkeysTest.php                       # the keys tests/Support/TestNkeys.php builds when the tests run
@@ -89,7 +92,7 @@ tests/
 │   │                                           # stream_limits, nkey, jwt, token, pull_permission, ack_sync,
 │   │                                           # auto_setup, deduplicate, idle_connection, keepalive, large_messages,
 │   │                                           # leaf_node, max_deliver, reconnect, stream_placement, subjects, type_coercion,
-│   │                                           # stream_metadata, inbox_prefix
+│   │                                           # stream_metadata, inbox_prefix, failed_messages
 │   ├── tests/Behat/NatsSetupContext.php        # all step definitions
 │   └── src/, config/, bin/, public/            # a minimal Symfony app exercising the transport end-to-end
 └── nats/                                       # Docker Compose + NATS configs + test TLS certificate generator
@@ -154,12 +157,14 @@ The heart of the bridge. Responsibilities map almost 1:1 to `TransportInterface`
 
 | Method | What it does |
 |--------|--------------|
-| `send()` | Stamps a UUIDv4 `TransportMessageIdStamp`, serializes the envelope, publishes to the subject through `JetStreamContext::publish()`, which waits for the publish acknowledgement and throws `JetStreamException` on an error or an invalid acknowledgement. A `DelayStamp` (when `scheduled_messages` is on) is published to `{topic}.delayed.{uuid}` with `Nats-Schedule` headers. A `DeduplicationIdStamp` (added with `deduplicate`) is sent as `Nats-Msg-Id`. With `retry_handler=nats`, and with `retry_via=nak` when a NAK can carry the retry, the copy Symfony's retry sends is not published. With `scheduled_messages`, a delayed send first refuses a server before NATS 2.12. The subject is the topic, a `NatsSubjectStamp`'s subject when the consumer reads it, or for Symfony's retry the subject the message arrived on. |
+| `send()` | Stamps a UUIDv4 `TransportMessageIdStamp`, serializes the envelope, publishes to the subject through `JetStreamContext::publish()`, which waits for the publish acknowledgement and throws `JetStreamException` on an error or an invalid acknowledgement. A `DelayStamp` (when `scheduled_messages` is on) is published to `{topic}.delayed.{uuid}` with `Nats-Schedule` headers. A `DeduplicationIdStamp` (added with `deduplicate`) is sent as `Nats-Msg-Id`. With `retry_handler=nats`, and with `retry_via=nak` when a NAK can carry the retry, the copy Symfony's retry sends is not published; the retry of a listed envelope always is, since no NAK can carry it. With `scheduled_messages`, a delayed send first refuses a server before NATS 2.12. The subject is the topic, a `NatsSubjectStamp`'s subject when the consumer reads it, or for Symfony's retry the subject the message arrived on. |
 | `get()` | Pulls a batch via `fetchBatch(stream, consumer, batching, timeoutMs)`. A pull that found no messages (408, or 404) is an empty result. A missing consumer reports 503: `auto_setup` re-provisions it once, otherwise the error propagates. A pull refused at the connection's subscription limit (the client's `SubscriptionLimitException`) fails with Symfony's `TransportException` naming the stream, the consumer and the limit, since the transport needs two subscriptions per connection (#76). Decodes each message and yields an `Envelope` carrying the JetStream reply token as its `TransportMessageIdStamp`, with `additional_subjects` the subject it arrived on as a `NatsReceivedSubjectStamp`, and in nats mode a `ReceivedInNatsModeStamp` with the same token, by which `AddUnrecoverableFailureStampListener` tells the deliveries whose failure nats mode reads (#125). |
-| `ack()` | Sends JetStream ACK for the message's reply token. A delivery whose retry copy `send()` left out is NAKed instead, with Symfony's delay under `retry_via=nak`. |
-| `reject()` | Delegates to `handleFailedDelivery()` → TERM (Symfony retry) or NAK (NATS retry). A delivery whose retry copy `send()` left out is NAKed, as in `ack()`. |
+| `ack()` | Sends JetStream ACK for the message's reply token; a listed envelope (`ListedFromStreamStamp`, read by `all()` or `find()`) is deleted from the stream by its sequence instead. A delivery whose retry copy `send()` left out is NAKed instead, with Symfony's delay under `retry_via=nak`. |
+| `reject()` | Deletes a listed envelope by its sequence, as `ack()` does; otherwise delegates to `handleFailedDelivery()` → TERM (Symfony retry) or NAK (NATS retry). A delivery whose retry copy `send()` left out is NAKed, as in `ack()`. |
 | `getMessageCount()` | Tries consumer info (`num_ack_pending` / `num_pending`), falls back to stream `state.messages`, then 0. |
 | `setup()` | Creates the stream with configured retention/storage/replicas; if it already exists, reads the live config, merges subjects, and updates. The stream's subjects are the topic, any `additional_subjects` and, with `scheduled_messages`, `{topic}.delayed.>`. Then creates a durable **pull** consumer with explicit ACK / deliver-all and asserts it matches expectations. The consumer filters on the topic plus any `additional_subjects`; an existing consumer keeps the filters it has and gets the configured ones added. That union goes out as `filter_subjects` whenever it has more than one entry (a renamed topic too), as `filter_subject` otherwise; a JetStream before NATS 2.10 always gets `filter_subject` with the topic alone. Which JetStream holds the stream is read from the stream it returns, the create's reply or the stream as it exists before the update (`jetStreamPredatesFilterSubjects()`: `compression` in the config from 2.10 on), never from the connected server, which on a leaf node is not the hub; with `additional_subjects` such a JetStream is refused there, before the update and before the consumer (#212). With `scheduled_messages` it first refuses a server before NATS 2.12, which would ignore the stream's setting. |
+| `all()` | `ListableReceiverInterface` (#217): one consumer info read gives the ack floor and the live filters; each filter is walked from floor + 1 with the leader's `STREAM.MSG.GET` (`getNextMessageForSubject()`, one request per message), the walks merged in stream order, lazily, up to the limit. The id is the stream sequence, in a `TransportMessageIdStamp` and a `ListedFromStreamStamp`. Nothing about the consumer changes. |
+| `find()` | Reads one message by its stream sequence (`getStreamMessage()`); null for an id that is no sequence, at or below the ack floor, no longer stored, or on a subject no filter takes. |
 
 Cross-cutting behavior:
 - **Lazy connection.** No socket is opened in the constructor. `jetStream()` calls `connectIfNeeded()`,
