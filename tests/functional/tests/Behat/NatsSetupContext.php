@@ -44,8 +44,9 @@ use IDCT\NatsMessenger\Serializer\IgbinarySerializer;
  * Infrastructure:
  * - Docker Compose manages the NATS containers: plain (4222), TLS (4223), mTLS (4224), a server that drops
  *   idle clients (4225), one in operator mode (4229), one with a token (4230), and a leaf node without JetStream
- *   (4231) with its hub, whose JetStream runs under the domain "hub" (4232), and a second leaf node of that hub on a
- *   release older than message schedules (4233).
+ *   (4231) with its hub, whose JetStream runs under the domain "hub" (4232), a second leaf node of that hub on a
+ *   release older than message schedules (4233), and one with two accounts, the second of which imports the first
+ *   one's JetStream API without the pull subject (4234).
  * - Connection helpers (`createNatsClient`, `createNatsTlsClient`, `createNatsMtlsClient`, and so on)
  *   route to the correct server based on the `$useTls`/`$useMtls`/... flags.
  *
@@ -64,6 +65,12 @@ class NatsSetupContext implements Context
 
     /** The token of the server in tests/nats/nats-token.conf, for the tests only. */
     private const TEST_TOKEN = 'test-only-token';
+
+    /** The users of the two accounts of tests/nats/nats-import.conf, for the tests only (#216). */
+    private const IMPORT_ORIGIN_USER = 'origin';
+    private const IMPORT_ORIGIN_PASSWORD = 'origin-test-only';
+    private const IMPORT_TARGET_USER = 'target';
+    private const IMPORT_TARGET_PASSWORD = 'target-test-only';
 
     /** The functional app's signer that asks the scenario's signing service, by the id nonce_signer names it with. */
     private const SIGNING_SERVICE_SIGNER = 'App\Auth\SigningServiceNonceSigner';
@@ -91,6 +98,8 @@ class NatsSetupContext implements Context
     private bool $useTokenServer = false;
     /** Whether the scenario's transport is on the leaf node, whose streams live on the hub, where the checks look. */
     private bool $useLeafNode = false;
+    /** Whether the scenario runs on the server with two accounts (4234), whose streams live in ORIGIN, where the checks look. */
+    private bool $useImportServer = false;
     private ?Process $idleSendProcess = null;
     /** @var list<string> The variables of the commands' environment this scenario set. */
     private array $commandEnvironment = [];
@@ -2405,6 +2414,74 @@ class NatsSetupContext implements Context
     }
 
     /**
+     * The server with two accounts (tests/nats/nats-import.conf, port 4234, #216): ORIGIN holds the streams, and TARGET
+     * imports the account info, stream info and consumer info under JS.origin.API, but not the pull subject. Waits until
+     * a client in ORIGIN reaches its JetStream.
+     */
+    #[Given('the NATS server whose second account imports the first one\'s JetStream API without the pull subject is running')]
+    public function theNatsServerWhoseSecondAccountImportsTheJetStreamApiWithoutThePullSubjectIsRunning(): void
+    {
+        $this->shouldNatsBeRunning = true;
+        $this->useImportServer = true;
+
+        $this->startNatsServer();
+        $this->waitForTestServer('nats-import', 4234, $this->createNatsImportOriginClient(...));
+    }
+
+    /** The test transport on the consumer $consumerName in the account ORIGIN, which holds the stream and sets it up. */
+    #[Given('I have a messenger transport configured with consumer name :consumerName in the account that holds the stream')]
+    public function iHaveAMessengerTransportInTheAccountThatHoldsTheStream(string $consumerName): void
+    {
+        $this->writeTransportThatLogsInWith(4234, [
+            'username' => self::IMPORT_ORIGIN_USER,
+            'password' => self::IMPORT_ORIGIN_PASSWORD,
+            'consumer' => $consumerName,
+        ]);
+    }
+
+    /**
+     * The test transport on the consumer $consumerName in the account TARGET, which reaches ORIGIN's JetStream under
+     * JS.origin.API without the pull subject. auto_setup is off, as the stream and the consumer were set up in ORIGIN,
+     * and request_timeout is 1 s, so that its worker stops about 3 s after its first pull.
+     */
+    #[Given('I have a messenger transport configured with consumer name :consumerName in the account that imports the JetStream API without the pull subject')]
+    public function iHaveAMessengerTransportInTheAccountThatImportsTheJetStreamApiWithoutThePullSubject(string $consumerName): void
+    {
+        $this->writeTransportThatLogsInWith(4234, [
+            'username' => self::IMPORT_TARGET_USER,
+            'password' => self::IMPORT_TARGET_PASSWORD,
+            'consumer' => $consumerName,
+            'jetstream_api_prefix' => 'JS.origin.API',
+            'auto_setup' => 'false',
+            'request_timeout' => '1',
+        ]);
+    }
+
+    /**
+     * A worker whose every pull meets no responders while its question finds the consumer stops with the error naming
+     * the pull subject nothing serves, and a nonzero exit code, once that has lasted three times request_timeout
+     * (#216). It used to read each such pull as an empty one and poll for ever. The step waits for the worker's own
+     * exit: the command has no time limit, and the process's timeout of 30 s, ten times what the worker takes, fails a
+     * worker that never stops.
+     */
+    #[Then('a messenger consumer should fail naming the pull subject nothing serves :subject')]
+    public function aMessengerConsumerShouldFailNamingThePullSubjectNothingServes(string $subject): void
+    {
+        $process = new Process(
+            ['php', 'bin/console', 'messenger:consume', 'test_transport', '--limit=1', '--sleep=0.1', '--env=test'],
+            __DIR__ . '/../..'
+        );
+        $process->setTimeout(30);
+        $process->run();
+
+        $this->assertCommandFailedSaying($process, sprintf('Cannot pull from NATS stream "%s", consumer "worker": for', $this->testStreamName));
+        $this->assertCommandFailedSaying($process, sprintf(
+            'so nothing serves "%s". Check the account\'s import or export of that subject, or a subject mapping.',
+            $subject,
+        ));
+    }
+
+    /**
      * The test transport as the user "own_inbox" of tests/nats/nats.conf, who may subscribe only under its own inbox
      * prefix, "own_inbox.>", and publish anywhere (#195), with inbox_prefix set to that prefix in the options: every
      * inbox of the transport's client, the request inbox and the pull's, is then under it.
@@ -4049,6 +4126,7 @@ class NatsSetupContext implements Context
         $this->useJwtServer = false;
         $this->useTokenServer = false;
         $this->useLeafNode = false;
+        $this->useImportServer = false;
         $this->idleSendProcess = null;
         $this->testStreamName = 'stream';
         $this->testSubject = 'test.messages';
@@ -4364,6 +4442,20 @@ class NatsSetupContext implements Context
         return $client;
     }
 
+    /** A client in the account ORIGIN of tests/nats/nats-import.conf, which holds the streams, as its own JetStream. */
+    private function createNatsImportOriginClient(): NatsClient
+    {
+        $client = new NatsClient(new NatsOptions(
+            servers: ['nats://127.0.0.1:4234'],
+            connectTimeoutMs: 5000,
+            username: self::IMPORT_ORIGIN_USER,
+            password: self::IMPORT_ORIGIN_PASSWORD,
+        ));
+        $client->connect()->await();
+
+        return $client;
+    }
+
     /**
      * Waits until a test server of its own answers JetStream requests, under $domain when one is given. On a stack started
      * before that server was added, port 4222 is up, so startNatsServer() returned at once, and this port is closed:
@@ -4472,6 +4564,9 @@ class NatsSetupContext implements Context
         }
         if ($this->useLeafNode) {
             return $this->createNatsHubClient();
+        }
+        if ($this->useImportServer) {
+            return $this->createNatsImportOriginClient();
         }
         if ($this->useMtls) {
             return $this->createNatsMtlsClient();
