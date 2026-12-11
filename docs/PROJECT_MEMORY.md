@@ -239,7 +239,9 @@ apply only with the option on.
   own bookkeeping once it stops, so none of them is ACKed, NAKed, TERMed or kept alive, on any release.
 - **Deduplication:** `deduplicate` adds a sendable `DeduplicationIdStamp` before encoding.
   An application-supplied stamp works with the option off too. Wire ID is
-  `<id>:<subject>:<retry count>`, plus `:failed:<original receiver>` for a failure copy. The subject is
+  `<id>:<subject>:<retry count>`, plus `:failed:<original receiver>` for a failure copy, and last
+  `:copy-of:<stream>:<sequence>` from a `CopiedFromStreamStamp`, which `all()`/`find()` add only next to a
+  `DeduplicationIdStamp` (#230: the copies of a skip and a redispatch reused stored ids and were lost). The subject is
   the resolved publish subject (topic, `NatsSubjectStamp`, or the received subject on a retry; the
   schedule target for a delayed message, never `{topic}.delayed.{uuid}`). JetStream deduplicates per
   stream; subject and original receiver prevent legitimate copies being dropped.

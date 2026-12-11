@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **With a deduplication id, the skip of `messenger:failed:retry` and a redispatch no longer lose the message (#230).**
+  With `deduplicate: true` on the transport a message failed on or on its failure transport, or a
+  `DeduplicationIdStamp` of the application's, the copy that the skip sends back to the failure transport, and the one
+  a redispatch (`messenger:failed:retry --redispatch`, `FailedMessageRepository::redispatch()` of Symfony Messenger
+  8.2) sends to the message's own transport, had the `Nats-Msg-Id` of the failure copy or of the first send, which the
+  stream still held within its duplicate window. JetStream acknowledged the copy as a duplicate and stored nothing,
+  `send()` returned, and the command deleted the original by its stream sequence (#220), ending with exit code 0.
+  Measured on nats-server 2.14.10 and 2.10.29 with Messenger 8.2.1 in the triage; the skip loses it on every Messenger
+  release the transport supports, the redispatch exists from 8.2 on. An envelope that `all()` or `find()` reads now
+  gets a new sendable `CopiedFromStreamStamp` (the stream and the sequence) when it carries a `DeduplicationIdStamp`,
+  and `natsMessageId()` appends the last one as `:copy-of:<stream>:<sequence>`, after the failure marker. A redispatch
+  keeps it, so the retries and the failure copy of a redispatched message that fails again differ from those of its
+  first round. The ids of first sends, of Symfony's retries and of failure copies of messages never read so do not
+  change, and a copy made a second time of the same stored message is still dropped as before, with `send()`
+  returning: no exception on a duplicate PubAck, which would fail the resends #53 and #95 are for. A worker of 5.18.2
+  or earlier cannot decode such a copy with Symfony's `PhpSerializer`: upgrade the workers first (README, "Upgrading
+  from 5.18.2"). The `ListableReceiverTest` double now deduplicates as JetStream does, and Behat scenarios in
+  `nats_failed_messages.feature` and a step of `examples/failed-messages.php` run the skip and the redispatch on a
+  real server.
+
 ### Testing & CI
 
 - **The oldest-NATS leg no longer meets a test cluster whose JetStream meta group formed with only two of its

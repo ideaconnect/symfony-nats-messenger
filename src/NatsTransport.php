@@ -1548,6 +1548,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * says "The message could not be decoded"; before 8.1 it is deleted from the stream and the decode error thrown, as
      * Doctrine's all() and find() do on 7.4 ({@see deleteListedMessageAndThrow()}), so the next listing shows the rest.
      * Any other exception of the serializer propagates.
+     *
+     * An envelope with a DeduplicationIdStamp also gets a {@see CopiedFromStreamStamp} naming this stream and the
+     * sequence, in place of any an earlier listing left, so that the copy a skip or a redispatch sends of it gets a
+     * Nats-Msg-Id of its own ({@see natsMessageId()}, #230).
      */
     private function listedEnvelope(int $sequence, string $subject, string $payload, ?string $rawHeaders): ?Envelope
     {
