@@ -416,6 +416,13 @@ After a server rejoins a cluster and answers JetStream requests, creating a stre
 moment with `no suitable peers for placement, peer offline`, while the meta leader's `/jsz` shows every peer online and
 current, so `waitForClusterServer()` tries a real placement. That was not seen on 2.15.
 
+A step or example that needs a server down stops only that server (`docker compose stop <service>`, as
+`stopNatsServer()` does for `nats`), never the whole stack: `docker compose down` and `up -d` recreate the cluster's
+containers, whose JetStream store lives inside them, so the cluster bootstraps a new meta group in the middle of the run,
+and on 2.10.29 such a group can stay at two of the three servers, after which every stream with three replicas fails with
+`no suitable peers for placement` (#222). `scripts/wait-for-test-cluster.php` checks the group where the stack is started
+(`composer nats:start`, and `startNatsServer()` in the Behat context).
+
 Read in the server's source (v2.10.29), not reproduced: while a stream has no leader, a member of its group answers its
 info, with no `leader` field and every peer, a stopped one too, as a replica sorted by name. A probe of 5 creates and 5
 stops on 2.10.29 never got such an answer (#183). Take a leader from that field only (`streamLeader()`,

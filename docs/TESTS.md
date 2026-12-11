@@ -819,6 +819,9 @@ until a stream with three replicas can be created through each server (`requireT
 `waitForClusterServer()` for a server started again), as a server that just rejoined can still refuse one on NATS 2.10
 after it answers JetStream requests. That first wait takes up to 20 s for the three servers together; when it gives up,
 the example fails with each server that did not create the stream, its address and the error of its last try.
+Since #222, `composer nats:start` already waits for the cluster's meta group to form with all three servers
+(`scripts/wait-for-test-cluster.php`), so the examples normally meet a complete group; that guard only covers starting
+the cluster, not a later restart within an example.
 
 Every wait of an example (`waitUntil()`) gives up by the deadline the runner sets for it, 10 s before the runner's 60 s
 limit (`EXAMPLE_DEADLINE`), and prints its message at once, before the cleanup it runs through. The first cluster example
