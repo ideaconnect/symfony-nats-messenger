@@ -507,6 +507,32 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
 
 > **Tested by:** `testAnApplicationsDelayedMessageTheStreamWouldNotKeepIsRefused`, `testRetriesTheStreamWouldNotKeepAreCutToTheLongestDelayThatFitsWithOneWarning` (`NatsTransportTest`), the Behat scenarios `A delayed message longer than the stream keeps it is refused, and nothing is stored` (`nats_delayed.feature`) and `With scheduled_messages a retry copy longer than stream_max_age waits stream_max_age less a second` (`nats_retry_copy.feature`), the example `delayed-messages.php`.
 
+### Upgrading from 5.18.2
+
+- **The copy of a skipped or redispatched message that carries a deduplication id gets a `Nats-Msg-Id` of its own**
+  (#230). With `deduplicate: true` on the transport a message failed on or on its failure transport, or with a
+  `DeduplicationIdStamp` of the application's, the skip of `messenger:failed:retry` and a redispatch
+  (`messenger:failed:retry --redispatch`, `FailedMessageRepository::redispatch()` of Symfony Messenger 8.2) lost the
+  message within the stream's duplicate window (2 minutes unless `stream_duplicate_window` says otherwise): the copy
+  had the id of the failure copy it replaces or of the message's first send, JetStream acknowledged it as a duplicate
+  and stored nothing, and the command deleted the original and ended with exit code 0. Now:
+  - An envelope that `all()` or `find()` reads from a stream gets a new, sendable stamp,
+    `IDCT\NatsMessenger\Stamp\CopiedFromStreamStamp` (the stream and the sequence), when it carries a
+    `DeduplicationIdStamp`, and no new stamp otherwise. The stamp travels with the copy, whose `Nats-Msg-Id` ends with
+    `:copy-of:<stream>:<sequence>`, and with the retries and the failure copy of a redispatched message. The ids of a
+    first send, of Symfony's retries and of the failure copy of a message never read so stay as they were.
+  - Upgrade the workers before you skip or redispatch such a message. A worker on 5.18.2 or earlier has no class for
+    the stamp: with Symfony's `PhpSerializer` (`messenger.transport.native_php_serializer`) it cannot decode a copy
+    that carries it, and handles it as a message that cannot be decoded; with the transport's default
+    `IgbinarySerializer` the stamp decodes as an incomplete object and the message is handled. Check a serializer of
+    your own the same way.
+  - Nothing changes in the configuration.
+
+  See [Duplicate Protection](#duplicate-protection) and
+  [Inspecting, Retrying and Removing Messages](#inspecting-retrying-and-removing-messages).
+
+> **Tested by:** `testSendNamesTheStreamMessageACopyWasReadFromLastInItsMessageId` (`NatsTransportTest`), `testAListedEnvelopeNamesTheMessageItWasReadFromOnlyWhenItCarriesADeduplicationId`, `testASkippedMessageWithADeduplicationIdStaysInTheFailureTransport`, `testARedispatchedMessageWithADeduplicationIdIsStoredOnItsTransport`, `testARedispatchedMessageThatFailsAgainGetsARetryAndAFailureCopyOfItsOwn`, `testASkipWhoseCopyIsStoredAlreadyDeletesTheOriginalAndKeepsOneCopy`, `testARedispatchWhoseCopyIsStoredAlreadyDeletesTheOriginalAndKeepsOneCopy` (`ListableReceiverTest`), `testTheSerializersKeepIt`, `testARedispatchKeepsIt` (`CopiedFromStreamStampTest`), the Behat scenarios `With deduplicate a failed message skipped by messenger:failed:retry stays in the failure transport` and `With deduplicate a failed message redispatched by messenger:failed:retry is stored on its transport` (`nats_failed_messages.feature`), the example `failed-messages.php`.
+
 ### Logging
 
 The NATS client reports what it does with the connection through a PSR-3 logger: the connection's lifecycle
@@ -813,7 +839,7 @@ the test server and print `OK` when what they show held:
 | `retry-via-nak-across-a-restart.php` | a NAK retry that waits while the server restarts is still redelivered, once |
 | `retry-via-copy-or-nak.php` | the same failure under `retry_via: copy` and `nak`: a second consumer on the subject, `max_ack_pending: 1`, and a 0.3 s retry |
 | `retry-via-copy.php` | `retry_via: copy`, the default: a message that keeps failing is retried through copies that run at once, then TERMed with one failure copy; one given up on without a failure transport stays on a limits stream and leaves a work-queue or interest one; an unrecoverable failure runs once; a recoverable one is retried past `max_retries`; a message that cannot be decoded |
-| `failed-messages.php` | Symfony's `messenger:failed:show`, `messenger:failed:retry` and `messenger:failed:remove` on a NATS failure transport with `retry_via: nak`: the messages are listed by their stream sequence without consuming them, a retried or removed one is deleted, the retry of one that fails again is kept as a copy, and a retry without ids ends; `messenger:show` on Symfony Messenger 8.2 |
+| `failed-messages.php` | Symfony's `messenger:failed:show`, `messenger:failed:retry` and `messenger:failed:remove` on a NATS failure transport with `retry_via: nak`: the messages are listed by their stream sequence without consuming them, a retried or removed one is deleted, the retry of one that fails again is kept as a copy, and a retry without ids ends; `messenger:show` on Symfony Messenger 8.2; with `deduplicate: true` on the transport the messages failed on, a skipped message stays and, on 8.2, a redispatched one is stored on its transport |
 | `nats-retry-backoff.php` | `retry_handler: nats` with a `backoff`: it spaces out the NAKs that carry `nak_delay` and the deliveries nobody settled, and not a plain NAK |
 | `delayed-messages.php` | `scheduled_messages`: a delayed message arrives when its time has come, on NATS 2.12 and later; an older server is refused, at `setup()` and at the send, and so is an interest stream nothing has interest in the delayed subjects of |
 | `request-timeout.php` | `request_timeout`, and sending again, with the same deduplication id, a message whose send timed out |
@@ -1725,6 +1751,13 @@ or read one by its id work on it:
   removed, or redispatched. It was read by its id, not delivered, so there is no delivery to acknowledge or TERM. A
   consumer that holds it ack-pending, or has yet to deliver it, carries on without it: measured on nats-server 2.10.29
   and 2.14.10, on limits and work-queue streams. A message that is already gone counts as deleted.
+- **The copy of a skipped or redispatched message gets a `Nats-Msg-Id` of its own** when the message carries a
+  deduplication id (`deduplicate: true` on the transport it was sent through or on the failure transport, or a
+  `DeduplicationIdStamp` of the application's): the copy that a skip sends back to the failure transport, and the
+  one a redispatch sends to the message's own transport, are published before the message is deleted. Up to
+  5.18.2 they had the id of the failure copy or of the first send, which the stream still held within its duplicate
+  window, so JetStream dropped them and the delete lost the message (#230). See
+  [Duplicate Protection](#duplicate-protection).
 - **The retry of such a message is published as a copy**, whatever `retry_via` or `retry_handler` say: no NAK can
   carry the retry of a message that was not delivered, and leaving the copy out would lose the message when the
   original is deleted. The copy goes out at once, without its delay, with one warning per transport, unless
@@ -1748,7 +1781,7 @@ lists for a worker of that transport, publish permission to:
 A refused read or delete fails with a `TransportException` that names the subject to grant, and a consumer that does
 not exist with one that says to run `messenger:setup-transports`.
 
-> **Tested by:** `testTheTransportIsListable`, `testAllListsTheStoredMessagesInStreamOrderWithTheirSequenceAsTheId`, `testAListedEnvelopeCarriesNoStampOfADelivery`, `testAllStopsAtTheLimitWithoutReadingFurther`, `testAllMergesTheWalksOfTwoFiltersInStreamOrder`, `testAllWalksTheFiltersTheLiveConsumerHas`, `testAllStartsAboveTheAckFloor`, `testAllSkipsTheSubjectsNoFilterTakes`, `testAllOfAConsumerWithoutFiltersWalksTheWholeStream`, `testAllReadsOnPastAMessageTheCallerDeleted`, `testFromMessenger81AMessageThatCannotBeDecodedIsListedAsTheFailure`, `testBeforeMessenger81AMessageThatCannotBeDecodedIsDeletedAndItsErrorThrown`, `testAMissingConsumerSaysToSetTheTransportUp`, `testARefusedReadNamesTheSubjectToGrant`, `testFindReadsAMessageByItsSequence`, `testFindOfAnIdThatIsNoSequenceIsNull`, `testFindOfAMessageAtOrBelowTheAckFloorIsNull`, `testFindOfAMessageThatIsNoLongerStoredIsNull`, `testFindOfAMessageOnASubjectNoFilterTakesIsNull`, `testSettlingAListedEnvelopeDeletesItBySequenceOnly`, `testAnEnvelopeWhoseIdIsNotItsListedSequenceIsSettledAsADelivery`, `testSettlingAListedEnvelopeOfAMessageThatIsGoneSucceeds`, `testADeleteTheStreamDeniesNamesTheOption`, `testARefusedDeleteNamesTheSubjectToGrant`, `testADeleteTheServerDidNotConfirmIsAnError`, `testTheRetryOfAListedEnvelopeIsPublishedAndTheOriginalDeleted`, `testTheRetryOfAListedEnvelopeWarnsThatItLosesItsDelay`, `testRetryingEveryFailedMessageHandlesEachOnceAndEnds`, `testRetryingAFailedMessageByIdThatFailsAgainKeepsItsCopy` (`ListableReceiverTest`, with Symfony's own commands, Worker and listeners), the Behat feature `nats_failed_messages.feature`, the example `failed-messages.php`. The out-of-order acknowledgements, the deletes a consumer holds or has yet to deliver, `stream_deny_delete` and the cost were measured on nats-server 2.10.29 and 2.14.10 in the triage of #217.
+> **Tested by:** `testTheTransportIsListable`, `testAllListsTheStoredMessagesInStreamOrderWithTheirSequenceAsTheId`, `testAListedEnvelopeCarriesNoStampOfADelivery`, `testAllStopsAtTheLimitWithoutReadingFurther`, `testAllMergesTheWalksOfTwoFiltersInStreamOrder`, `testAllWalksTheFiltersTheLiveConsumerHas`, `testAllStartsAboveTheAckFloor`, `testAllSkipsTheSubjectsNoFilterTakes`, `testAllOfAConsumerWithoutFiltersWalksTheWholeStream`, `testAllReadsOnPastAMessageTheCallerDeleted`, `testFromMessenger81AMessageThatCannotBeDecodedIsListedAsTheFailure`, `testBeforeMessenger81AMessageThatCannotBeDecodedIsDeletedAndItsErrorThrown`, `testAMissingConsumerSaysToSetTheTransportUp`, `testARefusedReadNamesTheSubjectToGrant`, `testFindReadsAMessageByItsSequence`, `testFindOfAnIdThatIsNoSequenceIsNull`, `testFindOfAMessageAtOrBelowTheAckFloorIsNull`, `testFindOfAMessageThatIsNoLongerStoredIsNull`, `testFindOfAMessageOnASubjectNoFilterTakesIsNull`, `testSettlingAListedEnvelopeDeletesItBySequenceOnly`, `testAnEnvelopeWhoseIdIsNotItsListedSequenceIsSettledAsADelivery`, `testSettlingAListedEnvelopeOfAMessageThatIsGoneSucceeds`, `testADeleteTheStreamDeniesNamesTheOption`, `testARefusedDeleteNamesTheSubjectToGrant`, `testADeleteTheServerDidNotConfirmIsAnError`, `testTheRetryOfAListedEnvelopeIsPublishedAndTheOriginalDeleted`, `testTheRetryOfAListedEnvelopeWarnsThatItLosesItsDelay`, `testRetryingEveryFailedMessageHandlesEachOnceAndEnds`, `testRetryingAFailedMessageByIdThatFailsAgainKeepsItsCopy`, `testASkippedMessageWithADeduplicationIdStaysInTheFailureTransport`, `testARedispatchedMessageWithADeduplicationIdIsStoredOnItsTransport`, `testARedispatchedMessageThatFailsAgainGetsARetryAndAFailureCopyOfItsOwn`, `testASkipWhoseCopyIsStoredAlreadyDeletesTheOriginalAndKeepsOneCopy`, `testARedispatchWhoseCopyIsStoredAlreadyDeletesTheOriginalAndKeepsOneCopy` (`ListableReceiverTest`, with Symfony's own commands, Worker and listeners), the Behat feature `nats_failed_messages.feature`, the example `failed-messages.php`. The out-of-order acknowledgements, the deletes a consumer holds or has yet to deliver, `stream_deny_delete` and the cost were measured on nats-server 2.10.29 and 2.14.10 in the triage of #217.
 
 ### Long-Running Handlers (`--keepalive`)
 
@@ -1975,9 +2008,12 @@ with the message, so a copy sent again keeps it, which covers what Symfony sends
 stopped after a retry or failure-transport send that timed out, the server having stored the copy, gets the
 original redelivered by NATS after `ack_wait` and sends the same copy again, which JetStream drops. For that,
 `stream_duplicate_window` has to be longer than `ack_wait` plus the handler's run. Each of Symfony's retries,
-and the copy for a failure transport, gets an id of its own, so none of them is taken for the original. An id
-you add yourself, as above, is used with the option off as well, and covers a message your application
-dispatches again as a new envelope, which would otherwise get a new id.
+and the copy for a failure transport, gets an id of its own, so none of them is taken for the original. So does
+the copy that the skip of `messenger:failed:retry` sends back to a failure transport, and the one a redispatch
+(`messenger:failed:retry --redispatch`, or `FailedMessageRepository::redispatch()` of Symfony Messenger 8.2) sends
+to the message's own transport: Symfony deletes the stored message once it has sent the copy, so a copy JetStream
+dropped as a duplicate would lose the message. An id you add yourself, as above, is used with the option off as
+well, and covers a message your application dispatches again as a new envelope, which would otherwise get a new id.
 
 The header holds the id together with the subject the message is delivered to and the retry count, and on a
 failure-transport copy the transport the message failed on. The subject is the topic, a `NatsSubjectStamp`'s
@@ -1985,7 +2021,13 @@ subject, or for Symfony's retry the subject the message arrived on; for a delaye
 schedule delivers to. JetStream deduplicates per stream whatever the subject, and Symfony hands each transport a
 message is routed to the envelope the one before returned, id included, so transports that share a stream (see
 [Multi-Subject Streams](#multi-subject-streams)) each keep their copy, and so does each stamped subject you send
-one id to.
+one id to. Last comes `:copy-of:<stream>:<sequence>` on a message that the `messenger:failed:*` commands or
+`FailedMessageRepository` read from a stream by its sequence (see
+[Inspecting, Retrying and Removing Messages](#inspecting-retrying-and-removing-messages)): the transport adds a
+`CopiedFromStreamStamp` naming that stream and sequence to such an envelope when it carries a
+`DeduplicationIdStamp`, and the stamp travels with the copy, so the retries and the failure copy of a redispatched
+message that fails again are messages of their own too. A copy made a second time of the same stored message, after
+a skip or a redispatch whose delete never ran, gets the same id and is dropped, and the delete then goes ahead.
 
 ```yaml
 options:
@@ -1996,7 +2038,7 @@ With [`reconnect: true`](#automatic-reconnect), `resend_on_reconnect: true` puts
 server went away after it took the message and before it answered goes out once more on the recovered connection,
 where JetStream drops it if the first copy was stored.
 
-> **Tested by:** `testSendWithDeduplicationStampsTheEnvelopeAndPublishesItsMessageId`, `testSendKeepsTheDeduplicationIdTheEnvelopeCarries`, `testSendGivesEachRetryAndTheFailureTransportCopyAMessageIdOfItsOwn`, `testSendWithoutDeduplicationSendsNoMessageIdAndAddsNoStamp`, `testSendUsesAnApplicationDeduplicationIdWithTheOptionOff`, `testSendDelayedMessageWithDeduplicationPublishesItsMessageId`, `testDeduplicateIsOffByDefaultAndCanBeEnabled`, `testSendGivesTheCopiesForTwoTransportsOnOneStreamMessageIdsOfTheirOwn`, `testSendGivesTheFailureCopiesOfTwoTransportsMessageIdsOfTheirOwn`, `testSendGivesTheCopiesForTwoStampedSubjectsMessageIdsOfTheirOwn`, `testSendGivesATransportThatDoesNotReadTheStampedSubjectAMessageIdOfItsOwn`, `testSendNamesTheScheduleTargetInTheMessageIdOfADelayedStampedMessage`, `testSendNamesTheReceivedSubjectInTheMessageIdOfARetry`, `testSendNamesTheTopicInTheMessageIdOfAFailureTransportCopy`, Behat scenarios `A message dispatched again with the same deduplication id is stored once`, `Distinct messages are all stored with the deduplicate option` and `A message routed to two deduplicating transports on one stream is stored for each`
+> **Tested by:** `testSendWithDeduplicationStampsTheEnvelopeAndPublishesItsMessageId`, `testSendKeepsTheDeduplicationIdTheEnvelopeCarries`, `testSendGivesEachRetryAndTheFailureTransportCopyAMessageIdOfItsOwn`, `testSendWithoutDeduplicationSendsNoMessageIdAndAddsNoStamp`, `testSendUsesAnApplicationDeduplicationIdWithTheOptionOff`, `testSendDelayedMessageWithDeduplicationPublishesItsMessageId`, `testDeduplicateIsOffByDefaultAndCanBeEnabled`, `testSendGivesTheCopiesForTwoTransportsOnOneStreamMessageIdsOfTheirOwn`, `testSendGivesTheFailureCopiesOfTwoTransportsMessageIdsOfTheirOwn`, `testSendGivesTheCopiesForTwoStampedSubjectsMessageIdsOfTheirOwn`, `testSendGivesATransportThatDoesNotReadTheStampedSubjectAMessageIdOfItsOwn`, `testSendNamesTheScheduleTargetInTheMessageIdOfADelayedStampedMessage`, `testSendNamesTheReceivedSubjectInTheMessageIdOfARetry`, `testSendNamesTheTopicInTheMessageIdOfAFailureTransportCopy`, `testSendNamesTheStreamMessageACopyWasReadFromLastInItsMessageId`, in `ListableReceiverTest` (Symfony's own command, listeners and `FailedMessageRepository` over a double that deduplicates as JetStream does) `testAListedEnvelopeNamesTheMessageItWasReadFromOnlyWhenItCarriesADeduplicationId`, `testASkippedMessageWithADeduplicationIdStaysInTheFailureTransport`, `testARedispatchedMessageWithADeduplicationIdIsStoredOnItsTransport`, `testARedispatchedMessageThatFailsAgainGetsARetryAndAFailureCopyOfItsOwn`, `testASkipWhoseCopyIsStoredAlreadyDeletesTheOriginalAndKeepsOneCopy`, `testARedispatchWhoseCopyIsStoredAlreadyDeletesTheOriginalAndKeepsOneCopy`, `testARetryOrAFailureCopySentAgainIsDroppedAndTheSendReturns`, Behat scenarios `A message dispatched again with the same deduplication id is stored once`, `Distinct messages are all stored with the deduplicate option`, `A message routed to two deduplicating transports on one stream is stored for each`, `With deduplicate a failed message skipped by messenger:failed:retry stays in the failure transport` and `With deduplicate a failed message redispatched by messenger:failed:retry is stored on its transport`, the example `failed-messages.php`
 
 ### Losing the Connection
 

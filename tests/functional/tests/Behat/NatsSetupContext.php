@@ -5881,6 +5881,79 @@ class NatsSetupContext implements Context
         $this->resetSymfonyCache();
     }
 
+    /**
+     * The transports of "I have a messenger transport with failure transport configured", with deduplicate: true on the
+     * transport: every message gets a DeduplicationIdStamp on its first send, which its retry and its failure copy keep.
+     * The copy a skip or a redispatch of `messenger:failed:retry` sends had the Nats-Msg-Id of a message the stream
+     * still held, so JetStream dropped it and the delete of the original lost the message (#230).
+     */
+    #[Given('I have a messenger transport with failure transport configured, whose transport deduplicates')]
+    public function iHaveAMessengerTransportWithAFailureTransportWhoseTransportDeduplicates(): void
+    {
+        $configContent = sprintf(
+            "framework:\n    messenger:\n        failure_transport: failed_transport\n        transports:\n            test_transport:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900&deduplicate=true'\n                serializer: 'messenger.transport.native_php_serializer'\n                retry_strategy:\n                    max_retries: 1\n                    delay: 100\n                    multiplier: 1\n            failed_transport:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900'\n                serializer: 'messenger.transport.native_php_serializer'\n        routing:\n            'App\\Async\\FailingMessage': test_transport\n",
+            $this->testStreamName,
+            $this->testSubject,
+            $this->failedStreamName,
+            $this->failedSubject,
+        );
+
+        file_put_contents(__DIR__ . '/../../config/packages/test_messenger.yaml', $configContent);
+        $this->resetSymfonyCache();
+    }
+
+    /**
+     * `messenger:failed:retry <id>` in an interactive session, answering "skip": Symfony's failure listener sends the
+     * message back to the failure transport, and the command deletes the one it read.
+     */
+    #[When('I skip the failed message :id')]
+    public function iSkipTheFailedMessage(string $id): void
+    {
+        $this->listingCommand = new Process(['php', 'bin/console', 'messenger:failed:retry', $id, '--env=test'], __DIR__ . '/../..');
+        $this->listingCommand->setInput("skip\n");
+        $this->listingCommand->setTimeout(60);
+        $this->listingCommand->run();
+        $this->assertTheListingCommandSucceeded();
+        if (!str_contains($this->listingCommand->getOutput() . $this->listingCommand->getErrorOutput(), 'Please select an action')) {
+            throw new \RuntimeException("Expected messenger:failed:retry to ask what to do with the message.\nOutput: " . $this->listingCommand->getOutput());
+        }
+    }
+
+    /**
+     * `messenger:failed:retry <id> --redispatch --force`: from Symfony Messenger 8.2 on, the message goes through the bus
+     * to the transport it is routed to, and the one the command read is deleted. Before 8.2 the option does not exist;
+     * the step after this one checks either.
+     */
+    #[When('I redispatch the failed message :id')]
+    public function iRedispatchTheFailedMessage(string $id): void
+    {
+        $this->runListingCommand(['messenger:failed:retry', $id, '--redispatch', '--force', '--no-interaction']);
+    }
+
+    /**
+     * From Symfony Messenger 8.2 on (FailedMessageRepository came with it): the redispatch succeeded, the NATS stream
+     * holds $count messages, the copy included, and the failure stream none. Before 8.2: messenger:failed:retry refused
+     * the option, and the failure stream still holds the message.
+     */
+    #[Then('the failed message should have been redispatched to the NATS stream, which then holds :count messages, from Symfony Messenger 8.2 on')]
+    public function theFailedMessageShouldHaveBeenRedispatchedToTheNatsStream(int $count): void
+    {
+        if (!class_exists(\Symfony\Component\Messenger\Failure\FailedMessageRepository::class)) {
+            $output = ($this->listingCommand?->getOutput() ?? '') . ($this->listingCommand?->getErrorOutput() ?? '');
+            if ($this->listingCommand === null || $this->listingCommand->isSuccessful() || !str_contains($output, 'The "--redispatch" option does not exist.')) {
+                throw new \RuntimeException("Expected messenger:failed:retry without --redispatch before Symfony Messenger 8.2.\nOutput: " . $output);
+            }
+
+            $this->theFailureStreamShouldHoldMessages(1);
+
+            return;
+        }
+
+        $this->assertTheListingCommandSucceeded();
+        $this->theNatsStreamShouldHoldExactlyMessages($count);
+        $this->theFailureStreamShouldHoldMessages(0);
+    }
+
     #[When('I list the failed messages')]
     public function iListTheFailedMessages(): void
     {

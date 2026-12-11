@@ -35,6 +35,7 @@ use IDCT\NatsMessenger\Options\NatsTransportConfigurationBuilder;
 use IDCT\NatsMessenger\Options\RetryHandler;
 use IDCT\NatsMessenger\Options\RetryVia;
 use IDCT\NatsMessenger\Serializer\IgbinarySerializer;
+use IDCT\NatsMessenger\Stamp\CopiedFromStreamStamp;
 use IDCT\NatsMessenger\Stamp\DeduplicationIdStamp;
 use IDCT\NatsMessenger\Stamp\ListedFromStreamStamp;
 use IDCT\NatsMessenger\Stamp\NatsReceivedSubjectStamp;
@@ -737,13 +738,26 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * whose fresh uuid would make every id unique. A copy sent again, such as the retry of a message NATS
      * redelivered because the worker stopped after a retry send that timed out, gets the same id as before and is
      * dropped, and so does a copy two transports publish to the same stamped subject.
+     *
+     * Last, on the copy of a message read from a stream by its sequence ({@see listedEnvelope()}), the stream and the
+     * sequence of the last {@see CopiedFromStreamStamp}: the copy the skip of `messenger:failed:retry` sends back to
+     * the failure transport and the one a redispatch sends to the message's own transport, after which Symfony deletes
+     * the message they were read from. Without it, each had the id of a message the stream had stored, the failure
+     * copy it replaces or the first send, so JetStream dropped it and the delete lost the message (#230). A
+     * redispatched message keeps the stamp, so its retries and its failure copy differ from those of its first round.
+     * Copied again from the same stored message, it gets the same id, and JetStream drops the second copy.
      */
     private function natsMessageId(DeduplicationIdStamp $stamp, Envelope $envelope, string $subject): string
     {
         $id = sprintf('%s:%s:%d', $stamp->id, $subject, RedeliveryStamp::getRetryCountFromEnvelope($envelope));
         $failure = $envelope->last(SentToFailureTransportStamp::class);
+        if ($failure !== null) {
+            $id = sprintf('%s:failed:%s', $id, $failure->getOriginalReceiverName());
+        }
 
-        return $failure === null ? $id : sprintf('%s:failed:%s', $id, $failure->getOriginalReceiverName());
+        $copied = $envelope->last(CopiedFromStreamStamp::class);
+
+        return $copied === null ? $id : sprintf('%s:copy-of:%s:%d', $id, $copied->stream, $copied->sequence);
     }
 
     private function isSymfonyRetry(Envelope $envelope): bool
@@ -1534,6 +1548,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * says "The message could not be decoded"; before 8.1 it is deleted from the stream and the decode error thrown, as
      * Doctrine's all() and find() do on 7.4 ({@see deleteListedMessageAndThrow()}), so the next listing shows the rest.
      * Any other exception of the serializer propagates.
+     *
+     * An envelope with a DeduplicationIdStamp also gets a {@see CopiedFromStreamStamp} naming this stream and the
+     * sequence, in place of any an earlier listing left, so that the copy a skip or a redispatch sends of it gets a
+     * Nats-Msg-Id of its own ({@see natsMessageId()}, #230).
      */
     private function listedEnvelope(int $sequence, string $subject, string $payload, ?string $rawHeaders): ?Envelope
     {
@@ -1555,6 +1573,13 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
         $stamps = [new TransportMessageIdStamp((string) $sequence), new ListedFromStreamStamp($sequence)];
         if ($this->configuration->additionalSubjects() !== []) {
             $stamps[] = new NatsReceivedSubjectStamp($subject);
+        }
+
+        // Only an envelope with a deduplication id gets a Nats-Msg-Id built from its stamps, and a worker of a release
+        // without the class cannot decode a message that carries it with Symfony's PhpSerializer (#230).
+        if ($decoded->last(DeduplicationIdStamp::class) !== null) {
+            $decoded = $decoded->withoutAll(CopiedFromStreamStamp::class);
+            $stamps[] = new CopiedFromStreamStamp($this->streamName, $sequence);
         }
 
         return $decoded->with(...$stamps);
