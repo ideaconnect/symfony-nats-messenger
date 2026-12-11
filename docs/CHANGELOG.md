@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Testing & CI
+
+- **The oldest-NATS leg no longer meets a test cluster whose JetStream meta group formed with only two of its
+  three servers (#222).** `NatsSetupContext::stopNatsServer()` (`tests/functional`) stopped the whole stack with
+  `docker compose down` for the scenario "Setup command fails gracefully when NATS is unavailable", which took
+  the JetStream cluster's containers and network down with it; the next scenario's `docker compose up -d`
+  started all of them again, including the cluster, in the middle of Behat. `stopNatsServer()` now stops only
+  the plain test server (`docker compose stop nats`). A new guard, `scripts/wait-for-test-cluster.php`, run as
+  the last command of `composer nats:start` and by `startNatsServer()` after its own `docker compose up -d`,
+  waits until the cluster's three servers agree on a meta group of three, recreating the three containers up to
+  `NATS_TEST_CLUSTER_REFORMS` times (default 2) when they do not: nats-server 2.10.29 can bootstrap such a group
+  with a leader that never grows past two peers. Giving up fails "Start NATS servers" once, before any test
+  runs, with one diagnostic line per server; the workflow file does not change.
+
 ### Documentation
 
 - **docs/TESTS.md after #216 and #218**: the list of surviving mutants adds the bound check of

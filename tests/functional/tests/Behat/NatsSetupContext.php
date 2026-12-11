@@ -4190,6 +4190,16 @@ class NatsSetupContext implements Context
             }
             throw new \RuntimeException('Failed to start NATS server: ' . $process->getErrorOutput());
         }
+
+        // The JetStream cluster the stack also brings up can bootstrap its meta group with only two of its
+        // three servers (#222): wait until it has formed, recreating the three containers a bounded number of
+        // times when it has not.
+        $guard = new Process(['php', __DIR__ . '/../../../../scripts/wait-for-test-cluster.php']);
+        $guard->setTimeout(180);
+        $guard->run();
+        if (!$guard->isSuccessful()) {
+            throw new \RuntimeException('The test cluster did not form its JetStream meta group: ' . $guard->getOutput() . $guard->getErrorOutput());
+        }
     }
 
     private function resetSymfonyCache(): void
@@ -4203,8 +4213,11 @@ class NatsSetupContext implements Context
 
     private function stopNatsServer(): void
     {
-        // Use docker compose to stop NATS
-        $command = ['docker', 'compose', 'down'];
+        // Stop only the plain test server (service "nats", container nats_test, port 4222), not the whole
+        // stack: "down" also took every other container and the network with it, including the JetStream
+        // cluster, which then bootstrapped a new meta group once the next scenario brought the stack back up
+        // (#222).
+        $command = ['docker', 'compose', 'stop', 'nats'];
         $process = new Process($command, __DIR__ . '/../../../nats');
         $process->run();
     }

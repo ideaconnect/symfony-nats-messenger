@@ -45,7 +45,8 @@
         "nats:start": [
             "@nats:certs",
             "@nats:auth",
-            "cd tests/nats && docker compose up -d"
+            "cd tests/nats && docker compose up -d",
+            "@php scripts/wait-for-test-cluster.php"
         ],
         "nats:stop": "cd tests/nats && docker compose down -v",
         "examples": "bash scripts/run-examples.sh",

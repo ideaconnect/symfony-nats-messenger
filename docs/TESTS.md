@@ -817,7 +817,10 @@ Runnable scripts against a live server, run in CI after the functional suite, on
 supported NATS. Each prints `OK ...` when what it shows held, and fails otherwise. The ones on the test cluster first wait
 until a stream with three replicas can be created through each server (`requireTestCluster()`, and
 `waitForClusterServer()` for a server started again), as a server that just rejoined can still refuse one on NATS 2.10
-after it answers JetStream requests. That first wait takes up to 20 s for the three servers together; when it gives up,
+after it answers JetStream requests. Since #222, `composer nats:start` already waits for the cluster's meta group to
+form with all three servers (`scripts/wait-for-test-cluster.php`), so the examples normally meet a complete group; that
+guard only covers starting the cluster, not a later restart within an example. That first wait takes up to 20 s for the
+three servers together; when it gives up,
 the example fails with each server that did not create the stream, its address and the error of its last try.
 
 Every wait of an example (`waitUntil()`) gives up by the deadline the runner sets for it, 10 s before the runner's 60 s
