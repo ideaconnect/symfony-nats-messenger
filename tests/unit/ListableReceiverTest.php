@@ -13,11 +13,14 @@ use IDCT\NATS\JetStream\Models\ConsumerInfo;
 use IDCT\NATS\JetStream\Models\PubAck;
 use IDCT\NATS\JetStream\Models\StoredMessage;
 use IDCT\NatsMessenger\NatsTransport;
+use IDCT\NatsMessenger\Stamp\CopiedFromStreamStamp;
+use IDCT\NatsMessenger\Stamp\DeduplicationIdStamp;
 use IDCT\NatsMessenger\Stamp\ListedFromStreamStamp;
 use IDCT\NatsMessenger\Stamp\NatsReceivedSubjectStamp;
 use IDCT\NatsMessenger\Stamp\ReceivedInNatsModeStamp;
 use IDCT\NatsMessenger\Tests\Support\RecordingLogger;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\RequiresMethod;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
 use Symfony\Component\Console\Tester\CommandTester;
@@ -25,13 +28,18 @@ use Symfony\Component\DependencyInjection\ServiceLocator;
 use Symfony\Component\EventDispatcher\EventDispatcher;
 use Symfony\Component\Messenger\Command\FailedMessagesRetryCommand;
 use Symfony\Component\Messenger\Envelope;
+use Symfony\Component\Messenger\Event\WorkerMessageFailedEvent;
+use Symfony\Component\Messenger\Event\WorkerMessageSkipEvent;
 use Symfony\Component\Messenger\EventListener\AddErrorDetailsStampListener;
 use Symfony\Component\Messenger\EventListener\SendFailedMessageForRetryListener;
+use Symfony\Component\Messenger\EventListener\SendFailedMessageToFailureTransportListener;
 use Symfony\Component\Messenger\Exception\MessageDecodingFailedException;
 use Symfony\Component\Messenger\Exception\TransportException;
+use Symfony\Component\Messenger\Failure\FailedMessageRepository;
 use Symfony\Component\Messenger\Handler\HandlersLocator;
 use Symfony\Component\Messenger\MessageBus;
 use Symfony\Component\Messenger\Middleware\HandleMessageMiddleware;
+use Symfony\Component\Messenger\Middleware\SendMessageMiddleware;
 use Symfony\Component\Messenger\Retry\MultiplierRetryStrategy;
 use Symfony\Component\Messenger\Stamp\DelayStamp;
 use Symfony\Component\Messenger\Stamp\ErrorDetailsStamp;
@@ -40,6 +48,7 @@ use Symfony\Component\Messenger\Stamp\RedeliveryStamp;
 use Symfony\Component\Messenger\Stamp\SentToFailureTransportStamp;
 use Symfony\Component\Messenger\Stamp\TransportMessageIdStamp;
 use Symfony\Component\Messenger\Transport\Receiver\ListableReceiverInterface;
+use Symfony\Component\Messenger\Transport\Sender\SendersLocator;
 use Symfony\Component\Messenger\Transport\Serialization\PhpSerializer;
 use Symfony\Component\Messenger\Transport\Serialization\SerializerInterface;
 
@@ -120,10 +129,30 @@ final class ListableReceiverTest extends TestCase
 {
     private const DSN = 'nats://localhost:4222/failed-stream/failed';
 
+    /** The stream of {@see DSN}, the failure transport's. */
+    private const STREAM = 'failed-stream';
+
+    /** The transport "orders" of the tests of copies with a deduplication id (#230), on a stream of its own. */
+    private const ORDERS_DSN = 'nats://localhost:4222/orders-stream/orders';
+
+    private const ORDERS_STREAM = 'orders-stream';
+
     private const MAX_READS = 50;
 
     /** @var array<int, array{subject: string, payload: string}> The stored messages, by stream sequence. */
     private array $stored = [];
+
+    /** @var array<string, array<int, array{subject: string, payload: string}>> The messages published to other streams, by stream and sequence. */
+    private array $otherStreams = [];
+
+    /** @var array<string, array<string, int>> The Nats-Msg-Ids each stream stored a message under, with its sequence. */
+    private array $messageIds = [];
+
+    /** @var array<string, int> The last sequence each stream gave a publish: JetStream never gives one twice. */
+    private array $lastSequences = [];
+
+    /** @var list<string> Each publish answered as a duplicate, as "<stream> <Nats-Msg-Id>". */
+    private array $duplicates = [];
 
     /** The consumer's ack floor: every message at or below it is acknowledged; null: the consumer info has none. */
     private ?int $floor = 0;
@@ -1013,6 +1042,189 @@ final class ListableReceiverTest extends TestCase
     }
 
     /**
+     * A listed envelope that carries a DeduplicationIdStamp also names the stream message it was read from, in one
+     * CopiedFromStreamStamp, for the Nats-Msg-Id of the copy Symfony sends of it (#230). One without carries none: an
+     * envelope without a DeduplicationIdStamp never gets an id built from its stamps, so the stamp would only keep a
+     * worker of an earlier release from decoding it. A message stored with the stamp of an earlier listing, such as the
+     * copy of a skipped message, carries only the new one.
+     */
+    #[DataProvider('listings')]
+    public function testAListedEnvelopeNamesTheMessageItWasReadFromOnlyWhenItCarriesADeduplicationId(string $listing): void
+    {
+        $this->store(1, 'failed', 'first');
+        $this->store(2, 'failed', 'second', [new DeduplicationIdStamp('order-42')]);
+        $this->store(3, 'failed', 'third', [new DeduplicationIdStamp('order-43'), new CopiedFromStreamStamp(self::STREAM, 1)]);
+        $transport = $this->transport();
+
+        $envelopes = $listing === 'all'
+            ? iterator_to_array($transport->all(), false)
+            : [$transport->find('1'), $transport->find('2'), $transport->find('3')];
+
+        self::assertSame([[], [[self::STREAM, 2]], [[self::STREAM, 3]]], array_map(
+            static fn (?Envelope $envelope): array => array_map(
+                static fn (CopiedFromStreamStamp $stamp): array => [$stamp->stream, $stamp->sequence],
+                $envelope?->all(CopiedFromStreamStamp::class) ?? [],
+            ),
+            $envelopes,
+        ));
+    }
+
+    /**
+     * The skip of `messenger:failed:retry`, with Symfony's own command and failure listener, on a failure copy that
+     * carries a deduplication id: the listener sends the listed envelope back to the failure transport, and the command
+     * then deletes the original. The copy kept the original's Nats-Msg-Id, JetStream dropped it as a duplicate, and the
+     * delete lost the message (#230). Now the copy is stored under an id of its own, with the original's message and
+     * stamps. The id comes from the transport the message failed on (deduplicate: true there) or from the failure
+     * transport, which gives the failure copy one on its first send.
+     */
+    #[DataProvider('deduplicatingTransports')]
+    public function testASkippedMessageWithADeduplicationIdStaysInTheFailureTransport(bool $ordersDeduplicate, bool $failedDeduplicates): void
+    {
+        $failed = $this->transport(['deduplicate' => $failedDeduplicates]);
+        $this->sendAndFailOnOrders($this->ordersTransport(['deduplicate' => $ordersDeduplicate]), $failed, 'order 1');
+        self::assertSame([1], array_keys($this->stored));
+        $original = $this->decodedAt(self::STREAM, 1);
+
+        $tester = new CommandTester($this->retryCommand($failed));
+        $tester->setInputs(['skip']);
+        $tester->execute(['id' => ['1']], ['interactive' => true]);
+
+        $tester->assertCommandIsSuccessful();
+        self::assertSame([2], array_keys($this->stored), 'The copy is stored and the original deleted.');
+        self::assertSame([], $this->duplicates);
+        self::assertNotSame($this->messageIdAt(self::STREAM, 1), $this->messageIdAt(self::STREAM, 2));
+        $copy = $this->decodedAt(self::STREAM, 2);
+        self::assertSame('order 1', self::nameOf($copy));
+        self::assertNotNull($original->last(DeduplicationIdStamp::class));
+        self::assertSame($original->last(DeduplicationIdStamp::class)?->id, $copy->last(DeduplicationIdStamp::class)?->id);
+        self::assertSame('orders', $copy->last(SentToFailureTransportStamp::class)?->getOriginalReceiverName());
+        self::assertSame('the payment provider did not answer', $copy->last(ErrorDetailsStamp::class)?->getExceptionMessage());
+        self::assertSame(0, RedeliveryStamp::getRetryCountFromEnvelope($copy));
+    }
+
+    /** @return iterable<string, array{bool, bool}> */
+    public static function deduplicatingTransports(): iterable
+    {
+        yield 'deduplicate on the transport the message failed on' => [true, false];
+        yield 'deduplicate on the failure transport only' => [false, true];
+    }
+
+    /**
+     * A redispatch through Symfony Messenger 8.2's FailedMessageRepository of a failure copy that carries a deduplication
+     * id, to a transport with deduplicate: true. The copy kept the id of the message's first send there, JetStream
+     * dropped it as a duplicate, and the ack() deleted the original (#230). Now the copy is stored next to the first
+     * send and its retry. The redispatch drops every non-sendable stamp, ListedFromStreamStamp included, so the part of
+     * the id that tells the copy apart has to travel with the message.
+     */
+    #[RequiresMethod(FailedMessageRepository::class, 'redispatch')]
+    public function testARedispatchedMessageWithADeduplicationIdIsStoredOnItsTransport(): void
+    {
+        $orders = $this->ordersTransport(['deduplicate' => true]);
+        $failed = $this->transport();
+        $this->sendAndFailOnOrders($orders, $failed, 'order 1');
+        $repository = $this->failedMessageRepository($failed, $orders);
+
+        $repository->redispatch($repository->find('1', 'failed') ?? self::fail('Not found'), 'failed');
+
+        self::assertSame([], $this->stored, 'The original is deleted.');
+        self::assertSame([1, 2, 3], array_keys($this->otherStreams[self::ORDERS_STREAM]), 'The copy is stored next to the first send and its retry.');
+        self::assertSame([], $this->duplicates);
+        $copy = $this->decodedAt(self::ORDERS_STREAM, 3);
+        self::assertSame('order 1', self::nameOf($copy));
+        self::assertNull($copy->last(SentToFailureTransportStamp::class));
+    }
+
+    /**
+     * A redispatched message that fails again: its retry and its failure copy are messages of their own, not the
+     * first round's retry and failure copy, which JetStream would drop within the duplicate window, the delete of the
+     * first failure copy notwithstanding.
+     */
+    #[RequiresMethod(FailedMessageRepository::class, 'redispatch')]
+    public function testARedispatchedMessageThatFailsAgainGetsARetryAndAFailureCopyOfItsOwn(): void
+    {
+        $orders = $this->ordersTransport(['deduplicate' => true]);
+        $failed = $this->transport();
+        $this->sendAndFailOnOrders($orders, $failed, 'order 1');
+        $repository = $this->failedMessageRepository($failed, $orders);
+        $repository->redispatch($repository->find('1', 'failed') ?? self::fail('Not found'), 'failed');
+
+        $this->failTheDeliveryOf(3, $orders, $failed);
+        $this->failTheDeliveryOf(4, $orders, $failed);
+
+        self::assertSame([], $this->duplicates);
+        self::assertSame([1, 2, 3, 4], array_keys($this->otherStreams[self::ORDERS_STREAM]));
+        self::assertSame(1, RedeliveryStamp::getRetryCountFromEnvelope($this->decodedAt(self::ORDERS_STREAM, 4)));
+        self::assertSame([2], array_keys($this->stored), 'The second failure copy is stored.');
+        self::assertSame('orders', $this->decodedAt(self::STREAM, 2)->last(SentToFailureTransportStamp::class)?->getOriginalReceiverName());
+    }
+
+    /**
+     * A skip whose copy the stream holds already, as after a first skip whose delete never ran (the process stopped
+     * between the two): Symfony's listener sends the same copy again, JetStream answers it as a duplicate, and send()
+     * returns as it does for any copy sent again, so the command deletes the original. One copy stays.
+     */
+    public function testASkipWhoseCopyIsStoredAlreadyDeletesTheOriginalAndKeepsOneCopy(): void
+    {
+        $failed = $this->transport();
+        $this->sendAndFailOnOrders($this->ordersTransport(['deduplicate' => true]), $failed, 'order 1');
+        $listener = new SendFailedMessageToFailureTransportListener(self::locatorOf($failed));
+        $listener->onMessageSkip(new WorkerMessageSkipEvent($failed->find('1') ?? self::fail('Not found'), 'orders'));
+        self::assertSame([1, 2], array_keys($this->stored));
+
+        $tester = new CommandTester($this->retryCommand($failed));
+        $tester->setInputs(['skip']);
+        $tester->execute(['id' => ['1']], ['interactive' => true]);
+
+        $tester->assertCommandIsSuccessful();
+        self::assertSame([2], array_keys($this->stored));
+        self::assertCount(1, $this->duplicates);
+    }
+
+    /**
+     * A redispatch done again after a first one whose copy was stored and whose ack() never ran: the copy is sent
+     * again, JetStream answers it as a duplicate, send() returns, and the original is deleted. One copy stays.
+     */
+    #[RequiresMethod(FailedMessageRepository::class, 'redispatch')]
+    public function testARedispatchWhoseCopyIsStoredAlreadyDeletesTheOriginalAndKeepsOneCopy(): void
+    {
+        $orders = $this->ordersTransport(['deduplicate' => true]);
+        $failed = $this->transport();
+        $this->sendAndFailOnOrders($orders, $failed, 'order 1');
+        $repository = $this->failedMessageRepository($failed, $orders);
+        $this->busTo($orders)->dispatch(FailedMessageRepository::prepareForRedispatch($repository->find('1', 'failed') ?? self::fail('Not found')));
+        self::assertSame([1, 2, 3], array_keys($this->otherStreams[self::ORDERS_STREAM]));
+
+        $repository->redispatch($repository->find('1', 'failed') ?? self::fail('Not found'), 'failed');
+
+        self::assertSame([], $this->stored);
+        self::assertSame([1, 2, 3], array_keys($this->otherStreams[self::ORDERS_STREAM]));
+        self::assertCount(1, $this->duplicates);
+    }
+
+    /**
+     * What #53 and #95 are for, which passes without #230 too: a retry or a failure copy sent again, as when NATS
+     * redelivers a delivery whose worker stopped after it sent the copy and before it settled the delivery, is
+     * answered as a duplicate, and send() returns normally. Throwing there would fail a delivery whose copy is stored.
+     */
+    public function testARetryOrAFailureCopySentAgainIsDroppedAndTheSendReturns(): void
+    {
+        $orders = $this->ordersTransport(['deduplicate' => true]);
+        $failed = $this->transport();
+        $message = new \stdClass();
+        $message->name = 'order 1';
+        $orders->send(new Envelope($message));
+
+        $this->failTheDeliveryOf(1, $orders, $failed);
+        $this->failTheDeliveryOf(1, $orders, $failed);
+        $this->failTheDeliveryOf(2, $orders, $failed);
+        $this->failTheDeliveryOf(2, $orders, $failed);
+
+        self::assertSame([1, 2], array_keys($this->otherStreams[self::ORDERS_STREAM]), 'One retry is stored.');
+        self::assertSame([1], array_keys($this->stored), 'One failure copy is stored.');
+        self::assertCount(2, $this->duplicates);
+    }
+
+    /**
      * @param array<string, mixed> $options
      */
     private function transport(array $options = [], ?JetStreamContext $jetStream = null, ?RecordingLogger $logger = null): ListingNatsTransport
@@ -1022,6 +1234,115 @@ final class ListableReceiverTest extends TestCase
         $this->current = $transport;
 
         return $transport;
+    }
+
+    /**
+     * The transport "orders" on the stream "orders-stream", whose publishes the double keeps in {@see $otherStreams}.
+     *
+     * @param array<string, mixed> $options
+     */
+    private function ordersTransport(array $options): ListingNatsTransport
+    {
+        $orders = new ListingNatsTransport(self::ORDERS_DSN, $options, $this->serializer);
+        $orders->setJetStreamContext($this->storedStream(stream: self::ORDERS_STREAM));
+
+        return $orders;
+    }
+
+    /**
+     * The first round of a message named $name on the transport "orders": its first send, a delivery that fails and is
+     * retried, and the delivery of the retry, which fails too, so that Symfony's failure listener sends $failed its copy.
+     */
+    private function sendAndFailOnOrders(NatsTransport $orders, NatsTransport $failed, string $name): void
+    {
+        $message = new \stdClass();
+        $message->name = $name;
+        $orders->send(new Envelope($message));
+
+        $this->failTheDeliveryOf(1, $orders, $failed);
+        $this->failTheDeliveryOf(2, $orders, $failed);
+    }
+
+    /**
+     * A worker's delivery of the message stored at $sequence on "orders-stream", whose handler fails, with Symfony's
+     * listeners of a failed message as `messenger:consume` wires them: one retry for "orders", and $failed as its
+     * failure transport. They send the retry, or once it is used up the failure copy, through the transports' send().
+     */
+    private function failTheDeliveryOf(int $sequence, NatsTransport $orders, NatsTransport $failed): void
+    {
+        $dispatcher = new EventDispatcher();
+        $dispatcher->addSubscriber(new AddErrorDetailsStampListener());
+        $dispatcher->addSubscriber(new SendFailedMessageForRetryListener(self::locatorOf($orders), self::locatorOf(new MultiplierRetryStrategy(1, 1000, 2))));
+        $dispatcher->addSubscriber(new SendFailedMessageToFailureTransportListener(self::locatorOf($failed)));
+
+        $delivery = $this->decodedAt(self::ORDERS_STREAM, $sequence)->with(
+            new ReceivedStamp('orders'),
+            new TransportMessageIdStamp(sprintf('$JS.ACK.%s.worker.1.%d.%d.0.0', self::ORDERS_STREAM, $sequence, $sequence)),
+        );
+        $dispatcher->dispatch(new WorkerMessageFailedEvent($delivery, 'orders', new \RuntimeException('the payment provider did not answer')));
+    }
+
+    /**
+     * Symfony's `messenger:failed:retry` over $failed, the failure transport of "orders", with the failure listener a
+     * skip goes through.
+     */
+    private function retryCommand(NatsTransport $failed): FailedMessagesRetryCommand
+    {
+        $dispatcher = new EventDispatcher();
+        $dispatcher->addSubscriber(new SendFailedMessageToFailureTransportListener(self::locatorOf($failed)));
+
+        return new FailedMessagesRetryCommand('failed', new ServiceLocator(['failed' => static fn (): NatsTransport => $failed]), new MessageBus(), $dispatcher);
+    }
+
+    /**
+     * Symfony Messenger 8.2's repository of the failure transport $failed, with a bus that sends a redispatched message
+     * to $orders.
+     */
+    private function failedMessageRepository(NatsTransport $failed, NatsTransport $orders): FailedMessageRepository
+    {
+        return new FailedMessageRepository(new ServiceLocator(['failed' => static fn (): NatsTransport => $failed]), 'failed', null, $this->busTo($orders));
+    }
+
+    /**
+     * A bus that sends every message to $orders, as one routed there.
+     */
+    private function busTo(NatsTransport $orders): MessageBus
+    {
+        return new MessageBus([new SendMessageMiddleware(new SendersLocator([\stdClass::class => ['orders']], self::locatorOf($orders)))]);
+    }
+
+    /**
+     * The sequence a publish to $stream is stored at: past every message stored there and every sequence given before,
+     * as JetStream gives none twice.
+     */
+    private function nextSequence(string $stream): int
+    {
+        $stored = $stream === self::STREAM ? $this->stored : $this->otherStreams[$stream] ?? [];
+        $last = max($this->lastSequences[$stream] ?? 0, $stored === [] ? 0 : max(array_keys($stored)));
+
+        return $this->lastSequences[$stream] = $last + 1;
+    }
+
+    /**
+     * The envelope stored at $sequence on $stream, decoded with the test's serializer.
+     */
+    private function decodedAt(string $stream, int $sequence): Envelope
+    {
+        $stored = $stream === self::STREAM ? $this->stored : $this->otherStreams[$stream] ?? [];
+        self::assertArrayHasKey($sequence, $stored, sprintf('Nothing is stored at %d on %s.', $sequence, $stream));
+
+        return $this->serializer->decode(['body' => $stored[$sequence]['payload']]);
+    }
+
+    /**
+     * The Nats-Msg-Id the message at $sequence on $stream was stored under.
+     */
+    private function messageIdAt(string $stream, int $sequence): string
+    {
+        $id = array_search($sequence, $this->messageIds[$stream] ?? [], true);
+        self::assertIsString($id, sprintf('No Nats-Msg-Id was stored at %d on %s.', $sequence, $stream));
+
+        return $id;
     }
 
     /**
@@ -1039,9 +1360,15 @@ final class ListableReceiverTest extends TestCase
     /**
      * The JetStream double over {@see $stored}. A refusal or failure given for a method is thrown by it instead.
      *
+     * Its publishes go to $stream: {@see $stored} for the failure transport's own stream, {@see $otherStreams} for any
+     * other. As JetStream within a stream's duplicate window, a publish whose Nats-Msg-Id the stream holds already is
+     * answered with a PubAck that says duplicate and the sequence of the message stored under that id, and stores
+     * nothing ({@see $duplicates}). The double remembers an id for good, through deletes too: a test runs well within
+     * any window.
+     *
      * @param array<string, \Throwable> $refused
      */
-    private function storedStream(?\Throwable $consumerInfo = null, ?\Throwable $deleteFails = null, bool $deleteConfirmed = true, array $refused = []): JetStreamContext
+    private function storedStream(?\Throwable $consumerInfo = null, ?\Throwable $deleteFails = null, bool $deleteConfirmed = true, array $refused = [], string $stream = self::STREAM): JetStreamContext
     {
         $jetStream = $this->createStub(JetStreamContext::class);
 
@@ -1121,12 +1448,26 @@ final class ListableReceiverTest extends TestCase
             return Future::complete($deleteConfirmed);
         });
 
-        $jetStream->method('publish')->willReturnCallback(function (string $subject, string $payload): Future {
+        $jetStream->method('publish')->willReturnCallback(function (string $subject, string $payload, array $headers = [], ?string $msgId = null) use ($stream): Future {
             $this->requests[] = 'publish ' . $subject;
-            $sequence = $this->stored === [] ? 1 : max(array_keys($this->stored)) + 1;
-            $this->stored[$sequence] = ['subject' => $subject, 'payload' => $payload];
+            if ($msgId !== null && isset($this->messageIds[$stream][$msgId])) {
+                $this->duplicates[] = $stream . ' ' . $msgId;
 
-            return Future::complete(new PubAck('failed-stream', $sequence, false, []));
+                return Future::complete(new PubAck($stream, $this->messageIds[$stream][$msgId], true, []));
+            }
+
+            $sequence = $this->nextSequence($stream);
+            if ($stream === self::STREAM) {
+                $this->stored[$sequence] = ['subject' => $subject, 'payload' => $payload];
+            } else {
+                $this->otherStreams[$stream][$sequence] = ['subject' => $subject, 'payload' => $payload];
+            }
+
+            if ($msgId !== null) {
+                $this->messageIds[$stream][$msgId] = $sequence;
+            }
+
+            return Future::complete(new PubAck($stream, $sequence, false, []));
         });
 
         foreach (['ack', 'ackSync', 'nak', 'term', 'inProgress'] as $settlement) {

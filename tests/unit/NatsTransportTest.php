@@ -28,6 +28,7 @@ use IDCT\NATS\Protocol\ServerInfo;
 use IDCT\NatsMessenger\EventListener\AddUnrecoverableFailureStampListener;
 use IDCT\NatsMessenger\NatsTransport;
 use IDCT\NatsMessenger\Serializer\IgbinarySerializer;
+use IDCT\NatsMessenger\Stamp\CopiedFromStreamStamp;
 use IDCT\NatsMessenger\Stamp\DeduplicationIdStamp;
 use IDCT\NatsMessenger\Stamp\ReceivedInNatsModeStamp;
 use IDCT\NatsMessenger\Stamp\UnrecoverableFailureStamp;
@@ -7091,6 +7092,34 @@ final class NatsTransportTest extends TestCase
         $transport->send($failed->with(new SentToFailureTransportStamp('payments')));
 
         self::assertSame(['order-42:test-topic:0:failed:orders', 'order-42:test-topic:0:failed:payments'], array_column($publishes, 'msgId'));
+    }
+
+    /**
+     * The copy of a message read from a stream by its sequence names that stream and sequence last, after the failure
+     * marker, from the last CopiedFromStreamStamp (#230): the copy the skip of `messenger:failed:retry` sends back to
+     * the failure transport, and a redispatch, its retries and its failure copy. The ids without the stamp stay as they
+     * were.
+     */
+    public function testSendNamesTheStreamMessageACopyWasReadFromLastInItsMessageId(): void
+    {
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['deduplicate' => true], $this->encodingSerializer());
+        $transport->setJetStreamContext($this->jetStreamRecordingPublishes($publishes));
+        $failed = new Envelope(new \stdClass(), [new DeduplicationIdStamp('order-42'), new SentToFailureTransportStamp('orders'), new RedeliveryStamp(0)]);
+        $redispatched = new Envelope(new \stdClass(), [new DeduplicationIdStamp('order-42'), new RedeliveryStamp(0), new CopiedFromStreamStamp('failed-stream', 7)]);
+
+        $transport->send($failed);
+        $transport->send($failed->with(new CopiedFromStreamStamp('failed-stream', 7)));
+        $transport->send($redispatched);
+        $transport->send($redispatched->with(new RedeliveryStamp(1)));
+        $transport->send($redispatched->with(new CopiedFromStreamStamp('failed-stream', 9)));
+
+        self::assertSame([
+            'order-42:test-topic:0:failed:orders',
+            'order-42:test-topic:0:failed:orders:copy-of:failed-stream:7',
+            'order-42:test-topic:0:copy-of:failed-stream:7',
+            'order-42:test-topic:1:copy-of:failed-stream:7',
+            'order-42:test-topic:0:copy-of:failed-stream:9',
+        ], array_column($publishes, 'msgId'));
     }
 
     public function testSendWithZeroDelayPublishesNormally(): void
