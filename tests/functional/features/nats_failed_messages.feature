@@ -74,6 +74,45 @@ Feature: Listing, showing, retrying and removing messages on a NATS transport
       | id | error                                   |
       | 2  | Message 1 is configured to always fail. |
 
+  # With deduplicate: true on the transport, the copy that the skip of messenger:failed:retry sends back to the failure
+  # transport had the Nats-Msg-Id of the failure copy it replaces, which the stream still held within its duplicate
+  # window: JetStream dropped the copy, and the delete of the original lost the message (#230). The copy gets an id of
+  # its own now, and is stored as the stream sequence 2.
+  @failed_messages @deduplicate
+  Scenario: With deduplicate a failed message skipped by messenger:failed:retry stays in the failure transport
+    Given NATS server is running
+    And I have a messenger transport with failure transport configured, whose transport deduplicates
+    And the NATS stream is set up
+    And the failure stream is set up
+    When I send 1 always-failing message
+    And I start a messenger consumer that stops after 2 deliveries
+    And I wait for the consumer to finish or timeout
+    Then the failure stream should hold 1 message
+    When I skip the failed message 1
+    Then the failure stream should hold 1 message
+    When I list the failed messages
+    Then the failed messages listed should be:
+      | id | error                                   |
+      | 2  | Message 1 is configured to always fail. |
+
+  # A redispatch (Symfony Messenger 8.2) sends the message to its transport with the Nats-Msg-Id of its first send
+  # there, which the stream still held: JetStream dropped it, and the delete of the original lost the message (#230). The
+  # NATS stream holds the first send and its retry, then the copy as well. Before 8.2 the step checks that
+  # messenger:failed:retry has no --redispatch.
+  @failed_messages @deduplicate
+  Scenario: With deduplicate a failed message redispatched by messenger:failed:retry is stored on its transport
+    Given NATS server is running
+    And I have a messenger transport with failure transport configured, whose transport deduplicates
+    And the NATS stream is set up
+    And the failure stream is set up
+    When I send 1 always-failing message
+    And I start a messenger consumer that stops after 2 deliveries
+    And I wait for the consumer to finish or timeout
+    Then the failure stream should hold 1 message
+    And the NATS stream should hold 2 messages
+    When I redispatch the failed message 1
+    Then the failed message should have been redispatched to the NATS stream, which then holds 3 messages, from Symfony Messenger 8.2 on
+
   # messenger:show came with Symfony Messenger 8.2; on the lowest CI leg's 7.4 the steps check that it does not exist.
   @failed_messages
   Scenario: messenger:show lists and shows the pending messages of a transport without consuming them
