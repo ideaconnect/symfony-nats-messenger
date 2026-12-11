@@ -2965,8 +2965,8 @@ composer test:mutation:check-log  # no mutant may be killed by the test harness 
 
 Configuration lives in `infection.json5`. It enforces a minimum MSI of 90% and a minimum covered MSI of
 95%. [docs/TESTS.md](docs/TESTS.md#mutation-testing) gives the score of the run it names, and lists the mutants
-that survive with the reason for each: most are equivalent, the others make no difference with the real client or
-are caught by tests in a child process, which a mutant does not reach.
+that survive with the reason for each: most are equivalent, the others make no difference with the real client,
+need a moment no test can reach, or are caught by tests in a child process, which a mutant does not reach.
 CI runs all three commands on the PHP 8.5 job and
 every day. Scores published before, 100% among them, were not
 real: in Infection's mutant processes the client's final classes could not be doubled, so every mutant their
