@@ -23,6 +23,11 @@
  * 6. `messenger:failed:retry --force` without ids lists one message, handles it and lists again until nothing is left:
  *    it handles the copy and ends, with the stream empty.
  * 7. From Symfony Messenger 8.2, `messenger:show` lists the pending messages of a queue the same way.
+ * 8. With `deduplicate: true` on the transport the messages failed on, `messenger:failed:retry 1` answered with "skip"
+ *    keeps the message: its copy is stored as 3 under a Nats-Msg-Id of its own before 1 is deleted. From Symfony
+ *    Messenger 8.2, `FailedMessageRepository::redispatch()` of 2 stores its copy on the transport the message failed
+ *    on, next to the first send. Both copies used to get the id of a message the stream still held, so JetStream
+ *    dropped them within its duplicate window, and the delete lost the message (#230).
  *
  * Mirrors the README "Inspecting, Retrying and Removing Messages" section. Needs the test server
  * (composer nats:start).
@@ -43,16 +48,22 @@ use Symfony\Component\Messenger\Command\FailedMessagesRetryCommand;
 use Symfony\Component\Messenger\Command\FailedMessagesShowCommand;
 use Symfony\Component\Messenger\Command\ShowMessagesCommand;
 use Symfony\Component\Messenger\Envelope;
+use Symfony\Component\Messenger\Event\WorkerMessageFailedEvent;
 use Symfony\Component\Messenger\EventListener\AddErrorDetailsStampListener;
 use Symfony\Component\Messenger\EventListener\SendFailedMessageForRetryListener;
+use Symfony\Component\Messenger\EventListener\SendFailedMessageToFailureTransportListener;
+use Symfony\Component\Messenger\Failure\FailedMessageRepository;
 use Symfony\Component\Messenger\Handler\HandlersLocator;
 use Symfony\Component\Messenger\MessageBus;
 use Symfony\Component\Messenger\Middleware\HandleMessageMiddleware;
+use Symfony\Component\Messenger\Middleware\SendMessageMiddleware;
 use Symfony\Component\Messenger\Retry\MultiplierRetryStrategy;
 use Symfony\Component\Messenger\Stamp\ErrorDetailsStamp;
+use Symfony\Component\Messenger\Stamp\ReceivedStamp;
 use Symfony\Component\Messenger\Stamp\RedeliveryStamp;
 use Symfony\Component\Messenger\Stamp\SentToFailureTransportStamp;
 use Symfony\Component\Messenger\Stamp\TransportMessageIdStamp;
+use Symfony\Component\Messenger\Transport\Sender\SendersLocator;
 
 /**
  * Runs one of Symfony's commands over the failure transport, as `bin/console` runs it, and gives its output.
@@ -184,6 +195,57 @@ if (class_exists(ShowMessagesCommand::class)) {
     }
 } else {
     $lines[] = 'messenger:show comes with Symfony Messenger 8.2, not installed here';
+}
+
+// 8. deduplicate: true on the transport the messages failed on, "orders": the copy a skip sends back to the failure
+//    transport, and the one a redispatch sends to "orders", each get a Nats-Msg-Id of their own (#230). They used the
+//    id of a message the stream still held, the failure copy or the first send, so within the duplicate window
+//    JetStream dropped them, and the delete of the original lost the message.
+$ordersStream = exampleStream('failed_messages_orders');
+$failedStream = exampleStream('failed_messages');
+$orders = retryTransport($ordersStream, 'deduplicate=true');
+$failed = retryTransport($failedStream, '');
+try {
+    $orders->setup();
+    $failed->setup();
+    $failureListener = new SendFailedMessageToFailureTransportListener(locatorOf($failed));
+    foreach (['order 4', 'order 5'] as $text) {
+        // Sent to "orders", which gives it its deduplication id, and given up on there: Symfony's failure listener
+        // sends the failure transport its copy, as a worker of "orders" does.
+        $sent = $orders->send(new Envelope(new ExampleMessage($text)));
+        $error = new RuntimeException('the warehouse did not answer for ' . $text);
+        $failureListener->onMessageFailed(new WorkerMessageFailedEvent($sent->with(new ReceivedStamp('orders'), ErrorDetailsStamp::create($error)), 'orders', $error));
+    }
+    assertExpected('the failure copies listed', ['1', '2'], idsOf($failed->all()));
+
+    // messenger:failed:retry 1, answering "skip": the copy goes back to the failure transport, and 1 is deleted.
+    $dispatcher = new EventDispatcher();
+    $dispatcher->addSubscriber($failureListener);
+    $skip = new CommandTester(new FailedMessagesRetryCommand('failed', new ServiceLocator(['failed' => static fn (): NatsTransport => $failed]), new MessageBus(), $dispatcher));
+    $skip->setInputs(['skip']);
+    $skip->execute(['id' => ['1']], ['interactive' => true]);
+    assertExpected('the exit code of messenger:failed:retry 1 with skip', 0, $skip->getStatusCode());
+    $left = iterator_to_array($failed->all(), false);
+    assertExpected('the ids left after the skip', ['2', '3'], idsOf($left));
+    assertExpected('the message the skip stored as 3', 'order 4', $left[1]->getMessage() instanceof ExampleMessage ? $left[1]->getMessage()->text : null);
+    $lines[] = 'with deduplicate: true on the transport the messages failed on, messenger:failed:retry 1 answered with "skip" stores the copy of order 4 as 3 under an id of its own, and deletes 1';
+
+    if (method_exists(FailedMessageRepository::class, 'redispatch')) {
+        // FailedMessageRepository::redispatch() of 2, through a bus that routes the message to "orders".
+        $bus = new MessageBus([new SendMessageMiddleware(new SendersLocator([ExampleMessage::class => ['orders']], locatorOf($orders)))]);
+        $repository = new FailedMessageRepository(new ServiceLocator(['failed' => static fn (): NatsTransport => $failed]), 'failed', null, $bus);
+        $repository->redispatch($repository->find('2', 'failed') ?? throw new RuntimeException('Message 2 is not listed.'), 'failed');
+        assertExpected('the ids left after the redispatch', ['3'], idsOf($failed->all()));
+        assertExpected('the messages "orders" stores after the redispatch', 3, storedMessages($ordersStream));
+        $lines[] = 'FailedMessageRepository::redispatch() of 2 stores the copy of order 5 on "orders" next to the two first sends, under an id of its own, and deletes 2';
+    } else {
+        $lines[] = 'a redispatch comes with Symfony Messenger 8.2, not installed here';
+    }
+} finally {
+    $orders->close();
+    $failed->close();
+    deleteExampleStream($ordersStream);
+    deleteExampleStream($failedStream);
 }
 
 echo "OK failed messages:\n";
