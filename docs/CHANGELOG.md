@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+
+- **STRUCTURE.md names every interface the transport implements**: the "Symfony side" bullet adds
+  `KeepaliveReceiverInterface` and `CloseableTransportInterface` and what they plug into
+  (`messenger:consume --keepalive` and the Worker's `close()` when it stops), as the README, AGENTS.md and CLAUDE.md
+  list them, and the table of `NatsTransport`'s methods gains rows for `keepalive()` and `close()` (#221).
+
 ## [5.18.2] - 2026-12-10
 
 A **patch** release with one fix. With `scheduled_messages` and `stream_max_age`, a delayed message whose delay the

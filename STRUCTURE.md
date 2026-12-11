@@ -14,9 +14,11 @@ Symfony Messenger  ──dispatch──▶  NatsTransportFactory ──▶ NatsT
 ```
 
 - **Symfony side:** the library implements `TransportInterface`, `MessageCountAwareInterface`,
-  `SetupableTransportInterface` and `ListableReceiverInterface`, so it plugs into `messenger:consume`,
-  `messenger:setup-transports`, `messenger:show`, the `messenger:failed:*` commands and the failure/retry machinery
-  like any first-party transport.
+  `SetupableTransportInterface`, `KeepaliveReceiverInterface`, `CloseableTransportInterface` and
+  `ListableReceiverInterface`, so it plugs into `messenger:consume` (with `messenger:consume --keepalive`, Symfony
+  has the transport tell NATS that a message is still in progress), `messenger:setup-transports`,
+  `messenger:show`, the `messenger:failed:*` commands, the Worker's call of `close()` each time it stops (from
+  Symfony Messenger 7.4.24 and 8.1.12 on) and the failure/retry machinery like any first-party transport.
 - **NATS side:** every operation goes through the async `idct/php-nats-jetstream-client` (`^2.39.1`,
   amphp-based). Calls return `Amp\Future`; the transport resolves them synchronously with `->await()`
   because Symfony Messenger's transport contract is blocking.
@@ -167,6 +169,8 @@ The heart of the bridge. Responsibilities map almost 1:1 to `TransportInterface`
 | `setup()` | Creates the stream with configured retention/storage/replicas; if it already exists, reads the live config, merges subjects, and updates. The stream's subjects are the topic, any `additional_subjects` and, with `scheduled_messages`, `{topic}.delayed.>`. Then creates a durable **pull** consumer with explicit ACK / deliver-all and asserts it matches expectations. The consumer filters on the topic plus any `additional_subjects`; an existing consumer keeps the filters it has and gets the configured ones added. That union goes out as `filter_subjects` whenever it has more than one entry (a renamed topic too), as `filter_subject` otherwise; a JetStream before NATS 2.10 always gets `filter_subject` with the topic alone. Which JetStream holds the stream is read from the stream it returns, the create's reply or the stream as it exists before the update (`jetStreamPredatesFilterSubjects()`: `compression` in the config from 2.10 on), never from the connected server, which on a leaf node is not the hub; with `additional_subjects` such a JetStream is refused there, before the update and before the consumer (#212). With `scheduled_messages` it first refuses a server before NATS 2.12, which would ignore the stream's setting. |
 | `all()` | `ListableReceiverInterface` (#217): one consumer info read gives the ack floor and the live filters; each filter is walked from floor + 1 with the leader's `STREAM.MSG.GET` (`getNextMessageForSubject()`, one request per message), the walks merged in stream order, lazily, up to the limit. The id is the stream sequence, in a `TransportMessageIdStamp` and a `ListedFromStreamStamp`. Nothing about the consumer changes. |
 | `find()` | Reads one message by its stream sequence (`getStreamMessage()`); null for an id that is no sequence, at or below the ack floor, no longer stored, or on a subject no filter takes. |
+| `keepalive()` | `KeepaliveReceiverInterface`: queues an in-progress acknowledgement (`+WPI`) for the message's reply token, which restarts its `ack_wait`; Symfony's `$seconds` is not passed on. `messenger:consume --keepalive` calls it from a `SIGALRM` handler, where PHP cannot switch fibers, so it goes out the next time the event loop runs (#48). Nothing is dialled or checked first, and a transport without a connection sends nothing. |
+| `close()` | `CloseableTransportInterface`: disconnects the client and forgets the connection's state, so the next operation dials again, and with `auto_setup` the next send or read runs `setup()` once more; a no-op when no connection was opened. The Worker calls it each time it stops, from Symfony Messenger 7.4.24 and 8.1.12 on. |
 
 Cross-cutting behavior:
 - **Lazy connection.** No socket is opened in the constructor. `jetStream()` calls `connectIfNeeded()`,
