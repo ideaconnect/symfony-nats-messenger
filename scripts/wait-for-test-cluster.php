@@ -209,7 +209,7 @@ function recreateClusterContainers(): void
 function fail(int $reformsDone): never
 {
     fwrite(STDERR, sprintf(
-        "The test cluster did not form its JetStream meta group of three servers after %d re-forms:\n",
+        "The test cluster did not form its JetStream meta group of three servers after %d re-form(s):\n",
         $reformsDone,
     ));
     foreach (clusterDiagnosticLines() as $line) {

@@ -82,11 +82,6 @@ the run on any of these skips, as it does for the others.
 `composer nats:start` also runs a JetStream cluster named `east` of three servers (`tests/nats/nats-cluster*.conf`),
 on `127.0.0.1:4226`, `4227` and `4228`. Each server is named after its container:
 
-`composer nats:start` waits until the cluster's meta group has formed with all three servers, recreating the
-three containers up to `NATS_TEST_CLUSTER_REFORMS` times (default 2, `scripts/wait-for-test-cluster.php`): a
-nats-server 2.10.29 that bootstraps alongside the others can elect a leader that never grows its group past two
-of them (#222).
-
 | Server (and container) | Port | `server_tags` |
 |---|---|---|
 | `nats_cluster_1` | 4226 | `disk:ssd`, `zone:a` |
@@ -100,3 +95,8 @@ to one of them learns the other two and can fail over to them. `cluster-failover
 before they end. The cluster examples always run against this cluster, whatever `NATS_DSN` says, and print `SKIP`
 when it is not running; `reconnect.php` and `retry-via-nak-across-a-restart.php` print `SKIP` when `NATS_DSN` is
 set, since they restart the test server `nats_test`.
+
+`composer nats:start` waits until the cluster's meta group has formed with all three servers, recreating the
+three containers up to `NATS_TEST_CLUSTER_REFORMS` times (default 2, `scripts/wait-for-test-cluster.php`): a
+nats-server 2.10.29 that bootstraps alongside the others can elect a leader that never grows its group past two
+of them (#222).

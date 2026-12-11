@@ -18,8 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the last command of `composer nats:start` and by `startNatsServer()` after its own `docker compose up -d`,
   waits until the cluster's three servers agree on a meta group of three, recreating the three containers up to
   `NATS_TEST_CLUSTER_REFORMS` times (default 2) when they do not: nats-server 2.10.29 can bootstrap such a group
-  with a leader that never grows past two peers. Giving up fails "Start NATS servers" once, before any test
-  runs, with one diagnostic line per server; the workflow file does not change.
+  with a leader that never grows past two peers. Giving up fails "Start NATS servers" once, before Behat and the
+  examples run, with one diagnostic line per server; the workflow file does not change.
 
 ### Documentation
 
