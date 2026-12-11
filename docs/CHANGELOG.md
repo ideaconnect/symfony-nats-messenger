@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **docs/TESTS.md after #216 and #218**: the list of surviving mutants adds the bound check of
+  `continueTheRunOfPullsThatFoundTheConsumer()` (30 survive, 23 of them equivalent) in a group of its own, which the
+  README's summary of the list names too: only a run that lasts exactly the bound tells `<` from `<=`. Four rows that
+  said `main` for the code before a fix name the release instead: 5.18.0, 5.18.1 or 5.11.1 (#224).
 - **STRUCTURE.md names every interface the transport implements**: the "Symfony side" bullet adds
   `KeepaliveReceiverInterface` and `CloseableTransportInterface` and what they plug into
   (`messenger:consume --keepalive` and the Worker's `close()` when it stops), as the README, AGENTS.md and CLAUDE.md
