@@ -1551,7 +1551,9 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      *
      * An envelope with a DeduplicationIdStamp also gets a {@see CopiedFromStreamStamp} naming this stream and the
      * sequence, in place of any an earlier listing left, so that the copy a skip or a redispatch sends of it gets a
-     * Nats-Msg-Id of its own ({@see natsMessageId()}, #230).
+     * Nats-Msg-Id of its own ({@see natsMessageId()}, #230). So does a decoding failure, whatever it carries: its
+     * deduplication id may be inside its encoded payload, where the transport cannot read it, and a redispatch decodes
+     * that payload and sends the message with the id of its first send (#232).
      */
     private function listedEnvelope(int $sequence, string $subject, string $payload, ?string $rawHeaders): ?Envelope
     {
@@ -1576,8 +1578,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
         }
 
         // Only an envelope with a deduplication id gets a Nats-Msg-Id built from its stamps, and a worker of a release
-        // without the class cannot decode a message that carries it with Symfony's PhpSerializer (#230).
-        if ($decoded->last(DeduplicationIdStamp::class) !== null) {
+        // without the class cannot decode a message that carries it with Symfony's PhpSerializer (#230). A decoding
+        // failure gets it whatever it carries: the id may be inside its payload, where the transport cannot read it,
+        // and the redispatch sends the decoded message with the failure's stamps (#232).
+        if ($decoded->last(DeduplicationIdStamp::class) !== null || $decoded->getMessage() instanceof MessageDecodingFailedException) {
             $decoded = $decoded->withoutAll(CopiedFromStreamStamp::class);
             $stamps[] = new CopiedFromStreamStamp($this->streamName, $sequence);
         }
