@@ -28,6 +28,11 @@
  *    Messenger 8.2, `FailedMessageRepository::redispatch()` of 2 stores its copy on the transport the message failed
  *    on, next to the first send. Both copies used to get the id of a message the stream still held, so JetStream
  *    dropped them within its duplicate window, and the delete lost the message (#230).
+ * 9. From Symfony Messenger 8.2, with `deduplicate: true` on that transport: a message its worker cannot decode, as a
+ *    release without the message's class, is kept in the failure transport as the decoding failure, and
+ *    `FailedMessageRepository::redispatch()`, where the class is deployed, stores it next to its first send. The copy
+ *    used to get the deduplication id and retry count of the first send, which were inside the failure's payload where
+ *    the listing could not see them, so JetStream dropped it and the delete lost the message (#232).
  *
  * Mirrors the README "Inspecting, Retrying and Removing Messages" section. Needs the test server
  * (composer nats:start).
@@ -52,9 +57,13 @@ use Symfony\Component\Messenger\Event\WorkerMessageFailedEvent;
 use Symfony\Component\Messenger\EventListener\AddErrorDetailsStampListener;
 use Symfony\Component\Messenger\EventListener\SendFailedMessageForRetryListener;
 use Symfony\Component\Messenger\EventListener\SendFailedMessageToFailureTransportListener;
+use Symfony\Component\Messenger\EventListener\StopWorkerOnMessageLimitListener;
+use Symfony\Component\Messenger\EventListener\StopWorkerOnTimeLimitListener;
+use Symfony\Component\Messenger\Exception\MessageDecodingFailedException;
 use Symfony\Component\Messenger\Failure\FailedMessageRepository;
 use Symfony\Component\Messenger\Handler\HandlersLocator;
 use Symfony\Component\Messenger\MessageBus;
+use Symfony\Component\Messenger\Middleware\DecodeFailedMessageMiddleware;
 use Symfony\Component\Messenger\Middleware\HandleMessageMiddleware;
 use Symfony\Component\Messenger\Middleware\SendMessageMiddleware;
 use Symfony\Component\Messenger\Retry\MultiplierRetryStrategy;
@@ -64,6 +73,33 @@ use Symfony\Component\Messenger\Stamp\RedeliveryStamp;
 use Symfony\Component\Messenger\Stamp\SentToFailureTransportStamp;
 use Symfony\Component\Messenger\Stamp\TransportMessageIdStamp;
 use Symfony\Component\Messenger\Transport\Sender\SendersLocator;
+use Symfony\Component\Messenger\Transport\Serialization\PhpSerializer;
+use Symfony\Component\Messenger\Transport\Serialization\SerializerInterface;
+use Symfony\Component\Messenger\Worker;
+
+/**
+ * Symfony's PhpSerializer, as a worker of a release without the message's class sees it while $deployed is false:
+ * decode() throws the MessageDecodingFailedException a class it cannot load makes. The example's one process stands in
+ * for both releases.
+ */
+final class ClassDeployedLaterSerializer implements SerializerInterface
+{
+    public bool $deployed = true;
+
+    public function encode(Envelope $envelope): array
+    {
+        return (new PhpSerializer())->encode($envelope);
+    }
+
+    public function decode(array $encodedEnvelope): Envelope
+    {
+        if (!$this->deployed) {
+            throw new MessageDecodingFailedException('Message class "ExampleMessage" not found during decoding.');
+        }
+
+        return (new PhpSerializer())->decode($encodedEnvelope);
+    }
+}
 
 /**
  * Runs one of Symfony's commands over the failure transport, as `bin/console` runs it, and gives its output.
@@ -246,6 +282,63 @@ try {
     $failed->close();
     deleteExampleStream($ordersStream);
     deleteExampleStream($failedStream);
+}
+
+// 9. From Symfony Messenger 8.2, deduplicate: true on "orders", and a worker of "orders" that cannot decode the message,
+//    as a release without its class: Symfony's Worker fails the decoding failure as unrecoverable, and the failure
+//    listener keeps it in the failure transport. The redispatch, once the class is deployed, decodes the message with
+//    the deduplication id and retry count of its first send, which the listing of the failure could not see inside
+//    its payload. The copy got the first send's Nats-Msg-Id, JetStream dropped it, and the delete of the original lost
+//    the message (#232).
+if (method_exists(FailedMessageRepository::class, 'redispatch')) {
+    $ordersStream = exampleStream('failed_messages_orders');
+    $failedStream = exampleStream('failed_messages');
+    $ordersSerializer = new ClassDeployedLaterSerializer();
+    $orders = new NatsTransport(exampleDsn($ordersStream, 'deduplicate=true'), ['max_batch_timeout' => 0.2], $ordersSerializer);
+    $failed = retryTransport($failedStream, '');
+    // The serializer of each transport, which Symfony's DecodeFailedMessageMiddleware decodes a failure with.
+    $serializers = new ServiceLocator([
+        'orders' => static fn (): SerializerInterface => $ordersSerializer,
+        'failed' => static fn (): SerializerInterface => new PhpSerializer(),
+    ]);
+    try {
+        $orders->setup();
+        $failed->setup();
+        $orders->send(new Envelope(new ExampleMessage('order 6')));
+
+        // A worker of "orders" without the class, as `messenger:consume orders` with a failure transport runs it.
+        $ordersSerializer->deployed = false;
+        $dispatcher = new EventDispatcher();
+        $dispatcher->addSubscriber(new AddErrorDetailsStampListener());
+        $dispatcher->addSubscriber(new SendFailedMessageToFailureTransportListener(locatorOf($failed)));
+        $dispatcher->addSubscriber(new StopWorkerOnMessageLimitListener(1));
+        $dispatcher->addSubscriber(new StopWorkerOnTimeLimitListener(10));
+        (new Worker(['orders' => $orders], new MessageBus([new DecodeFailedMessageMiddleware($serializers, ['failed'])]), $dispatcher))->run(['sleep' => 100000]);
+        $listed = iterator_to_array($failed->all(), false);
+        assertExpected('the failure copies listed after the worker', ['1'], idsOf($listed));
+        assertExpected('the message listed as 1', MessageDecodingFailedException::class, $listed[0]->getMessage()::class);
+        assertExpected('the messages "orders" stores after the worker', 1, storedMessages($ordersStream));
+
+        // The class is deployed: FailedMessageRepository::redispatch() of 1, through a bus that decodes the failure and
+        // routes the message to "orders".
+        $ordersSerializer->deployed = true;
+        $bus = new MessageBus([
+            new DecodeFailedMessageMiddleware($serializers, ['failed']),
+            new SendMessageMiddleware(new SendersLocator([ExampleMessage::class => ['orders']], locatorOf($orders))),
+        ]);
+        $repository = new FailedMessageRepository(new ServiceLocator(['failed' => static fn (): NatsTransport => $failed]), 'failed', null, $bus);
+        $repository->redispatch($repository->find('1', 'failed') ?? throw new RuntimeException('Message 1 is not listed.'), 'failed');
+        assertExpected('the failure copies left after the redispatch', [], idsOf($failed->all()));
+        assertExpected('the messages "orders" stores after the redispatch', 2, storedMessages($ordersStream));
+        $lines[] = 'a worker of "orders" that cannot decode order 6 keeps it in the failure transport as the decoding failure, and FailedMessageRepository::redispatch() of it, with the class deployed, stores order 6 on "orders" next to its first send, under an id of its own, and deletes 1';
+    } finally {
+        $orders->close();
+        $failed->close();
+        deleteExampleStream($ordersStream);
+        deleteExampleStream($failedStream);
+    }
+} else {
+    $lines[] = 'a redispatch of a message a worker could not decode comes with Symfony Messenger 8.2, not installed here';
 }
 
 echo "OK failed messages:\n";
