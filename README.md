@@ -523,9 +523,9 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
     `IDCT\NatsMessenger\Stamp\CopiedFromStreamStamp` (the stream and the sequence), when it carries a
     `DeduplicationIdStamp`, and when it is a decoding failure, whatever its payload carries: a deduplication id inside
     the payload is one the transport cannot read. Any other envelope gets no new stamp. The stamp travels with the
-    copy, whose `Nats-Msg-Id` ends with `:copy-of:<stream>:<sequence>`, and with the retries and the failure copy of a
-    redispatched message. The ids of a first send, of Symfony's retries and of the failure copy of a message never
-    read so stay as they were.
+    copy, whose `Nats-Msg-Id`, when it has one, ends with `:copy-of:<stream>:<sequence>`, and with the retries and the
+    failure copy of a redispatched message. The ids of a first send, of Symfony's retries and of the failure copy of a
+    message never read so stay as they were.
   - Upgrade the workers before you skip or redispatch such a message, which includes every decoding failure you
     redispatch, with a deduplication id or without one. A worker on 5.18.2 or earlier has no class for
     the stamp: with Symfony's `PhpSerializer` (`messenger.transport.native_php_serializer`) it cannot decode a copy
@@ -1764,8 +1764,9 @@ or read one by its id work on it:
   5.18.2 they had the id of the failure copy or of the first send, which the stream still held within its duplicate
   window, so JetStream dropped them and the delete lost the message (#230). The same holds for a message a worker
   could not decode, which Symfony Messenger 8.1 and later keep in the failure transport as the decoding failure: its
-  deduplication id, if it has one, is inside the failure's payload, where the transport cannot read it, so the
-  redispatch of any decoding failure gets an id of its own (#232). See
+  deduplication id, if it has one, is inside the failure's payload, where the transport cannot read it, so a listed
+  decoding failure always gets the `CopiedFromStreamStamp`, and its redispatch gets an id of its own when its message
+  has a deduplication id (#232); without one it gets no `Nats-Msg-Id`, as before. See
   [Duplicate Protection](#duplicate-protection).
 - **The retry of such a message is published as a copy**, whatever `retry_via` or `retry_handler` say: no NAK can
   carry the retry of a message that was not delivered, and leaving the copy out would lose the message when the
