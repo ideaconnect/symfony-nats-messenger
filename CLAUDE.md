@@ -241,10 +241,12 @@ composer nats:stop               # stop NATS
 - **Duplicate protection:** a `DeduplicationIdStamp`, added on the first send with `deduplicate` or by the
   application, becomes `Nats-Msg-Id` = `<id>:<subject>:<retry count>`, plus `:failed:<receiver>` on a
   failure-transport copy, and last `:copy-of:<stream>:<sequence>` from the last `CopiedFromStreamStamp`. That stamp is
-  sendable and `listedEnvelope()` adds it only next to a `DeduplicationIdStamp` (#230): the copy a skip of
-  `messenger:failed:retry` or a redispatch sends of a listed message had a stored message's id, JetStream dropped it,
-  and the delete of the original lost the message; a worker of an older release cannot decode the stamp with
-  `PhpSerializer`, so no envelope without a deduplication id gets it. A duplicate PubAck is not an error: it is the
+  sendable and `listedEnvelope()` adds it next to a `DeduplicationIdStamp` (#230) and to a decoding failure, whatever
+  it carries (#232): the copy a skip of `messenger:failed:retry` or a redispatch sends of a listed message had a stored
+  message's id, JetStream dropped it, and the delete of the original lost the message. A decoding failure's id may be
+  inside its encoded payload, where the transport cannot read it, and the redispatch sends the decoded message with
+  the failure's stamps. A worker of an older release cannot decode the stamp with `PhpSerializer`, so no other
+  envelope gets it. A duplicate PubAck is not an error: it is the
   resend protection of #53 and #95. The subject is the resolved publish subject (the schedule target for a delayed
   message, not `{topic}.delayed.{uuid}`). JetStream deduplicates per stream, whatever the subject.
 - **Serializers strip non-sendable stamps** (`NonSendableStampInterface`, such as the worker's `AckStamp`,

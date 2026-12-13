@@ -510,18 +510,24 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
 ### Upgrading from 5.18.2
 
 - **The copy of a skipped or redispatched message that carries a deduplication id gets a `Nats-Msg-Id` of its own**
-  (#230). With `deduplicate: true` on the transport a message failed on or on its failure transport, or with a
+  (#230, #232). With `deduplicate: true` on the transport a message failed on or on its failure transport, or with a
   `DeduplicationIdStamp` of the application's, the skip of `messenger:failed:retry` and a redispatch
   (`messenger:failed:retry --redispatch`, `FailedMessageRepository::redispatch()` of Symfony Messenger 8.2) lost the
   message within the stream's duplicate window (2 minutes unless `stream_duplicate_window` says otherwise): the copy
   had the id of the failure copy it replaces or of the message's first send, JetStream acknowledged it as a duplicate
-  and stored nothing, and the command deleted the original and ended with exit code 0. Now:
+  and stored nothing, and the command deleted the original and ended with exit code 0. A redispatch lost a message a
+  worker could not decode (its class not deployed there yet), which Symfony Messenger 8.1 and later keep in the
+  failure transport as the decoding failure, the same way: its copy had the id of the first send, which was inside
+  the failure's payload (#232). Now:
   - An envelope that `all()` or `find()` reads from a stream gets a new, sendable stamp,
     `IDCT\NatsMessenger\Stamp\CopiedFromStreamStamp` (the stream and the sequence), when it carries a
-    `DeduplicationIdStamp`, and no new stamp otherwise. The stamp travels with the copy, whose `Nats-Msg-Id` ends with
-    `:copy-of:<stream>:<sequence>`, and with the retries and the failure copy of a redispatched message. The ids of a
-    first send, of Symfony's retries and of the failure copy of a message never read so stay as they were.
-  - Upgrade the workers before you skip or redispatch such a message. A worker on 5.18.2 or earlier has no class for
+    `DeduplicationIdStamp`, and when it is a decoding failure, whatever its payload carries: a deduplication id inside
+    the payload is one the transport cannot read. Any other envelope gets no new stamp. The stamp travels with the
+    copy, whose `Nats-Msg-Id` ends with `:copy-of:<stream>:<sequence>`, and with the retries and the failure copy of a
+    redispatched message. The ids of a first send, of Symfony's retries and of the failure copy of a message never
+    read so stay as they were.
+  - Upgrade the workers before you skip or redispatch such a message, which includes every decoding failure you
+    redispatch, with a deduplication id or without one. A worker on 5.18.2 or earlier has no class for
     the stamp: with Symfony's `PhpSerializer` (`messenger.transport.native_php_serializer`) it cannot decode a copy
     that carries it, and handles it as a message that cannot be decoded; with the transport's default
     `IgbinarySerializer` the stamp decodes as an incomplete object and the message is handled. Check a serializer of
@@ -531,7 +537,7 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   See [Duplicate Protection](#duplicate-protection) and
   [Inspecting, Retrying and Removing Messages](#inspecting-retrying-and-removing-messages).
 
-> **Tested by:** `testSendNamesTheStreamMessageACopyWasReadFromLastInItsMessageId` (`NatsTransportTest`), `testAListedEnvelopeNamesTheMessageItWasReadFromOnlyWhenItCarriesADeduplicationId`, `testASkippedMessageWithADeduplicationIdStaysInTheFailureTransport`, `testARedispatchedMessageWithADeduplicationIdIsStoredOnItsTransport`, `testARedispatchedMessageThatFailsAgainGetsARetryAndAFailureCopyOfItsOwn`, `testASkipWhoseCopyIsStoredAlreadyDeletesTheOriginalAndKeepsOneCopy`, `testARedispatchWhoseCopyIsStoredAlreadyDeletesTheOriginalAndKeepsOneCopy` (`ListableReceiverTest`), `testTheSerializersKeepIt`, `testARedispatchKeepsIt` (`CopiedFromStreamStampTest`), the Behat scenarios `With deduplicate a failed message skipped by messenger:failed:retry stays in the failure transport` and `With deduplicate a failed message redispatched by messenger:failed:retry is stored on its transport` (`nats_failed_messages.feature`), the example `failed-messages.php`.
+> **Tested by:** `testSendNamesTheStreamMessageACopyWasReadFromLastInItsMessageId` (`NatsTransportTest`), `testAListedEnvelopeNamesTheMessageItWasReadFromOnlyWhenItCarriesADeduplicationId`, `testAListedDecodingFailureNamesTheMessageItWasReadFromWhateverItCarries`, `testASkippedMessageWithADeduplicationIdStaysInTheFailureTransport`, `testARedispatchedMessageWithADeduplicationIdIsStoredOnItsTransport`, `testARedispatchedMessageThatAWorkerCouldNotDecodeIsStoredOnItsTransport`, `testARedispatchedMessageThatFailsAgainGetsARetryAndAFailureCopyOfItsOwn`, `testASkipWhoseCopyIsStoredAlreadyDeletesTheOriginalAndKeepsOneCopy`, `testARedispatchWhoseCopyIsStoredAlreadyDeletesTheOriginalAndKeepsOneCopy` (`ListableReceiverTest`), `testTheSerializersKeepIt`, `testARedispatchKeepsIt` (`CopiedFromStreamStampTest`), the Behat scenarios `With deduplicate a failed message skipped by messenger:failed:retry stays in the failure transport`, `With deduplicate a failed message redispatched by messenger:failed:retry is stored on its transport` and `With deduplicate a message the worker could not decode, redispatched by messenger:failed:retry, is stored on its transport` (`nats_failed_messages.feature`), the example `failed-messages.php`.
 
 ### Logging
 
@@ -1756,7 +1762,10 @@ or read one by its id work on it:
   `DeduplicationIdStamp` of the application's): the copy that a skip sends back to the failure transport, and the
   one a redispatch sends to the message's own transport, are published before the message is deleted. Up to
   5.18.2 they had the id of the failure copy or of the first send, which the stream still held within its duplicate
-  window, so JetStream dropped them and the delete lost the message (#230). See
+  window, so JetStream dropped them and the delete lost the message (#230). The same holds for a message a worker
+  could not decode, which Symfony Messenger 8.1 and later keep in the failure transport as the decoding failure: its
+  deduplication id, if it has one, is inside the failure's payload, where the transport cannot read it, so the
+  redispatch of any decoding failure gets an id of its own (#232). See
   [Duplicate Protection](#duplicate-protection).
 - **The retry of such a message is published as a copy**, whatever `retry_via` or `retry_handler` say: no NAK can
   carry the retry of a message that was not delivered, and leaving the copy out would lose the message when the
@@ -2025,9 +2034,11 @@ one id to. Last comes `:copy-of:<stream>:<sequence>` on a message that the `mess
 `FailedMessageRepository` read from a stream by its sequence (see
 [Inspecting, Retrying and Removing Messages](#inspecting-retrying-and-removing-messages)): the transport adds a
 `CopiedFromStreamStamp` naming that stream and sequence to such an envelope when it carries a
-`DeduplicationIdStamp`, and the stamp travels with the copy, so the retries and the failure copy of a redispatched
-message that fails again are messages of their own too. A copy made a second time of the same stored message, after
-a skip or a redispatch whose delete never ran, gets the same id and is dropped, and the delete then goes ahead.
+`DeduplicationIdStamp`, and to a decoding failure whatever it carries, since the deduplication id of the message it
+failed to decode may be inside its encoded payload, where the transport cannot read it (#232). The stamp travels
+with the copy, so the retries and the failure copy of a redispatched message that fails again are messages of their
+own too. A copy made a second time of the same stored message, after a skip or a redispatch whose delete never ran,
+gets the same id and is dropped, and the delete then goes ahead.
 
 ```yaml
 options:

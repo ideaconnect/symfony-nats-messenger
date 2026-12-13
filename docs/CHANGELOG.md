@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Measured on nats-server 2.14.10 and 2.10.29 with Messenger 8.2.1 in the triage; the skip loses it on every Messenger
   release the transport supports, the redispatch exists from 8.2 on. An envelope that `all()` or `find()` reads now
   gets a new sendable `CopiedFromStreamStamp` (the stream and the sequence) when it carries a `DeduplicationIdStamp`,
-  and `natsMessageId()` appends the last one as `:copy-of:<stream>:<sequence>`, after the failure marker. A redispatch
+  or when it is a decoding failure (#232, below), and `natsMessageId()` appends the last one as
+  `:copy-of:<stream>:<sequence>`, after the failure marker. A redispatch
   keeps it, so the retries and the failure copy of a redispatched message that fails again differ from those of its
   first round. The ids of first sends, of Symfony's retries and of failure copies of messages never read so do not
   change, and a copy made a second time of the same stored message is still dropped as before, with `send()`
@@ -28,6 +29,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from 5.18.2"). The `ListableReceiverTest` double now deduplicates as JetStream does, and Behat scenarios in
   `nats_failed_messages.feature` and a step of `examples/failed-messages.php` run the skip and the redispatch on a
   real server.
+- **With a deduplication id, the redispatch of a message a worker could not decode no longer loses it (#232).** From
+  Symfony Messenger 8.1 on, a message a worker cannot decode (its class not deployed there yet, as in a rolling deploy)
+  goes to the failure transport as the decoding failure, a `MessageDecodingFailedException` whose encoded payload holds
+  the message with its `DeduplicationIdStamp`. The listing saw no deduplication id on it, so #230's stamp was left out.
+  A redispatch (`messenger:failed:retry --redispatch`, `FailedMessageRepository::redispatch()` of Messenger 8.2) then
+  decoded the payload through Symfony's `DecodeFailedMessageMiddleware` and sent the message with the id and retry count
+  0 of its first send: within the duplicate window JetStream acknowledged it as a duplicate and stored nothing, and the
+  command deleted the original, ending with exit code 0. Measured in the triage on nats-server 2.15.3 and 2.10.29 with
+  Messenger 8.2.1. `all()` and `find()` now give a listed decoding failure the `CopiedFromStreamStamp` whatever its
+  payload carries, since the transport cannot read the id there; the middleware lets the failure's stamps replace the
+  decoded ones, so the copy's id ends with `:copy-of:<stream>:<sequence>`. The cost: the redispatched copy of every
+  decoding failure carries the stamp, one without a deduplication id too, so the README's "Upgrade the workers first"
+  covers every decoding failure you redispatch. Tested by a listing and a redispatch test in `ListableReceiverTest`, a
+  Behat scenario in `nats_failed_messages.feature` whose consumer cannot decode the message, and a step of
+  `examples/failed-messages.php`.
 
 ### Testing & CI
 
