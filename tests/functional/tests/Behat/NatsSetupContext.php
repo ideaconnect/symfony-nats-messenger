@@ -5954,6 +5954,81 @@ class NatsSetupContext implements Context
         $this->theFailureStreamShouldHoldMessages(0);
     }
 
+    /**
+     * The transports of "I have a messenger transport with failure transport configured, whose transport deduplicates",
+     * with App\Serializer\ClassNotDeployedSerializer on the transport: a process started with its environment variable
+     * set cannot decode the transport's messages, as a worker of a release without the message's class (#232).
+     */
+    #[Given('I have a messenger transport with failure transport configured, whose transport deduplicates and whose worker may lack the message class')]
+    public function iHaveAMessengerTransportWithAFailureTransportWhoseTransportDeduplicatesAndWhoseWorkerMayLackTheMessageClass(): void
+    {
+        $configContent = sprintf(
+            "framework:\n    messenger:\n        failure_transport: failed_transport\n        transports:\n            test_transport:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900&deduplicate=true'\n                serializer: 'App\\Serializer\\ClassNotDeployedSerializer'\n                retry_strategy:\n                    max_retries: 1\n                    delay: 100\n                    multiplier: 1\n            failed_transport:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900'\n                serializer: 'messenger.transport.native_php_serializer'\n        routing:\n            'App\\Async\\FailingMessage': test_transport\n",
+            $this->testStreamName,
+            $this->testSubject,
+            $this->failedStreamName,
+            $this->failedSubject,
+        );
+
+        file_put_contents(__DIR__ . '/../../config/packages/test_messenger.yaml', $configContent);
+        $this->resetSymfonyCache();
+    }
+
+    /**
+     * A consumer that lacks the message class, App\Serializer\ClassNotDeployedSerializer's environment variable set,
+     * and stops after the given number of deliveries, or after 20 s when fewer come.
+     */
+    #[When('I start a messenger consumer that lacks the message class and stops after :count delivery')]
+    #[When('I start a messenger consumer that lacks the message class and stops after :count deliveries')]
+    public function iStartAMessengerConsumerThatLacksTheMessageClassAndStopsAfterDeliveries(int $count): void
+    {
+        $this->consumerProcess = new Process(
+            ['php', 'bin/console', 'messenger:consume', 'test_transport', '--limit=' . $count, '--time-limit=20', '--sleep=0.1', '--env=test', '-vv'],
+            __DIR__ . '/../..',
+            [\App\Serializer\ClassNotDeployedSerializer::ENV => '1'],
+        );
+        $this->consumerProcess->setTimeout(60);
+        $this->consumerProcess->start();
+    }
+
+    /**
+     * From Symfony Messenger 8.1 on the transport delivers a message it cannot decode as the decoding failure, which
+     * Symfony fails as unrecoverable, so the failure stream holds it and the NATS stream the first send alone. Before
+     * 8.1 the transport TERMs it and the worker stops on the decode error: the failure stream holds nothing.
+     */
+    #[Then('the failure stream should hold the decoding failure of the message from Symfony Messenger 8.1 on, and the NATS stream the first send')]
+    public function theFailureStreamShouldHoldTheDecodingFailureOfTheMessageFromSymfonyMessenger81On(): void
+    {
+        $this->theFailureStreamShouldHoldMessages($this->messengerWrapsTheSerializersExceptionAsADecodingFailure() ? 1 : 0);
+        $this->theNatsStreamShouldHoldExactlyMessages(1);
+    }
+
+    /**
+     * From Symfony Messenger 8.2 on: the redispatch of the decoding failure decoded the message in a process that has
+     * its class and stored it on the NATS stream, which then holds $count messages, the copy included, and the failure
+     * stream none. The copy had the Nats-Msg-Id of the first send, which the stream still held: JetStream dropped it,
+     * and the delete of the original lost the message (#232). Before 8.2: messenger:failed:retry refused the option,
+     * and both streams hold what they held.
+     */
+    #[Then('the message the worker could not decode should have been redispatched to the NATS stream, which then holds :count messages, from Symfony Messenger 8.2 on')]
+    public function theMessageTheWorkerCouldNotDecodeShouldHaveBeenRedispatchedToTheNatsStream(int $count): void
+    {
+        if (!class_exists(\Symfony\Component\Messenger\Failure\FailedMessageRepository::class)) {
+            $output = ($this->listingCommand?->getOutput() ?? '') . ($this->listingCommand?->getErrorOutput() ?? '');
+            if ($this->listingCommand === null || $this->listingCommand->isSuccessful() || !str_contains($output, 'The "--redispatch" option does not exist.')) {
+                throw new \RuntimeException("Expected messenger:failed:retry without --redispatch before Symfony Messenger 8.2.\nOutput: " . $output);
+            }
+
+            $this->theFailureStreamShouldHoldTheDecodingFailureOfTheMessageFromSymfonyMessenger81On();
+
+            return;
+        }
+
+        $this->assertTheListingCommandSucceeded();
+        $this->theNatsStreamShouldHoldExactlyMessages($count);
+        $this->theFailureStreamShouldHoldMessages(0);
+    }
+
     #[When('I list the failed messages')]
     public function iListTheFailedMessages(): void
     {

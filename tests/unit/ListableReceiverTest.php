@@ -35,9 +35,11 @@ use Symfony\Component\Messenger\EventListener\SendFailedMessageForRetryListener;
 use Symfony\Component\Messenger\EventListener\SendFailedMessageToFailureTransportListener;
 use Symfony\Component\Messenger\Exception\MessageDecodingFailedException;
 use Symfony\Component\Messenger\Exception\TransportException;
+use Symfony\Component\Messenger\Exception\UnrecoverableMessageHandlingException;
 use Symfony\Component\Messenger\Failure\FailedMessageRepository;
 use Symfony\Component\Messenger\Handler\HandlersLocator;
 use Symfony\Component\Messenger\MessageBus;
+use Symfony\Component\Messenger\Middleware\DecodeFailedMessageMiddleware;
 use Symfony\Component\Messenger\Middleware\HandleMessageMiddleware;
 use Symfony\Component\Messenger\Middleware\SendMessageMiddleware;
 use Symfony\Component\Messenger\Retry\MultiplierRetryStrategy;
@@ -1070,6 +1072,34 @@ final class ListableReceiverTest extends TestCase
     }
 
     /**
+     * A listed decoding failure (Symfony Messenger 8.1 and later) names the stream message it was read from in one
+     * CopiedFromStreamStamp, whatever it carries: the deduplication id of the message it failed to decode may be inside
+     * its encoded payload, where the transport cannot read it (#232). This one's encoded envelope has no headers, so
+     * nothing outside the payload tells it has one, and it carries the stamp of an earlier listing, which the new one
+     * replaces.
+     */
+    public function testAListedDecodingFailureNamesTheMessageItWasReadFromWhateverItCarries(): void
+    {
+        if (!(new \ReflectionClass(MessageDecodingFailedException::class))->hasMethod('wrap')) {
+            self::markTestSkipped('The decoding failure as a message needs Symfony Messenger 8.1 or later.');
+        }
+
+        $this->store(1, 'failed', 'first');
+        $failure = MessageDecodingFailedException::wrap(['body' => 'the payload a worker could not decode'], 'Message class "Order" not found during decoding.')
+            ->with(new SentToFailureTransportStamp('orders'), new CopiedFromStreamStamp('older-stream', 9));
+        $this->stored[2] = ['subject' => 'failed', 'payload' => (string) $this->serializer->encode($failure)['body']];
+        $transport = $this->transport();
+
+        foreach (['all' => iterator_to_array($transport->all(), false)[1] ?? null, 'find' => $transport->find('2')] as $listing => $listed) {
+            self::assertInstanceOf(MessageDecodingFailedException::class, $listed?->getMessage(), $listing);
+            self::assertSame([[self::STREAM, 2]], array_map(
+                static fn (CopiedFromStreamStamp $stamp): array => [$stamp->stream, $stamp->sequence],
+                $listed?->all(CopiedFromStreamStamp::class) ?? [],
+            ), $listing);
+        }
+    }
+
+    /**
      * The skip of `messenger:failed:retry`, with Symfony's own command and failure listener, on a failure copy that
      * carries a deduplication id: the listener sends the listed envelope back to the failure transport, and the command
      * then deletes the original. The copy kept the original's Nats-Msg-Id, JetStream dropped it as a duplicate, and the
@@ -1132,6 +1162,43 @@ final class ListableReceiverTest extends TestCase
         $copy = $this->decodedAt(self::ORDERS_STREAM, 3);
         self::assertSame('order 1', self::nameOf($copy));
         self::assertNull($copy->last(SentToFailureTransportStamp::class));
+    }
+
+    /**
+     * A message a worker of "orders" (deduplicate: true) could not decode, its class not deployed there yet: from
+     * Symfony Messenger 8.1 on the delivery is the decoding failure, and Symfony's failure listener stores it in the
+     * failure transport, whose listing does not see the deduplication id inside its payload. The redispatch (8.2)
+     * decodes the payload through Symfony's DecodeFailedMessageMiddleware, whose message then carried the id of its
+     * first send, retry count 0 included: JetStream dropped it as a duplicate, and the ack() deleted the original
+     * (#232). Now the copy is stored next to the first send, under an id of its own.
+     */
+    #[RequiresMethod(FailedMessageRepository::class, 'redispatch')]
+    public function testARedispatchedMessageThatAWorkerCouldNotDecodeIsStoredOnItsTransport(): void
+    {
+        $orders = $this->ordersTransport(['deduplicate' => true]);
+        $failed = $this->transport();
+        $message = new \stdClass();
+        $message->name = 'order 1';
+        $orders->send(new Envelope($message));
+        $this->failTheUndecodableDeliveryOf(1, $orders, $failed);
+        self::assertSame([1], array_keys($this->stored), 'The failure copy is stored.');
+
+        $serializers = new ServiceLocator(['orders' => fn (): SerializerInterface => $this->serializer, 'failed' => fn (): SerializerInterface => $this->serializer]);
+        $bus = new MessageBus([
+            new DecodeFailedMessageMiddleware($serializers, ['failed']),
+            new SendMessageMiddleware(new SendersLocator([\stdClass::class => ['orders']], self::locatorOf($orders))),
+        ]);
+        $repository = new FailedMessageRepository(new ServiceLocator(['failed' => static fn (): NatsTransport => $failed]), 'failed', null, $bus);
+        $listed = $repository->find('1', 'failed') ?? self::fail('Not found');
+        self::assertInstanceOf(MessageDecodingFailedException::class, $listed->getMessage());
+
+        $repository->redispatch($listed, 'failed');
+
+        self::assertSame([], $this->stored, 'The original is deleted.');
+        self::assertSame([], $this->duplicates);
+        self::assertSame([1, 2], array_keys($this->otherStreams[self::ORDERS_STREAM]), 'The copy is stored next to the first send.');
+        self::assertSame($this->messageIdAt(self::ORDERS_STREAM, 1) . ':copy-of:' . self::STREAM . ':1', $this->messageIdAt(self::ORDERS_STREAM, 2));
+        self::assertSame('order 1', self::nameOf($this->decodedAt(self::ORDERS_STREAM, 2)));
     }
 
     /**
@@ -1280,6 +1347,29 @@ final class ListableReceiverTest extends TestCase
             new TransportMessageIdStamp(sprintf('$JS.ACK.%s.worker.1.%d.%d.0.0', self::ORDERS_STREAM, $sequence, $sequence)),
         );
         $dispatcher->dispatch(new WorkerMessageFailedEvent($delivery, 'orders', new \RuntimeException('the payment provider did not answer')));
+    }
+
+    /**
+     * A worker's delivery of the message stored at $sequence on "orders-stream" that the worker could not decode, its
+     * class not deployed there: the decoding failure that MessageDecodingFailedException::wrap() makes of the stored
+     * payload, as the transport's get() delivers it from Symfony Messenger 8.1 on (without the wire headers, which a
+     * signing serializer does not pass on either). Symfony's DecodeFailedMessageMiddleware fails it as unrecoverable,
+     * so the listeners of {@see failTheDeliveryOf()} send the failure copy at once.
+     */
+    private function failTheUndecodableDeliveryOf(int $sequence, NatsTransport $orders, NatsTransport $failed): void
+    {
+        $dispatcher = new EventDispatcher();
+        $dispatcher->addSubscriber(new AddErrorDetailsStampListener());
+        $dispatcher->addSubscriber(new SendFailedMessageForRetryListener(self::locatorOf($orders), self::locatorOf(new MultiplierRetryStrategy(1, 1000, 2))));
+        $dispatcher->addSubscriber(new SendFailedMessageToFailureTransportListener(self::locatorOf($failed)));
+
+        $error = 'Message class "Order" not found during decoding.';
+        self::assertArrayHasKey($sequence, $this->otherStreams[self::ORDERS_STREAM] ?? [], sprintf('Nothing is stored at %d on %s.', $sequence, self::ORDERS_STREAM));
+        $delivery = MessageDecodingFailedException::wrap(['body' => $this->otherStreams[self::ORDERS_STREAM][$sequence]['payload']], $error)->with(
+            new ReceivedStamp('orders'),
+            new TransportMessageIdStamp(sprintf('$JS.ACK.%s.worker.1.%d.%d.0.0', self::ORDERS_STREAM, $sequence, $sequence)),
+        );
+        $dispatcher->dispatch(new WorkerMessageFailedEvent($delivery, 'orders', new UnrecoverableMessageHandlingException($error)));
     }
 
     /**

@@ -241,7 +241,9 @@ apply only with the option on.
   An application-supplied stamp works with the option off too. Wire ID is
   `<id>:<subject>:<retry count>`, plus `:failed:<original receiver>` for a failure copy, and last
   `:copy-of:<stream>:<sequence>` from a `CopiedFromStreamStamp`, which `all()`/`find()` add only next to a
-  `DeduplicationIdStamp` (#230: the copies of a skip and a redispatch reused stored ids and were lost). The subject is
+  `DeduplicationIdStamp` and to a decoding failure, whatever it carries (#230: the copies of a skip and a redispatch
+  reused stored ids and were lost; #232: a decoding failure's id is inside its payload, which the transport cannot
+  read, and its redispatch reused the first send's). The subject is
   the resolved publish subject (topic, `NatsSubjectStamp`, or the received subject on a retry; the
   schedule target for a delayed message, never `{topic}.delayed.{uuid}`). JetStream deduplicates per
   stream; subject and original receiver prevent legitimate copies being dropped.

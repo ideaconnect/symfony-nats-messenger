@@ -9,8 +9,9 @@ use Symfony\Component\Messenger\Stamp\StampInterface;
 /**
  * Names the stream message an envelope was read from by {@see \IDCT\NatsMessenger\NatsTransport::all()} or
  * {@see \IDCT\NatsMessenger\NatsTransport::find()}: the stream and the sequence. The transport adds it only to an
- * envelope that carries a {@see DeduplicationIdStamp}, and appends the last one to the Nats-Msg-Id of every copy sent
- * of that envelope, as `:copy-of:<stream>:<sequence>` (#230).
+ * envelope that carries a {@see DeduplicationIdStamp} and to a decoding failure, whatever that carries, since the
+ * deduplication id of the message it failed to decode may be inside its encoded payload (#232). It appends the last one
+ * to the Nats-Msg-Id of every copy sent of that envelope, as `:copy-of:<stream>:<sequence>` (#230).
  *
  * Symfony sends such a copy and then deletes the message it was read from: the skip of `messenger:failed:retry` sends
  * it back to the failure transport, and a redispatch (`messenger:failed:retry --redispatch`,

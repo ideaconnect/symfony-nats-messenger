@@ -113,6 +113,27 @@ Feature: Listing, showing, retrying and removing messages on a NATS transport
     When I redispatch the failed message 1
     Then the failed message should have been redispatched to the NATS stream, which then holds 3 messages, from Symfony Messenger 8.2 on
 
+  # A worker that lacks the message's class (a release deployed after the one that sends it) cannot decode the message:
+  # from Symfony Messenger 8.1 on the transport delivers it as the decoding failure, which Symfony fails as
+  # unrecoverable and keeps in the failure transport. The redispatch (8.2) runs where the class is deployed: Symfony
+  # decodes the message there and sends it with the deduplication id and retry count of its first send, which the
+  # listing of the failure could not see inside its payload. JetStream dropped it as a duplicate of the first send, and
+  # the delete of the original lost the message (#232). The NATS stream holds the first send, then the copy as well.
+  # Before 8.1 the transport TERMs the message and the worker stops on the decode error; before 8.2 the steps check
+  # that messenger:failed:retry has no --redispatch.
+  @failed_messages @deduplicate
+  Scenario: With deduplicate a message the worker could not decode, redispatched by messenger:failed:retry, is stored on its transport
+    Given NATS server is running
+    And I have a messenger transport with failure transport configured, whose transport deduplicates and whose worker may lack the message class
+    And the NATS stream is set up
+    And the failure stream is set up
+    When I send 1 always-failing message
+    And I start a messenger consumer that lacks the message class and stops after 1 delivery
+    And I wait for the consumer to finish or timeout
+    Then the failure stream should hold the decoding failure of the message from Symfony Messenger 8.1 on, and the NATS stream the first send
+    When I redispatch the failed message 1
+    Then the message the worker could not decode should have been redispatched to the NATS stream, which then holds 2 messages, from Symfony Messenger 8.2 on
+
   # messenger:show came with Symfony Messenger 8.2; on the lowest CI leg's 7.4 the steps check that it does not exist.
   @failed_messages
   Scenario: messenger:show lists and shows the pending messages of a transport without consuming them
