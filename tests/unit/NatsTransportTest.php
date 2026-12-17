@@ -10471,6 +10471,28 @@ final class NatsTransportTest extends TestCase
     }
 
     /**
+     * A consumer without a filter takes every subject of the stream, so it is named, once, whatever number of filters
+     * the transport's consumer has.
+     */
+    public function testTheWorkQueueRefusalNamesAConsumerWithoutAFilterOnce(): void
+    {
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['additional_subjects' => ['test-extra.>']]);
+        $transport->setJetStreamContext($this->jetStreamRefusingTheWorkQueueConsumer(self::workQueueConsumerNotUnique(), [
+            self::workQueueConsumerNamed('everything', null),
+        ]));
+
+        try {
+            $transport->setup();
+            self::fail('setup() was expected to fail.');
+        } catch (\RuntimeException $exception) {
+            self::assertStringContainsString(
+                'and the consumer "everything" already reads the subjects of this transport\'s consumer "client" (test-topic, test-extra.>)',
+                $exception->getMessage(),
+            );
+        }
+    }
+
+    /**
      * The transport's own consumer and a consumer on another subject are not what took the subjects, so neither is
      * named, and with no other the message says "another consumer".
      */
