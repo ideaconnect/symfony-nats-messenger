@@ -142,6 +142,12 @@ composer nats:stop               # stop NATS
   tests build theirs with `TestNkeys` (and `.creds` files with `TestCredsFiles`), and `tests/nats/auth/generate.sh` makes
   the servers' at `composer nats:start`. An option stored in
   `NatsOptions` proves nothing about a login, which is how `jwt` and `nkey` shipped unable to log in.
+- **`without_consumer`: a transport nothing consumes.** `setup()` returns after the stream; `get()` throws;
+  `consumersFloorAndFilters()` answers floor 0 and the transport's own subjects without a consumer info read, so
+  `all()`/`find()` and the delete of a listed envelope work; `getMessageCount()` is the stream's count. The builder
+  refuses the consumer-only options and `stream_retention: interest` with it (an interest stream without a consumer
+  stores nothing), and `setup()` refuses a live interest stream. A new path that reads the consumer has to answer
+  for this mode too.
 - **Pull consumers + explicit ACK.** A message is only "processed" once ACK'd. This underpins
   `retry_handler` and shared-consumer load balancing.
 - **`get()` reads JetStream 408 and 404 as an empty pull** (no messages); other codes propagate. A

@@ -289,6 +289,96 @@ final class ListableReceiverTest extends TestCase
         self::assertSame(['first', 'second'], array_map(self::nameOf(...), iterator_to_array($this->transport()->all(), false)));
     }
 
+    /**
+     * With without_consumer no consumer is asked: every stored message on the transport's own subjects is listed, from
+     * the first sequence on, whatever floor or filters a consumer left on the stream has.
+     */
+    public function testAllWithoutConsumerListsWhatTheStreamStoresOnTheTransportsSubjects(): void
+    {
+        $this->floor = 5;
+        $this->filters = ['elsewhere'];
+        $this->store(1, 'failed', 'first');
+        $this->store(2, 'elsewhere', 'not this transport\'s');
+        $this->store(3, 'failed', 'third');
+
+        $envelopes = iterator_to_array($this->transport(['without_consumer' => true])->all(), false);
+
+        self::assertSame(['first', 'third'], array_map(self::nameOf(...), $envelopes));
+        self::assertSame(['1', '3'], array_map(self::idOf(...), $envelopes));
+        self::assertSame(['next failed 1', 'next failed 2', 'next failed 4'], $this->requests);
+    }
+
+    /**
+     * With without_consumer, find() reads a message by its sequence without a consumer info read, and takes only the
+     * transport's own subjects.
+     */
+    public function testFindWithoutConsumerReadsByTheSequenceAlone(): void
+    {
+        $this->floor = 5;
+        $this->filters = ['elsewhere'];
+        $this->store(1, 'failed', 'first');
+        $this->store(2, 'elsewhere', 'not this transport\'s');
+        $transport = $this->transport(['without_consumer' => true]);
+
+        self::assertSame('first', self::nameOf($transport->find('1') ?? self::fail('Message 1 was not found.')));
+        self::assertNull($transport->find('2'));
+        self::assertNull($transport->find('3'));
+        self::assertSame(['get 1', 'get 2', 'get 3'], $this->requests);
+    }
+
+    /**
+     * With without_consumer and auto_setup, a listing sets the stream up before it reads, as it does with a consumer.
+     */
+    public function testAllWithoutConsumerRunsAutoSetupBeforeItReads(): void
+    {
+        $this->store(1, 'failed', 'first');
+        $transport = $this->transport(['without_consumer' => true, 'auto_setup' => true]);
+
+        iterator_to_array($transport->all(), false);
+
+        self::assertSame(1, $transport->setups);
+    }
+
+    /**
+     * `messenger:failed:retry --force` on a transport without a consumer: each message is listed, handled once and
+     * deleted from the stream, and the command ends. No consumer is asked at any point.
+     */
+    public function testRetryingEveryFailedMessageWorksWithoutConsumer(): void
+    {
+        $this->store(1, 'failed', 'first', [new SentToFailureTransportStamp('async')]);
+        $this->store(2, 'failed', 'second', [new SentToFailureTransportStamp('async')]);
+        $transport = $this->transport(['without_consumer' => true]);
+
+        $handled = [];
+        $bus = new MessageBus([new HandleMessageMiddleware(new HandlersLocator([
+            \stdClass::class => [static function (\stdClass $message) use (&$handled): void {
+                $handled[] = $message->name;
+            }],
+        ]))]);
+
+        $tester = new CommandTester(new FailedMessagesRetryCommand('failed', new ServiceLocator(['failed' => static fn (): NatsTransport => $transport]), $bus, new EventDispatcher()));
+        $tester->execute(['--force' => true], ['interactive' => true]);
+
+        self::assertSame(['first', 'second'], $handled);
+        self::assertSame([], $this->stored);
+        self::assertNotContains('info', $this->requests);
+        $tester->assertCommandIsSuccessful();
+    }
+
+    /**
+     * reject() of a listed envelope, which is `messenger:failed:remove`, deletes the message without a consumer too.
+     */
+    public function testRejectingAListedMessageDeletesItWithoutConsumer(): void
+    {
+        $this->store(1, 'failed', 'first');
+        $transport = $this->transport(['without_consumer' => true]);
+
+        $transport->reject($this->onlyEnvelope($transport->all()));
+
+        self::assertSame([], $this->stored);
+        self::assertNotContains('info', $this->requests);
+    }
+
     public function testAllStartsAboveTheAckFloor(): void
     {
         $this->floor = 2;
@@ -1130,6 +1220,49 @@ final class ListableReceiverTest extends TestCase
         self::assertSame('orders', $copy->last(SentToFailureTransportStamp::class)?->getOriginalReceiverName());
         self::assertSame('the payment provider did not answer', $copy->last(ErrorDetailsStamp::class)?->getExceptionMessage());
         self::assertSame(0, RedeliveryStamp::getRetryCountFromEnvelope($copy));
+    }
+
+    /**
+     * The same skip on a failure transport without a consumer (without_consumer): the copy has an id of its own there
+     * too, it is stored and the original is deleted, and no consumer is asked at any point.
+     */
+    public function testASkippedMessageWithADeduplicationIdStaysInAFailureTransportWithoutConsumer(): void
+    {
+        $failed = $this->transport(['deduplicate' => true, 'without_consumer' => true]);
+        $this->sendAndFailOnOrders($this->ordersTransport(['deduplicate' => true]), $failed, 'order 1');
+        self::assertSame([1], array_keys($this->stored));
+
+        $tester = new CommandTester($this->retryCommand($failed));
+        $tester->setInputs(['skip']);
+        $tester->execute(['id' => ['1']], ['interactive' => true]);
+
+        $tester->assertCommandIsSuccessful();
+        self::assertSame([2], array_keys($this->stored), 'The copy is stored and the original deleted.');
+        self::assertSame([], $this->duplicates);
+        self::assertNotSame($this->messageIdAt(self::STREAM, 1), $this->messageIdAt(self::STREAM, 2));
+        self::assertSame('order 1', self::nameOf($this->decodedAt(self::STREAM, 2)));
+        self::assertNotContains('info', $this->requests);
+    }
+
+    /**
+     * A redispatch (Symfony Messenger 8.2) from a failure transport without a consumer: the message is read by its
+     * sequence alone, its copy is stored on the transport it failed on under an id of its own, and the original is
+     * deleted.
+     */
+    #[RequiresMethod(FailedMessageRepository::class, 'redispatch')]
+    public function testARedispatchedMessageWithADeduplicationIdLeavesAFailureTransportWithoutConsumer(): void
+    {
+        $orders = $this->ordersTransport(['deduplicate' => true]);
+        $failed = $this->transport(['without_consumer' => true]);
+        $this->sendAndFailOnOrders($orders, $failed, 'order 1');
+        $repository = $this->failedMessageRepository($failed, $orders);
+
+        $repository->redispatch($repository->find('1', 'failed') ?? self::fail('Not found'), 'failed');
+
+        self::assertSame([], $this->stored, 'The original is deleted.');
+        self::assertSame([1, 2, 3], array_keys($this->otherStreams[self::ORDERS_STREAM]), 'The copy is stored next to the first send and its retry.');
+        self::assertSame([], $this->duplicates);
+        self::assertNotContains('info', $this->requests);
     }
 
     /** @return iterable<string, array{bool, bool}> */

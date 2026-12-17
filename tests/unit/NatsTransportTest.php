@@ -3744,6 +3744,143 @@ final class NatsTransportTest extends TestCase
 
     }
 
+    /**
+     * With without_consumer, setup() creates the stream and nothing else: it neither reads nor creates a consumer.
+     */
+    public function testSetupWithoutConsumerCreatesTheStreamAlone(): void
+    {
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::once())
+            ->method('addStream')
+            ->with(self::streamConfigEquals([
+                'storage' => 'file',
+                'num_replicas' => 1,
+                'name' => 'test-stream',
+                'subjects' => ['test-topic'],
+            ]))
+            ->willReturn(Future::complete(new StreamInfo('test-stream', ['test-topic'], ['config' => ['retention' => 'limits']])));
+        $jetStream->expects(self::never())->method('getConsumer');
+        $jetStream->expects(self::never())->method('addConsumer');
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['without_consumer' => true]);
+        $transport->setJetStreamContext($jetStream);
+
+        $transport->setup();
+    }
+
+    /**
+     * With without_consumer, setup() of a stream that exists updates it and leaves its consumers alone.
+     */
+    public function testSetupWithoutConsumerUpdatesAnExistingStreamAlone(): void
+    {
+        $existing = new StreamInfo('test-stream', ['test-topic'], ['config' => ['name' => 'test-stream', 'subjects' => ['test-topic'], 'retention' => 'workqueue']]);
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->method('addStream')->willReturn(Future::error(new JetStreamException('stream name already in use', 400)));
+        $jetStream->method('getStream')->willReturn(Future::complete($existing));
+        $jetStream->expects(self::once())->method('updateStream')->willReturn(Future::complete($existing));
+        $jetStream->expects(self::never())->method('getConsumer');
+        $jetStream->expects(self::never())->method('addConsumer');
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['without_consumer' => true]);
+        $transport->setJetStreamContext($jetStream);
+
+        $transport->setup();
+    }
+
+    /**
+     * An update leaves an existing stream's retention as it was, so setup() refuses a live interest stream, which
+     * stores nothing without a consumer.
+     */
+    public function testSetupWithoutConsumerRefusesALiveInterestStream(): void
+    {
+        $existing = new StreamInfo('test-stream', ['test-topic'], ['config' => ['name' => 'test-stream', 'subjects' => ['test-topic'], 'retention' => 'interest']]);
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->method('addStream')->willReturn(Future::error(new JetStreamException('stream name already in use', 400)));
+        $jetStream->method('getStream')->willReturn(Future::complete($existing));
+        $jetStream->method('updateStream')->willReturn(Future::complete($existing));
+        $jetStream->expects(self::never())->method('addConsumer');
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['without_consumer' => true]);
+        $transport->setJetStreamContext($jetStream);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('NATS stream "test-stream" has interest retention, and this transport has no consumer (without_consumer): the stream keeps a message only for the consumers it has, so it would store nothing of what the transport sends. Use a stream with limits or work-queue retention, or remove the option.');
+
+        $transport->setup();
+    }
+
+    /**
+     * With without_consumer and auto_setup, a send sets the stream up once, without a consumer, and publishes.
+     */
+    public function testSendWithoutConsumerSetsUpTheStreamAloneAndPublishes(): void
+    {
+        $serializer = $this->createStub(SerializerInterface::class);
+        $serializer->method('encode')->willReturn(['body' => 'encoded']);
+
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::once())->method('addStream')->willReturn(Future::complete());
+        $jetStream->expects(self::never())->method('getConsumer');
+        $jetStream->expects(self::never())->method('addConsumer');
+        $jetStream->expects(self::exactly(2))->method('publish')->with('test-topic', 'encoded')->willReturn(Future::complete());
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['without_consumer' => true, 'auto_setup' => true], $serializer);
+        $transport->setJetStreamContext($jetStream);
+
+        $transport->send(new Envelope(new \stdClass()));
+        $transport->send(new Envelope(new \stdClass()));
+    }
+
+    /**
+     * With without_consumer, get() refuses before it sets anything up or pulls: nothing consumes such a transport.
+     */
+    public function testGetWithoutConsumerRefusesAndPullsNothing(): void
+    {
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::never())->method('addStream');
+        $jetStream->expects(self::never())->method('fetchBatch');
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['without_consumer' => true, 'auto_setup' => true]);
+        $transport->setJetStreamContext($jetStream);
+
+        $this->expectException(TransportException::class);
+        $this->expectExceptionMessage('NATS stream "test-stream" has no consumer of this transport (without_consumer), so the transport cannot be consumed. It is sent to, and its messages are read with messenger:failed:show, messenger:failed:retry and messenger:failed:remove. To consume it, remove the option and run messenger:setup-transports.');
+
+        iterator_to_array($transport->get());
+    }
+
+    /**
+     * With without_consumer, the message count is the stream's, and no consumer is asked.
+     */
+    public function testGetMessageCountWithoutConsumerIsTheStreamsCount(): void
+    {
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::never())->method('getConsumer');
+        $jetStream->expects(self::once())
+            ->method('getStream')
+            ->with('test-stream')
+            ->willReturn(Future::complete(new StreamInfo('test-stream', ['test-topic'], ['state' => ['messages' => 4]])));
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['without_consumer' => true]);
+        $transport->setJetStreamContext($jetStream);
+
+        self::assertSame(4, $transport->getMessageCount());
+    }
+
+    /**
+     * With without_consumer, a stream that cannot be read counts as 0, as an empty queue does, with one request.
+     */
+    public function testGetMessageCountWithoutConsumerIsZeroWhenTheStreamCannotBeRead(): void
+    {
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::never())->method('getConsumer');
+        $jetStream->expects(self::once())->method('getStream')->willReturn(Future::error(new JetStreamException('stream not found', 404)));
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['without_consumer' => true]);
+        $transport->setJetStreamContext($jetStream);
+
+        self::assertSame(0, $transport->getMessageCount());
+    }
+
     public function testSetupPassesConfiguredStreamOptions(): void
     {
         $jetStream = $this->createMock(JetStreamContext::class);

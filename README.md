@@ -921,6 +921,10 @@ framework:
         options:
           # Consumer Configuration
           consumer: 'my-consumer'           # Consumer group name (default: 'client')
+          without_consumer: false           # true: setup creates the stream and no consumer, and the
+                                            # transport cannot be consumed. For a transport that is only
+                                            # sent to and read by id, such as a failure transport no worker
+                                            # consumes. See "Provisioning the Stream & Consumer".
           additional_subjects: null         # Subject patterns the stream and this consumer cover next to
                                             # the topic, so a message stamped with NatsSubjectStamp reaches
                                             # the same consumer (list, or comma-separated in the DSN).
@@ -3274,6 +3278,52 @@ framework:
       nats_transport:
         dsn: 'nats-jetstream://localhost/my-stream/my-topic?auto_setup=true'
 ```
+
+**Without a consumer (`without_consumer`).** A transport that no worker consumes needs no durable consumer: a
+failure transport that Symfony only sends to, and that is read with `messenger:failed:show` or another tool. With
+`without_consumer: true`, `messenger:setup-transports` and `auto_setup` create or update the stream and stop there.
+
+```yaml
+framework:
+  messenger:
+    failure_transport: failed
+    transports:
+      failed:
+        dsn: 'nats-jetstream://localhost/failed-stream/failed'
+        options:
+          without_consumer: true
+          auto_setup: true
+          stream_retention: limits
+          stream_max_age: 2592000   # 30 days
+        retry_strategy:
+          max_retries: 0
+```
+
+In the DSN it is `?without_consumer=true`. It defaults to `false`, and without it nothing changes.
+
+| With `without_consumer` | What happens |
+|---|---|
+| `messenger:setup-transports`, `auto_setup` | the stream is created or updated; no consumer is created, read or changed |
+| sending, the failure transport's copy | as before |
+| `messenger:failed:show`, `messenger:show` | list every message the stream stores on the transport's topic and `additional_subjects`, oldest first; with a consumer the listing starts at its ack floor |
+| `messenger:failed:retry`, `messenger:failed:remove` | as before: the message is read by its stream sequence and deleted from the stream when Symfony is done with it |
+| `messenger:stats` | the number of messages the stream stores (a delayed message that waits counts too) |
+| `messenger:consume` | fails with a `TransportException` that names the option |
+
+- **What is refused.** The builder refuses, next to the option, what only a consumer would use: `consumer`,
+  `retry_handler: nats`, `retry_via`, a positive `nak_delay`, `ack_wait`, `max_deliver`, `backoff`,
+  `max_ack_pending`, `inactive_threshold`, `replay_policy` and `ack_sync`. The error names the ones that are set.
+- **Not on an interest stream.** An interest stream keeps a message only for the consumers it has. Without one it
+  acknowledges the publish and stores nothing (measured on NATS 2.12.15). The builder refuses
+  `stream_retention: interest` with the option, and `setup()` refuses a stream that already exists with interest
+  retention. A `limits` or `workqueue` stream keeps what is sent.
+- **A consumer that already exists stays.** Turning the option on for a stream an earlier setup gave a consumer
+  does not delete that consumer, and the listing does not read it. Delete it yourself if you do not want it
+  (`nats consumer rm <stream> <consumer>`).
+- **Back to a consumer.** Remove the option and run `messenger:setup-transports`. The consumer is created with
+  `deliver_policy=all`, so a worker then receives every message the stream still stores.
+
+> **Tested by:** `testBuildReadsWithoutConsumer`, `testBuildRefusesWhatOnlyAConsumerUsesWithoutConsumer`, `testBuildRefusesAnInterestStreamWithoutConsumer`, `testSetupWithoutConsumerCreatesTheStreamAlone`, `testSetupWithoutConsumerRefusesALiveInterestStream`, `testGetWithoutConsumerRefusesAndPullsNothing`, `testGetMessageCountWithoutConsumerIsTheStreamsCount`, `testAllWithoutConsumerListsWhatTheStreamStoresOnTheTransportsSubjects`, `testRetryingEveryFailedMessageWorksWithoutConsumer`, `nats_without_consumer.feature`
 
 > **Note on retention & storage:** `stream_retention` and `stream_storage` are fixed when the stream is
 > created - NATS rejects changing either on an existing stream. On the update path the transport

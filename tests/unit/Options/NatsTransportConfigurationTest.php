@@ -287,6 +287,30 @@ final class NatsTransportConfigurationTest extends TestCase
         self::assertSame(30.0, $defaults->pingAfterIdleSeconds());
     }
 
+    /** A configuration built without the argument has a consumer: the default of without_consumer is false. */
+    public function testWithoutConsumerAccessorReturnsConstructorValue(): void
+    {
+        $without = new NatsTransportConfiguration(
+            topic: 'topic',
+            streamName: 'stream',
+            client: new NatsClient(),
+            options: [],
+            natsRetryHandlerEnabled: false,
+            withoutConsumer: true,
+        );
+
+        $default = new NatsTransportConfiguration(
+            topic: 'topic',
+            streamName: 'stream',
+            client: new NatsClient(),
+            options: [],
+            natsRetryHandlerEnabled: false,
+        );
+
+        self::assertTrue($without->isWithoutConsumer());
+        self::assertFalse($default->isWithoutConsumer());
+    }
+
     public function testAutoSetupAccessorReturnsConstructorValue(): void
     {
         $enabled = new NatsTransportConfiguration(

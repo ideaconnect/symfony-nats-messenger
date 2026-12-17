@@ -823,6 +823,36 @@ Runs against `nats-stale` (port 4225, `tests/nats/nats-stale.conf`), a test serv
 | **`ping_after_idle`** | A message sent after the server dropped the idle connection goes out (one process sends, idles 5 s, sends again: both stored; on 5.1.0 the second send failed with 'Stale Connection') |
 | **Control, check off** | Without the check the message sent after the server dropped the connection fails (`ping_after_idle: 0`: the second send fails, 1 stored), which shows the server really dropped it |
 
+### Without a Consumer (`without_consumer`)
+
+The option that sets a transport up without a consumer, for one that is only sent to and read by id.
+
+- `tests/unit/Options/NatsTransportConfigurationBuilderTest.php`: `testBuildReadsWithoutConsumer` (off by default, read
+  from the DSN and the options), `testBuildAcceptsTheStreamAndPublishOptionsWithoutConsumer`,
+  `testBuildRefusesWhatOnlyAConsumerUsesWithoutConsumer` (each consumer-only option, from the options and from the DSN,
+  and several named in a fixed order), `testBuildRefusesAnInterestStreamWithoutConsumer`,
+  `testBuildKeepsTheConsumersOptionsWithoutTheOption`.
+- `tests/unit/Options/NatsTransportConfigurationTest.php`: `testWithoutConsumerAccessorReturnsConstructorValue` (the
+  constructor's default is a transport with a consumer).
+- `tests/unit/NatsTransportTest.php`: `testSetupWithoutConsumerCreatesTheStreamAlone`,
+  `testSetupWithoutConsumerUpdatesAnExistingStreamAlone`, `testSetupWithoutConsumerRefusesALiveInterestStream`,
+  `testSendWithoutConsumerSetsUpTheStreamAloneAndPublishes`, `testGetWithoutConsumerRefusesAndPullsNothing`,
+  `testGetMessageCountWithoutConsumerIsTheStreamsCount`,
+  `testGetMessageCountWithoutConsumerIsZeroWhenTheStreamCannotBeRead`. The JetStream mock expects no `getConsumer` and
+  no `addConsumer`.
+- `tests/unit/ListableReceiverTest.php`: `testAllWithoutConsumerListsWhatTheStreamStoresOnTheTransportsSubjects`,
+  `testFindWithoutConsumerReadsByTheSequenceAlone`, `testAllWithoutConsumerRunsAutoSetupBeforeItReads`,
+  `testRetryingEveryFailedMessageWorksWithoutConsumer` (Symfony's `FailedMessagesRetryCommand`),
+  `testRejectingAListedMessageDeletesItWithoutConsumer`,
+  `testASkippedMessageWithADeduplicationIdStaysInAFailureTransportWithoutConsumer` and
+  `testARedispatchedMessageWithADeduplicationIdLeavesAFailureTransportWithoutConsumer` (the copy of a skip or a
+  redispatch has an id of its own on a consumer-less failure stream too, #230). The double's consumer info has a floor and filters that would
+  hide the messages, and the tests assert that it is never asked.
+- `tests/functional/features/nats_without_consumer.feature`: two scenarios on a real server. The failure transport of
+  the test app has `without_consumer=true`: its stream has no consumer after the setup, after the worker's failure
+  copies and after `messenger:failed:show`, `messenger:failed:retry` and `messenger:failed:remove`, which all work; and
+  `messenger:consume` on it is refused with the transport's message.
+
 ### Failed Messages (`tests/functional/features/nats_failed_messages.feature`)
 
 Symfony's own `messenger:failed:show`, `messenger:failed:retry`, `messenger:failed:remove` and `messenger:show`, run

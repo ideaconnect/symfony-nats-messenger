@@ -1756,6 +1756,108 @@ final class NatsTransportConfigurationBuilderTest extends TestCase
         self::assertFalse($builder->build(self::VALID_DSN . '?deduplicate=true', ['deduplicate' => false])->isDeduplicationEnabled());
     }
 
+    /**
+     * without_consumer is off by default and read from the DSN query and the options, the options first.
+     */
+    public function testBuildReadsWithoutConsumer(): void
+    {
+        $builder = new NatsTransportConfigurationBuilder();
+
+        self::assertFalse($builder->build(self::VALID_DSN)->isWithoutConsumer());
+        self::assertTrue($builder->build(self::VALID_DSN, ['without_consumer' => true])->isWithoutConsumer());
+        self::assertTrue($builder->build(self::VALID_DSN . '?without_consumer=true')->isWithoutConsumer());
+        self::assertFalse($builder->build(self::VALID_DSN . '?without_consumer=true', ['without_consumer' => false])->isWithoutConsumer());
+    }
+
+    /**
+     * The options of a failure transport nothing consumes, as an application writes them: a limits stream with an age,
+     * replicas, auto_setup, deduplicate and scheduled_messages are all the stream's or the publish's.
+     */
+    public function testBuildAcceptsTheStreamAndPublishOptionsWithoutConsumer(): void
+    {
+        $configuration = (new NatsTransportConfigurationBuilder())->build(self::VALID_DSN, [
+            'without_consumer' => true,
+            'auto_setup' => true,
+            'scheduled_messages' => true,
+            'deduplicate' => true,
+            'stream_retention' => 'limits',
+            'stream_max_age' => 2592000,
+            'stream_replicas' => 3,
+            'batching' => 5,
+            'max_batch_timeout' => 2,
+            'nak_delay' => 0,
+        ]);
+
+        self::assertTrue($configuration->isWithoutConsumer());
+        self::assertTrue($configuration->isAutoSetupEnabled());
+    }
+
+    /**
+     * With without_consumer, what only a consumer would use is refused, by name: from the options and from the DSN query.
+     *
+     * @param array<string, mixed> $options
+     */
+    #[DataProvider('consumerOnlyOptionsProvider')]
+    public function testBuildRefusesWhatOnlyAConsumerUsesWithoutConsumer(string $query, array $options, string $named): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('The without_consumer option sets up a transport that nothing consumes: its stream gets no consumer, and get() refuses. Remove what only a consumer would use: ' . $named . '.');
+
+        (new NatsTransportConfigurationBuilder())->build(self::VALID_DSN . $query, $options + ['without_consumer' => true]);
+    }
+
+    /** @return iterable<string, array{string, array<string, mixed>, string}> */
+    public static function consumerOnlyOptionsProvider(): iterable
+    {
+        yield 'consumer in the options' => ['', ['consumer' => 'failed'], 'consumer'];
+        yield 'consumer in the DSN' => ['?consumer=failed', [], 'consumer'];
+        yield 'the default consumer name, written out' => ['', ['consumer' => 'client'], 'consumer'];
+        yield 'nats mode' => ['', ['retry_handler' => 'nats'], 'retry_handler'];
+        yield 'retry_via copy' => ['', ['retry_via' => 'copy'], 'retry_via'];
+        yield 'retry_via nak' => ['?retry_via=nak', [], 'retry_via'];
+        yield 'ack_wait' => ['', ['ack_wait' => 30], 'ack_wait'];
+        yield 'max_deliver' => ['', ['max_deliver' => 5], 'max_deliver'];
+        yield 'backoff' => ['', ['backoff' => [1, 2]], 'backoff'];
+        yield 'max_ack_pending' => ['', ['max_ack_pending' => 10], 'max_ack_pending'];
+        yield 'inactive_threshold' => ['', ['inactive_threshold' => 60], 'inactive_threshold'];
+        yield 'replay_policy' => ['', ['replay_policy' => 'instant'], 'replay_policy'];
+        yield 'nak_delay' => ['', ['nak_delay' => 0.5], 'nak_delay'];
+        yield 'ack_sync' => ['?ack_sync=true', [], 'ack_sync'];
+        yield 'several, in a fixed order' => ['?consumer=failed', ['ack_sync' => true, 'max_deliver' => 5, 'retry_handler' => 'nats', 'nak_delay' => 2], 'consumer, retry_handler, max_deliver, nak_delay, ack_sync'];
+    }
+
+    /**
+     * An interest stream stores nothing without a consumer, so the two are refused together; limits and work-queue
+     * streams keep what is sent.
+     */
+    public function testBuildRefusesAnInterestStreamWithoutConsumer(): void
+    {
+        $builder = new NatsTransportConfigurationBuilder();
+        self::assertTrue($builder->build(self::VALID_DSN, ['without_consumer' => true, 'stream_retention' => 'workqueue'])->isWithoutConsumer());
+        self::assertTrue($builder->build(self::VALID_DSN, ['without_consumer' => true, 'stream_retention' => 'limits'])->isWithoutConsumer());
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage("The without_consumer option cannot be combined with stream_retention 'interest': an interest stream keeps a message only for the consumers it has, so without one it would store nothing of what is sent. Use 'limits' or 'workqueue'.");
+
+        $builder->build(self::VALID_DSN, ['without_consumer' => true, 'stream_retention' => 'interest']);
+    }
+
+    /**
+     * Without the option nothing of this is refused: the consumer's options and an interest stream stay as they were.
+     */
+    public function testBuildKeepsTheConsumersOptionsWithoutTheOption(): void
+    {
+        $configuration = (new NatsTransportConfigurationBuilder())->build(self::VALID_DSN . '?without_consumer=false', [
+            'consumer' => 'failed',
+            'max_deliver' => 5,
+            'ack_wait' => 30,
+            'stream_retention' => 'interest',
+        ]);
+
+        self::assertFalse($configuration->isWithoutConsumer());
+        self::assertSame('failed', $configuration->consumer());
+    }
+
     public function testDefaultOptionsCoversAllTransportOptionCases(): void
     {
         $reflection = new \ReflectionClass(NatsTransportConfigurationBuilder::class);

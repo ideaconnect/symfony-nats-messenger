@@ -46,6 +46,7 @@ final readonly class NatsTransportConfiguration
         private bool $autoSetupEnabled = false,
         private bool $deduplicationEnabled = false,
         private ?CredentialsFile $credentialsFile = null,
+        private bool $withoutConsumer = false,
     ) {
     }
 
@@ -589,6 +590,17 @@ final readonly class NatsTransportConfiguration
     public function isAckSyncEnabled(): bool
     {
         return $this->ackSyncEnabled;
+    }
+
+    /**
+     * Returns true when the transport has no consumer (without_consumer): {@see NatsTransport::setup()} creates the
+     * stream alone, get() refuses, and the messages are listed from the stream itself. For a transport that is only
+     * sent to and read with Symfony's `messenger:failed:*` commands or another tool, such as a failure transport no
+     * worker consumes.
+     */
+    public function isWithoutConsumer(): bool
+    {
+        return $this->withoutConsumer;
     }
 
     /**
