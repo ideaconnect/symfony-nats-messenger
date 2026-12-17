@@ -3257,7 +3257,8 @@ again only if JetStream reports the stream or consumer as missing during a pull 
 removed an idle consumer that hit `inactive_threshold`), after `close()`, or after the transport dialled
 again because the connection was lost (see [Losing the Connection](#losing-the-connection)). It defaults
 to **`false`**, so unless you opt in, provisioning stays explicit (no hidden stream/consumer creation on
-the hot path).
+the hot path). An application that only sends to a transport another application consumes keeps it off: see
+[An Application That Only Sends](#an-application-that-only-sends).
 
 > ⚠️ **Re-provisioning replays the stream.** A durable consumer holds the acknowledgement state, so when
 > one is lost that state is gone with it. The replacement is created with `deliver_policy=all` and will
@@ -3355,6 +3356,71 @@ framework:
 > two are staged. See [Stream Placement](#stream-placement) for the steps.
 
 > **Tested by:** `testSetupCreatesStreamAndConsumer`, `testSetupPassesConfiguredStreamOptions`, `testSetupPassesNewStreamPolicyOptions`, `testSetupPassesNewConsumerOptions`, `testSetupPassesStreamPlacementOnCreate`, `testSetupUpdateAppliesConfiguredStreamPlacementToAnExistingStream`, `testSetupUpdatePreservesServerStreamPlacementWhenNotConfigured`, `testAutoSetupProvisionsOnFirstSendOnce`, `testAutoSetupProvisionsOnFirstGet`, `testAutoSetupDisabledByDefaultDoesNotProvisionOnSend`, `testSetupUpdatesExistingStreamMergesSubjectsAndPreservesServerConfig`, `testSetupSendsTheLiveConsumerMetadataBackWithTheServersEntries`, `testSetupSendsNoConsumerMetadataWhenTheLiveConsumerHasNone`, `testSetupSendsConsumerMetadataNamedZeroAndOneAsAMap`, `testSetupSendsAConsumerMetadataNameThatStartsWithANulByte`, `testSetupSendsNoConsumerMetadataOrDescriptionWithoutAConsumer`, `testSetupSendsTheConsumerMetadataOfTheLookupThatAnswered`, `testSetupSendsTheLiveConsumerDescriptionBack`, `testSetupSendsNoConsumerDescriptionWhenTheLiveConsumerHasNone`, Behat scenarios `Setup NATS stream with max age configuration`, `Setup command handles existing streams gracefully`, `Custom consumer name is registered in JetStream`, and `Setup again keeps the consumer metadata and the consumer description another client wrote`
+
+#### An Application That Only Sends
+
+When an application only sends messages to a transport that another application consumes, which Symfony Messenger
+8.3 marks with `consumable: false` ([symfony/symfony#67688](https://github.com/symfony/symfony/pull/67688)), leave
+`auto_setup` off for that transport (the default) and do not run `messenger:setup-transports` for it. The application
+that consumes sets the stream and its consumer up. Symfony's `consumable` setting does not reach the transport, so the
+transport cannot tell such an application from a worker by itself.
+
+```yaml
+# The application that only sends: auto_setup stays off, and messenger:setup-transports does not run for it.
+framework:
+  messenger:
+    transports:
+      orders:
+        dsn: 'nats-jetstream://localhost/orders/orders.created'
+```
+
+```yaml
+# The application that consumes: it sets the stream and its consumer up.
+framework:
+  messenger:
+    transports:
+      orders:
+        dsn: 'nats-jetstream://localhost/orders/orders.created?auto_setup=true'
+        options:
+          consumer: 'orders-worker'
+          stream_retention: 'workqueue'
+```
+
+Until the consuming application has set the stream up, a send with `auto_setup` off fails and stores nothing:
+`send()` throws the client's `IDCT\NATS\Exception\JetStreamException` with code 503, `No JetStream responder for
+subject orders.created (the subject is not bound to a stream, or JetStream is not enabled)` (measured on NATS 2.10.29
+and 2.15.4). Set the consuming application up first.
+
+**With `auto_setup` on**, the first `send()` of the sending application runs the same `setup()` as a worker. Besides
+the stream, it creates that transport's durable consumer, named by `consumer` (`client` by default), and nothing reads
+from it. Measured on NATS 2.10.29 and 2.15.4, with the consuming application's consumer named `worker` and a sending
+transport without a `consumer` option:
+
+| Retention | What happens |
+|---|---|
+| `workqueue` | A work-queue stream lets only one consumer read a subject. When `worker` exists, NATS refuses `client` (err_code 10100), so every `send()` fails and nothing is published. When the sender comes first, `client` takes the subjects: the worker's `setup()` and every `get()` with `auto_setup` fail with the same refusal, and the messages wait in `client`. The refusal names the consumer that reads the subjects and the ways out. Deleting a `client` that a sending application created is safe: its undelivered messages stay in the stream, and `worker` reads them. |
+| `interest` | NATS accepts `client`, and nothing acknowledges on it: the stream keeps every message after `worker` has acknowledged it, until the stream's limits remove it. |
+| `limits` | `client` stays, with every message pending on it. |
+
+An application that both sends and consumes on its own consumer, as in
+[Strategy B](#-strategy-b-different-consumers-any-batching), keeps `auto_setup` as it is: on an interest stream, the
+consumer its first send creates is what keeps its messages until its worker first runs. A stream with interest
+retention stores nothing for a consumer that does not exist yet.
+
+The setup of a send also writes the sending transport's configuration over what the consuming application set up
+(measured on NATS 2.10.29 and 2.15.4):
+
+- **The stream's limits.** An existing stream is updated with the sending transport's stream options, and
+  `stream_max_age`, `stream_max_bytes`, `stream_max_messages` and `stream_max_messages_per_subject` are always written:
+  the ones the sending transport leaves unset are lifted to unlimited. After a worker's setup with `stream_max_age:
+  86400`, `stream_max_messages: 1000`, `stream_max_bytes: 1048576` and `stream_max_messages_per_subject: 100`, the
+  first send of a transport without them left `max_age` 0 and the other three -1.
+- **The consumer's options, under a shared consumer name.** NATS takes setup's request for a consumer that exists as
+  an update that replaces its options with the sending transport's. A sender with the worker's `consumer` name and
+  without its consumer options turned the worker's `max_deliver` 5, `ack_wait` 60 s and `max_ack_pending` 7 into -1,
+  30 s and 1000.
+
+> **Tested by:** `testSetupNamesTheConsumerThatReadsTheWorkQueueSubjects`, `testSendWithAutoSetupNamesTheConsumerThatReadsTheWorkQueueSubjects`, `testGetWithAutoSetupNamesTheConsumerThatReadsTheWorkQueueSubjects`, `testTheWorkQueueRefusalNamesAConsumerThatReadsAnAdditionalSubject`, `testTheWorkQueueRefusalNamesAConsumerWithoutAFilterOnce`, `testTheWorkQueueRefusalNamesNeitherTheOwnConsumerNorOneOnAnotherSubject`, `testAWorkQueueRefusalWhoseConsumerListFailsNamesNoConsumer`, `testAnotherConsumerRefusalThanTheWorkQueueOneReadsNoConsumerList`, `testAMoveAndScaleRejectionReadsNoConsumerListUnlikeTheWorkQueueRefusal`, Behat scenarios `A send with auto setup next to the worker's consumer on a work-queue stream fails naming it` and `An application that only sends with auto setup off leaves the <retention> stream to the worker's consumer`
 
 ### Delayed / Scheduled Messages
 

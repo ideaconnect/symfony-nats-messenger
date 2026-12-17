@@ -44,6 +44,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   covers every decoding failure you redispatch. Tested by a listing and a redispatch test in `ListableReceiverTest`, a
   Behat scenario in `nats_failed_messages.feature` whose consumer cannot decode the message, and a step of
   `examples/failed-messages.php`.
+- **The refusal of a consumer on a work-queue stream whose subjects another consumer reads names that consumer and the
+  ways out (#237).** With `auto_setup`, the first `send()` of an application that only sends runs the same `setup()`
+  as a worker and creates the transport's own consumer (`client` by default). On a work-queue stream whose subjects
+  the consuming application's consumer already reads, NATS refuses it with err_code 10100 ("filtered consumer not
+  unique on workqueue stream"), so every send failed; in the other order the worker's `setup()` and every `get()` with
+  `auto_setup` failed, and the messages waited in the sender's consumer (measured on nats-server 2.15.4 and 2.10.29).
+  The `RuntimeException` named neither the consumer nor the option. On this refusal only, `setup()` (and so a send's
+  or a get's `auto_setup` and `messenger:setup-transports`) now reads the stream's consumer list once and names every
+  other consumer whose filters take one of the transport's, says that a work-queue stream lets one consumer read a
+  subject, and gives the ways out: `auto_setup` off for a transport that only sends, deleting a consumer a sending
+  application created (its undelivered messages stay in the stream), or the same `consumer` name with the same
+  options. A list that fails or is refused leaves the names out. The server's words and the client's exception as
+  previous stay; what a send's setup creates does not change. Tested by unit tests in `NatsTransportTest` and a Behat
+  scenario in `nats_auto_setup.feature`.
 
 ### Testing & CI
 
@@ -69,6 +83,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `KeepaliveReceiverInterface` and `CloseableTransportInterface` and what they plug into
   (`messenger:consume --keepalive` and the Worker's `close()` when it stops), as the README, AGENTS.md and CLAUDE.md
   list them, and the table of `NatsTransport`'s methods gains rows for `keepalive()` and `close()` (#221).
+- **README: "An Application That Only Sends" (#237)**, under "Provisioning the Stream & Consumer", for a transport
+  another application consumes (Symfony Messenger 8.3's `consumable: false`): leave `auto_setup` off for it and run
+  no `messenger:setup-transports` for it; what a send to a stream that does not exist yet throws then (a 503
+  `JetStreamException`, nothing stored); what happens with `auto_setup` on, per retention; and what a send's setup
+  writes over the consuming application's: the stream's limits, with the unset ones lifted to unlimited, and under a
+  shared consumer name the consumer's options. The `auto_setup` paragraph points to it. A Behat scenario outline in
+  `nats_auto_setup.feature` runs that configuration on a work-queue and an interest stream.
 
 ## [5.18.2] - 2026-12-10
 
