@@ -10361,6 +10361,292 @@ final class NatsTransportTest extends TestCase
     }
 
     /**
+     * nats-server refuses a consumer whose filters overlap another consumer's on a stream with work-queue retention
+     * with err_code 10100 (#237), which is what the setup of an application that only sends meets next to the worker's
+     * consumer. setup() reads the stream's consumer list on this refusal and names the one that reads the subjects,
+     * neither the transport's own consumer nor one on another subject, and gives the ways out. The setup command's
+     * RuntimeException keeps the server's wording and the client exception as its previous.
+     */
+    public function testSetupNamesTheConsumerThatReadsTheWorkQueueSubjects(): void
+    {
+        $rejection = self::workQueueConsumerNotUnique();
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, []);
+        $transport->setJetStreamContext($this->jetStreamRefusingTheWorkQueueConsumer($rejection, [
+            self::workQueueConsumerNamed('audit', 'other-topic'),
+            self::workQueueConsumerNamed('client', 'test-topic'),
+            self::workQueueConsumerNamed('worker', 'test-topic'),
+        ]));
+
+        try {
+            $transport->setup();
+            self::fail('setup() was expected to fail.');
+        } catch (\RuntimeException $exception) {
+            self::assertSame(
+                "Failed to setup NATS stream 'test-stream': filtered consumer not unique on workqueue stream. A stream"
+                . ' with work-queue retention lets only one consumer read a subject, and the consumer "worker" already'
+                . ' reads the subjects of this transport\'s consumer "client" (test-topic). Ways out: (a) a transport that'
+                . ' only sends needs no consumer: turn auto_setup off for it, and let the application that consumes set'
+                . ' the stream up; (b) if "worker" was created by an application that only sends, delete it: its'
+                . ' undelivered messages stay in the stream, and this transport\'s consumer then reads them; (c) if both'
+                . ' applications are meant to read the same messages, set this transport\'s consumer option to "worker",'
+                . ' with every consumer and stream option the same as the other application\'s. With auto_setup every'
+                . ' send() and get() repeats this setup and fails until one of these is done.',
+                $exception->getMessage(),
+            );
+            self::assertSame(0, $exception->getCode());
+            self::assertSame($rejection, $exception->getPrevious());
+            self::assertSame(10100, $rejection->getErrCode());
+        }
+    }
+
+    /**
+     * The send of an application that only sends, with auto_setup, next to the worker's consumer on a work-queue
+     * stream: the send fails with the same message, from the setup it runs, and publishes nothing.
+     */
+    public function testSendWithAutoSetupNamesTheConsumerThatReadsTheWorkQueueSubjects(): void
+    {
+        $serializer = $this->createStub(SerializerInterface::class);
+        $serializer->method('encode')->willReturn(['body' => 'encoded']);
+
+        $rejection = self::workQueueConsumerNotUnique();
+        $jetStream = $this->jetStreamRefusingTheWorkQueueConsumer($rejection, [self::workQueueConsumerNamed('worker', 'test-topic')]);
+        $jetStream->expects(self::never())->method('publish');
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['auto_setup' => true], $serializer);
+        $transport->setJetStreamContext($jetStream);
+
+        try {
+            $transport->send(new Envelope(new \stdClass()));
+            self::fail('send() was expected to fail while provisioning.');
+        } catch (\RuntimeException $exception) {
+            self::assertWorkQueueRefusalNames('worker', $exception, $rejection);
+        }
+    }
+
+    /**
+     * The worker's side: a get() with auto_setup on a work-queue stream whose subjects the consumer of an application
+     * that only sends took first fails with the same message, naming that consumer, and pulls nothing.
+     */
+    public function testGetWithAutoSetupNamesTheConsumerThatReadsTheWorkQueueSubjects(): void
+    {
+        $rejection = self::workQueueConsumerNotUnique();
+        $jetStream = $this->jetStreamRefusingTheWorkQueueConsumer($rejection, [self::workQueueConsumerNamed('client', 'test-topic')]);
+        $jetStream->expects(self::never())->method('fetchBatch');
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['auto_setup' => true, 'consumer' => 'worker']);
+        $transport->setJetStreamContext($jetStream);
+
+        try {
+            iterator_to_array($transport->get());
+            self::fail('get() was expected to fail while provisioning.');
+        } catch (\RuntimeException $exception) {
+            self::assertWorkQueueRefusalNames('client', $exception, $rejection);
+            self::assertStringContainsString('the subjects of this transport\'s consumer "worker" (test-topic)', $exception->getMessage());
+        }
+    }
+
+    /**
+     * Every consumer that reads one of the transport's filters is named, also one that takes an additional_subjects
+     * entry and not the topic, whatever form its filters have.
+     */
+    public function testTheWorkQueueRefusalNamesAConsumerThatReadsAnAdditionalSubject(): void
+    {
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['additional_subjects' => ['test-extra.>']]);
+        $transport->setJetStreamContext($this->jetStreamRefusingTheWorkQueueConsumer(self::workQueueConsumerNotUnique(), [
+            self::workQueueConsumerNamed('worker', 'test-topic'),
+            self::workQueueConsumerNamed('legacy', null, ['other-topic', 'test-extra.>']),
+        ]));
+
+        try {
+            $transport->setup();
+            self::fail('setup() was expected to fail.');
+        } catch (\RuntimeException $exception) {
+            self::assertStringContainsString(
+                'the consumers "worker", "legacy" already read the subjects of this transport\'s consumer "client" (test-topic, test-extra.>)',
+                $exception->getMessage(),
+            );
+            self::assertStringContainsString('(b) if one of them was created by an application that only sends, delete it', $exception->getMessage());
+            self::assertStringContainsString('set this transport\'s consumer option to that consumer\'s name', $exception->getMessage());
+        }
+    }
+
+    /**
+     * The transport's own consumer and a consumer on another subject are not what took the subjects, so neither is
+     * named, and with no other the message says "another consumer".
+     */
+    public function testTheWorkQueueRefusalNamesNeitherTheOwnConsumerNorOneOnAnotherSubject(): void
+    {
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, []);
+        $transport->setJetStreamContext($this->jetStreamRefusingTheWorkQueueConsumer(self::workQueueConsumerNotUnique(), [
+            self::workQueueConsumerNamed('client', 'test-topic'),
+            self::workQueueConsumerNamed('audit', 'other-topic'),
+        ]));
+
+        try {
+            $transport->setup();
+            self::fail('setup() was expected to fail.');
+        } catch (\RuntimeException $exception) {
+            self::assertWorkQueueRefusalNamesNoConsumer($exception);
+        }
+    }
+
+    /**
+     * A consumer list the user may not read, or one that fails, leaves the names out of the same message, and the
+     * caller still gets the setup's RuntimeException with the server's refusal as its previous.
+     *
+     */
+    #[DataProvider('workQueueConsumerListsThatFail')]
+    public function testAWorkQueueRefusalWhoseConsumerListFailsNamesNoConsumer(\Throwable $listFailure): void
+    {
+        $rejection = self::workQueueConsumerNotUnique();
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, []);
+        $transport->setJetStreamContext($this->jetStreamRefusingTheWorkQueueConsumer($rejection, $listFailure));
+
+        try {
+            $transport->setup();
+            self::fail('setup() was expected to fail.');
+        } catch (\RuntimeException $exception) {
+            self::assertWorkQueueRefusalNamesNoConsumer($exception);
+            self::assertSame($rejection, $exception->getPrevious());
+        }
+    }
+
+    /**
+     * @return iterable<string, array{\Throwable}>
+     */
+    public static function workQueueConsumerListsThatFail(): iterable
+    {
+        yield 'refused' => [new PermissionViolationException('refused', subject: '$JS.API.CONSUMER.LIST.test-stream')];
+        yield 'answered with an error' => [new JetStreamException('stream not found', 404, null, 10059)];
+        yield 'lost with the connection' => [new ConnectionException('connection lost')];
+    }
+
+    /**
+     * Another refusal of the consumer, here the one of a second consumer without a filter on a work-queue stream
+     * (err_code 10099), reads no consumer list and keeps the plain wording.
+     */
+    public function testAnotherConsumerRefusalThanTheWorkQueueOneReadsNoConsumerList(): void
+    {
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::once())->method('addStream')->willReturn(Future::complete());
+        $jetStream->expects(self::once())
+            ->method('addConsumer')
+            ->willReturnCallback(static fn (): Future => Future::error(new JetStreamException('multiple non-filtered consumers not allowed on workqueue stream', 400, null, 10099)));
+        $jetStream->expects(self::never())->method('listConsumers');
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, []);
+        $transport->setJetStreamContext($jetStream);
+
+        try {
+            $transport->setup();
+            self::fail('setup() was expected to fail.');
+        } catch (\RuntimeException $exception) {
+            self::assertSame("Failed to setup NATS stream 'test-stream': multiple non-filtered consumers not allowed on workqueue stream", $exception->getMessage());
+        }
+    }
+
+    /**
+     * A move-and-scale rejection (err_code 10123) keeps its own advice and reads no consumer list either: the list is
+     * read for the work-queue refusal only.
+     */
+    public function testAMoveAndScaleRejectionReadsNoConsumerListUnlikeTheWorkQueueRefusal(): void
+    {
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::once())
+            ->method('addStream')
+            ->willReturn(Future::error(new JetStreamException('already exists', 0)));
+        $jetStream->expects(self::once())
+            ->method('getStream')
+            ->willReturn(Future::complete($this->pinnedR1StreamInfo()));
+        $jetStream->expects(self::once())
+            ->method('updateStream')
+            ->willReturn(Future::error(new JetStreamException('can not move and scale a stream in a single update', 400, null, 10123)));
+        $jetStream->expects(self::never())->method('addConsumer');
+        $jetStream->expects(self::never())->method('listConsumers');
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['stream_placement_tags' => 'ssd', 'stream_replicas' => 3]);
+        $transport->setJetStreamContext($jetStream);
+
+        try {
+            $transport->setup();
+            self::fail('setup() was expected to fail.');
+        } catch (\RuntimeException $exception) {
+            self::assertStringContainsString('Stage the two changes', $exception->getMessage());
+            self::assertStringNotContainsString('work-queue', $exception->getMessage());
+        }
+    }
+
+    private static function workQueueConsumerNotUnique(): JetStreamException
+    {
+        return new JetStreamException('filtered consumer not unique on workqueue stream', 400, null, 10100);
+    }
+
+    /**
+     * A consumer of the transport's stream named $name, with the filter $filter or the filter subjects $filters.
+     *
+     * @param list<string>|null $filters
+     */
+    private static function workQueueConsumerNamed(string $name, ?string $filter, ?array $filters = null): ConsumerInfo
+    {
+        $config = ['durable_name' => $name, 'ack_policy' => 'explicit', 'deliver_policy' => 'all'];
+        if ($filter !== null) {
+            $config['filter_subject'] = $filter;
+        }
+        if ($filters !== null) {
+            $config['filter_subjects'] = $filters;
+        }
+
+        return new ConsumerInfo(streamName: 'test-stream', name: $name, push: false, raw: ['config' => $config]);
+    }
+
+    /**
+     * A JetStream double for a new stream whose consumer the server refuses with $rejection; the stream's consumers
+     * are listed once, answered with $consumers or failing with it. The answers are made when asked for, so that a
+     * variant of the code that never asks leaves no failed Future behind.
+     *
+     * @param list<ConsumerInfo>|\Throwable $consumers
+     */
+    private function jetStreamRefusingTheWorkQueueConsumer(JetStreamException $rejection, array|\Throwable $consumers): JetStreamContext&MockObject
+    {
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::once())->method('addStream')->willReturn(Future::complete());
+        $jetStream->expects(self::once())
+            ->method('addConsumer')
+            ->willReturnCallback(static fn (): Future => Future::error($rejection));
+        $jetStream->expects(self::once())
+            ->method('listConsumers')
+            ->with('test-stream')
+            ->willReturnCallback(static fn (): Future => $consumers instanceof \Throwable ? Future::error($consumers) : Future::complete($consumers));
+
+        return $jetStream;
+    }
+
+    private static function assertWorkQueueRefusalNames(string $consumer, \RuntimeException $exception, JetStreamException $rejection): void
+    {
+        $message = $exception->getMessage();
+        self::assertStringStartsWith("Failed to setup NATS stream 'test-stream': filtered consumer not unique on workqueue stream. A stream with work-queue retention lets only one consumer read a subject", $message);
+        self::assertStringContainsString(sprintf('the consumer "%s" already reads', $consumer), $message);
+        self::assertStringContainsString('turn auto_setup off for it', $message);
+        self::assertStringContainsString(sprintf('(b) if "%s" was created by an application that only sends, delete it', $consumer), $message);
+        self::assertStringContainsString(sprintf('set this transport\'s consumer option to "%s"', $consumer), $message);
+        self::assertSame($rejection, $exception->getPrevious());
+        self::assertSame(10100, $rejection->getErrCode());
+    }
+
+    private static function assertWorkQueueRefusalNamesNoConsumer(\RuntimeException $exception): void
+    {
+        self::assertStringContainsString(
+            'lets only one consumer read a subject, and another consumer of the stream already reads the subjects of this transport\'s consumer "client" (test-topic)',
+            $exception->getMessage(),
+        );
+        self::assertStringContainsString('turn auto_setup off for it', $exception->getMessage());
+        self::assertStringContainsString('(b) if that consumer was created by an application that only sends, delete it', $exception->getMessage());
+        self::assertStringContainsString('set this transport\'s consumer option to that consumer\'s name', $exception->getMessage());
+        self::assertStringNotContainsString('"audit"', $exception->getMessage());
+        self::assertStringNotContainsString('the consumer "client"', $exception->getMessage());
+    }
+
+    /**
      * A failure that is not a JetStream API rejection, here a lost connection while provisioning, keeps
      * the plain wrap: the setup command's RuntimeException naming the stream, the cause's message, code 0
      * and the cause as the previous exception. JetStream rejections take their own arm, see
