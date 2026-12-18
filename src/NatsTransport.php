@@ -138,6 +138,12 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     private const JS_ERR_STREAM_MOVE_AND_SCALE = 10123;
 
     /**
+     * JetStream err_code of "filtered consumer not unique on workqueue stream" (JSConsumerWQConsumerNotUniqueErr), see
+     * {@see describeSetupRejection()}.
+     */
+    private const JS_ERR_WORK_QUEUE_CONSUMER_NOT_UNIQUE = 10100;
+
+    /**
      * JetStream err_code of "JetStream system temporarily unavailable" (JSClusterNotAvailErr), which setup() waits
      * out for its consumer requests, see {@see whileTheClusterSettles()}.
      */
@@ -3133,12 +3139,20 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * and setup() has no way to wait for a migration. Only the update can produce the code, since
      * creating a stream or a consumer moves nothing.
      *
+     * err_code 10100 ("filtered consumer not unique on workqueue stream") refuses the consumer when another
+     * consumer of a work-queue stream already reads its subjects: see
+     * {@see describeAWorkQueueSubjectReadByAnotherConsumer()}.
+     *
      * Every other rejection keeps the plain wording with the server's message, so a placement no server
      * can satisfy (err_code 10005, "no suitable peers for placement") reads as the server put it.
      */
     private function describeSetupRejection(JetStreamException $exception): string
     {
         $message = "Failed to setup NATS stream '{$this->streamName}': " . $exception->getMessage();
+
+        if ($exception->getErrCode() === self::JS_ERR_WORK_QUEUE_CONSUMER_NOT_UNIQUE) {
+            return $message . $this->describeAWorkQueueSubjectReadByAnotherConsumer();
+        }
 
         if ($exception->getErrCode() !== self::JS_ERR_STREAM_MOVE_AND_SCALE) {
             return $message;
@@ -3150,6 +3164,79 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             . ' options as they were and the new stream_replicas), wait until "nats stream info" shows'
             . ' every replica as current, then run it again with the other change. With auto_setup every'
             . ' send() and get() repeats this update and fails until the configuration is staged.';
+    }
+
+    /**
+     * What follows the server's words when it refuses the transport's consumer with err_code 10100: a stream with
+     * work-queue retention lets one consumer read a subject, and another consumer already reads this transport's.
+     *
+     * Two applications on one work-queue stream get there when both create a consumer, typically one that only sends
+     * with auto_setup on (Symfony 8.3's `consumable: false`): its setup() creates the transport's consumer as a
+     * worker's does. Measured on nats-server 2.10.29 and 2.15.4 (#237): in one order every send of the sending
+     * application fails, in the other the worker's setup() and every get() of the consuming one, and the messages wait
+     * in a consumer nobody reads. The refusal names the consumers whose filters take one of this transport's filters,
+     * read with one consumer list on this refusal only, and the ways out. A list that fails or is refused leaves the
+     * names out and changes nothing else, so the caller still gets the setup's own exception.
+     */
+    private function describeAWorkQueueSubjectReadByAnotherConsumer(): string
+    {
+        $own = $this->configuration->consumer();
+        $names = $this->otherConsumersReadingTheWorkQueueSubjects($own);
+        $quoted = array_map(static fn (string $name): string => '"' . $name . '"', $names);
+
+        [$holders, $that, $thatName] = match (count($quoted)) {
+            0 => ['another consumer of the stream already reads', 'that consumer', 'that consumer\'s name'],
+            1 => ["the consumer {$quoted[0]} already reads", $quoted[0], $quoted[0]],
+            default => ['the consumers ' . implode(', ', $quoted) . ' already read', 'one of them', 'that consumer\'s name'],
+        };
+
+        return sprintf(
+            '. A stream with work-queue retention lets only one consumer read a subject, and %s the subjects of this'
+            . ' transport\'s consumer "%s" (%s). Ways out: (a) a transport that only sends needs no consumer: turn'
+            . ' auto_setup off for it, and let the application that consumes set the stream up; (b) if %s was created'
+            . ' by an application that only sends, delete it: its undelivered messages stay in the stream, and this'
+            . ' transport\'s consumer then reads them; (c) if both applications are meant to read the same messages,'
+            . ' set this transport\'s consumer option to %s, with every consumer and stream option the same as the other'
+            . ' application\'s. With auto_setup every send() and get() repeats this setup and fails until one of these is'
+            . ' done.',
+            $holders,
+            $own,
+            implode(', ', $this->consumerFilterSubjects()),
+            $that,
+            $thatName,
+        );
+    }
+
+    /**
+     * The names of the stream's consumers other than $own whose filters take one of this transport's consumer
+     * filters, or none when the list fails or is refused.
+     *
+     * @return list<string>
+     */
+    private function otherConsumersReadingTheWorkQueueSubjects(string $own): array
+    {
+        try {
+            $consumers = $this->awaitOnConnection(fn (): Future => $this->jetStream()->listConsumers($this->streamName));
+        } catch (\Throwable) {
+            return [];
+        }
+
+        $names = [];
+        foreach ($consumers as $consumer) {
+            if ($consumer->name === $own) {
+                continue;
+            }
+
+            foreach ($this->consumerFilterSubjects() as $subject) {
+                if (self::consumerFiltersMatch($consumer, $subject)) {
+                    $names[] = $consumer->name;
+
+                    break;
+                }
+            }
+        }
+
+        return $names;
     }
 
     /**
