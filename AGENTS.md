@@ -99,6 +99,9 @@ tests/
 - **Storage backends**: `file` or `memory` via `stream_storage`
 - **Replication**: `stream_replicas` for HA
 - **Consumer strategies**: shared (batching=1) or independent consumers
+- **No consumer**: `without_consumer` sets a transport up without a consumer, for one that is only sent to and read by
+  id (a failure transport no worker consumes): `setup()` stops after the stream, `get()` throws, listing and the count
+  read the stream itself, and the builder refuses the consumer-only options and an interest stream with it
 - **Batching**: configurable `batching` count and `max_batch_timeout`
 - **Retry handling**: `retry_handler` - `symfony` (TERM, default: Symfony decides, its failure transport keeps what
   it gives up on) or `nats` (NAK: NATS decides up to `max_deliver`, no failure transport, and an unrecoverable failure

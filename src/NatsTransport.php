@@ -1199,10 +1199,20 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      *
      * @throws TransportException If the pull fails because the connection is at its subscription limit, or because
      *                            its user may not pull from the consumer, or because its pulls got 503 while the
-     *                            consumer exists for three times request_timeout in a row.
+     *                            consumer exists for three times request_timeout in a row. Always with
+     *                            without_consumer: nothing pulls from such a transport.
      */
     public function get(/* int $fetchSize = 1 */): iterable // @phpstan-ignore parameter.notFound (declared in a comment, as ReceiverInterface declares it until Symfony 9)
     {
+        if ($this->configuration->isWithoutConsumer()) {
+            throw new TransportException(sprintf(
+                'NATS stream "%s" has no consumer of this transport (without_consumer), so the transport cannot be consumed.'
+                . ' It is sent to, and its messages are read with messenger:failed:show, messenger:failed:retry and'
+                . ' messenger:failed:remove. To consume it, remove the option and run messenger:setup-transports.',
+                $this->streamName,
+            ));
+        }
+
         $this->warnIfNakDelayHasNoEffect();
         $this->autoSetupIfEnabled();
         // A worker is the process that sends Symfony's delayed retries, so it checks before its first pull.
@@ -1472,6 +1482,9 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      *
      * No client release up to 2.43.0 has a reader for the floor, so it is read from the raw info.
      *
+     * With without_consumer there is no consumer to ask: the floor is 0 and the filters are the transport's own subjects
+     * (the topic and additional_subjects), so every message the stream stores on them is listed.
+     *
      * @return array{int, non-empty-list<string>}
      *
      * @throws TransportException When the stream or the consumer does not exist, or the user may not ask for the
@@ -1479,6 +1492,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      */
     private function consumersFloorAndFilters(): array
     {
+        if ($this->configuration->isWithoutConsumer()) {
+            return [0, $this->consumerFilterSubjects()];
+        }
+
         try {
             $consumer = $this->awaitOnConnection(fn (): Future => $this->jetStream()->getConsumer($this->streamName, $this->configuration->consumer()));
         } catch (PermissionViolationException $refused) {
@@ -2015,9 +2032,21 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * When NATS cannot be reached or refuses the login it returns 0, the same as for an empty queue, so
      * `messenger:stats` shows 0 then. Without reconnect: true it gives up after a single connection attempt.
      * With it the client's attempt loop runs first, unless the server itself refused the login.
+     *
+     * With without_consumer there is no consumer to ask, and the count is the stream's: every message it stores, which
+     * on a stream of this transport alone is what was sent and not yet removed or aged out (a schedule that waits with
+     * scheduled_messages counts as well).
      */
     public function getMessageCount(): int
     {
+        if ($this->configuration->isWithoutConsumer()) {
+            try {
+                return $this->streamsMessageCount();
+            } catch (\Throwable) {
+                return 0;
+            }
+        }
+
         try {
             $consumerInfo = $this->awaitOnConnection(fn (): Future => $this->jetStream()->getConsumer($this->streamName, $this->configuration->consumer()));
             $ackPending = TypeCoercion::intValue($consumerInfo->raw['num_ack_pending'] ?? 0);
@@ -2033,25 +2062,34 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             }
 
             try {
-                $streamInfo = $this->awaitOnConnection(fn (): Future => $this->jetStream()->getStream($this->streamName));
-                $state = is_array($streamInfo->raw['state'] ?? null) ? $streamInfo->raw['state'] : [];
-
-                return TypeCoercion::intValue($state['messages'] ?? 0);
+                return $this->streamsMessageCount();
             } catch (\Throwable) {
                 return 0;
             }
         }
     }
 
+    /** How many messages the stream stores (`state.messages`), from one stream info read. */
+    private function streamsMessageCount(): int
+    {
+        $streamInfo = $this->awaitOnConnection(fn (): Future => $this->jetStream()->getStream($this->streamName));
+        $state = is_array($streamInfo->raw['state'] ?? null) ? $streamInfo->raw['state'] : [];
+
+        return TypeCoercion::intValue($state['messages'] ?? 0);
+    }
+
     /**
-     * Ensures stream and consumer are present and configured.
+     * Ensures stream and consumer are present and configured. With without_consumer, the stream alone: no consumer is
+     * created, read or changed, and one that exists stays as it is.
      *
      * Creates the JetStream stream with the configured retention limits (max age,
      * bytes, messages, replicas). If the stream already exists, it is updated with
      * the new settings. Then creates a durable pull consumer with explicit ACK
      * policy and validates it matches expectations.
      *
-     * @throws RuntimeException If stream or consumer setup fails
+     * @throws RuntimeException If stream or consumer setup fails. A refusal the transport makes itself (a
+     *                          TransportException, as for a live interest stream with without_consumer) is wrapped
+     *                          as well, and is the previous exception.
      */
     public function setup(): void
     {
@@ -2118,6 +2156,13 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
                 $this->warnIfNakDelayHasNoEffect();
             }
 
+            // Without a consumer the stream is all there is to set up. A consumer an earlier setup() made stays.
+            if ($this->configuration->isWithoutConsumer()) {
+                $this->assertTheStreamKeepsMessagesWithoutAConsumer($streamInfo);
+
+                return;
+            }
+
             // A setup() that changed stream_replicas reaches the consumer while NATS may still be moving it.
             $existingConsumer = $this->whileTheClusterSettles($this->getExistingConsumer(...));
 
@@ -2178,6 +2223,31 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
         } catch (\Throwable $e) {
             throw new RuntimeException("Failed to setup NATS stream '{$this->streamName}': " . $e->getMessage(), 0, $e);
         }
+    }
+
+    /**
+     * With without_consumer: refuses a live stream with interest retention. The builder refuses the option, but an
+     * update leaves an existing stream's retention as it was, and an interest stream without a consumer acknowledges a
+     * publish and stores nothing, so every message sent would be lost without an error.
+     *
+     * The caller of setup() does not get this exception itself. As with the transport's other refusals inside
+     * setup(), the last arm there wraps it: a RuntimeException "Failed to setup NATS stream '<stream>': " followed by
+     * this message, with this exception as its previous one.
+     *
+     * @throws TransportException When the stream's retention is interest; setup() wraps it in a RuntimeException
+     */
+    private function assertTheStreamKeepsMessagesWithoutAConsumer(?StreamInfo $stream): void
+    {
+        if ($stream?->retention() !== RetentionPolicy::Interest) {
+            return;
+        }
+
+        throw new TransportException(sprintf(
+            'NATS stream "%s" has interest retention, and this transport has no consumer (without_consumer): the stream'
+            . ' keeps a message only for the consumers it has, so it would store nothing of what the transport sends.'
+            . ' Use a stream with limits or work-queue retention, or remove the option.',
+            $this->streamName,
+        ));
     }
 
     /**

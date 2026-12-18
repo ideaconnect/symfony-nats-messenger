@@ -35,6 +35,7 @@ namespace IDCT\NatsMessenger\Options;
 enum TransportOption: string
 {
     case CONSUMER = 'consumer';
+    case WITHOUT_CONSUMER = 'without_consumer';
     case BATCHING = 'batching';
     case MAX_BATCH_TIMEOUT = 'max_batch_timeout';
     case CONNECTION_TIMEOUT = 'connection_timeout';

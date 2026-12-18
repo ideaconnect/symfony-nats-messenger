@@ -77,6 +77,7 @@ final class NatsTransportConfigurationBuilder
      */
     private const DEFAULT_OPTIONS = [
         TransportOption::CONSUMER->value => 'client',
+        TransportOption::WITHOUT_CONSUMER->value => false,
         TransportOption::BATCHING->value => 1,
         TransportOption::MAX_BATCH_TIMEOUT->value => 1,
         TransportOption::CONNECTION_TIMEOUT->value => 1,
@@ -244,6 +245,7 @@ final class NatsTransportConfigurationBuilder
             deduplicationEnabled: $this->toBool($configuration[TransportOption::DEDUPLICATE->value]),
             autoSetupEnabled: $this->toBool($configuration[TransportOption::AUTO_SETUP->value]),
             credentialsFile: $credentialsFile,
+            withoutConsumer: $this->toBool($configuration[TransportOption::WITHOUT_CONSUMER->value]),
         );
     }
 
@@ -615,7 +617,77 @@ final class NatsTransportConfigurationBuilder
         $this->normalizeStreamCompression($configuration);
         $this->normalizeReplayPolicy($configuration);
 
+        $configuration[TransportOption::WITHOUT_CONSUMER->value] = $this->toBool($configuration[TransportOption::WITHOUT_CONSUMER->value]);
+        if ($configuration[TransportOption::WITHOUT_CONSUMER->value]) {
+            $consumerNamed = array_key_exists(TransportOption::CONSUMER->value, $options) || array_key_exists(TransportOption::CONSUMER->value, $query);
+            $this->assertNothingIsSetForAConsumer($configuration, $consumerNamed);
+        }
+
         return $configuration;
+    }
+
+    /**
+     * Refuses, with without_consumer, what only a consumer of the transport would use, and the one stream that keeps
+     * nothing without one.
+     *
+     * The transport's setup() then creates the stream alone, and get() refuses: nothing pulls from it. So a consumer's
+     * name and settings (consumer, ack_wait, max_deliver, backoff, max_ack_pending, inactive_threshold, replay_policy),
+     * the settling of its deliveries (retry_handler 'nats', retry_via, a positive nak_delay, ack_sync) would be read by
+     * nothing, and one of them left in a copied configuration would suggest a consumer that is not there. batching and
+     * max_batch_timeout have defaults of their own and stay unread.
+     *
+     * An interest stream keeps a message only for the consumers it has at that moment: without one it acknowledges the
+     * publish and stores nothing, so every message sent would be lost without an error.
+     *
+     * @param array<string, mixed> $configuration Merged configuration array, every option already validated
+     * @param bool                 $consumerNamed Whether the options or the DSN query hold the consumer option
+     *
+     * @throws InvalidArgumentException When one of them is set.
+     */
+    private function assertNothingIsSetForAConsumer(#[\SensitiveParameter] array $configuration, bool $consumerNamed): void
+    {
+        $set = $consumerNamed ? [TransportOption::CONSUMER->value] : [];
+        if ($configuration[TransportOption::RETRY_HANDLER->value] === RetryHandler::NATS->value) {
+            $set[] = TransportOption::RETRY_HANDLER->value;
+        }
+
+        foreach ([
+            TransportOption::RETRY_VIA,
+            TransportOption::ACK_WAIT,
+            TransportOption::MAX_DELIVER,
+            TransportOption::BACKOFF,
+            TransportOption::MAX_ACK_PENDING,
+            TransportOption::INACTIVE_THRESHOLD,
+            TransportOption::REPLAY_POLICY,
+        ] as $option) {
+            if (($configuration[$option->value] ?? null) !== null) {
+                $set[] = $option->value;
+            }
+        }
+
+        if (TypeCoercion::floatValue($configuration[TransportOption::NAK_DELAY->value] ?? null) > 0) {
+            $set[] = TransportOption::NAK_DELAY->value;
+        }
+
+        if ($this->toBool($configuration[TransportOption::ACK_SYNC->value])) {
+            $set[] = TransportOption::ACK_SYNC->value;
+        }
+
+        if ($set !== []) {
+            throw new InvalidArgumentException(sprintf(
+                'The without_consumer option sets up a transport that nothing consumes: its stream gets no consumer, and'
+                . ' get() refuses. Remove what only a consumer would use: %s.',
+                implode(', ', $set),
+            ));
+        }
+
+        if (($configuration[TransportOption::STREAM_RETENTION->value] ?? null) === RetentionPolicy::Interest->value) {
+            throw new InvalidArgumentException(
+                "The without_consumer option cannot be combined with stream_retention 'interest': an interest stream"
+                . ' keeps a message only for the consumers it has, so without one it would store nothing of what is'
+                . " sent. Use 'limits' or 'workqueue'."
+            );
+        }
     }
 
     /**

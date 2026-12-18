@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`without_consumer`: a transport whose stream gets no consumer.** For a transport that is only sent to and read by
+  id, such as a failure transport no worker consumes. With `without_consumer: true` (`?without_consumer=true` in the
+  DSN; default `false`), `setup()` creates or updates the stream and creates, reads and changes no consumer; `send()` is
+  unchanged; `all()` and `find()` (`messenger:failed:show`, `messenger:failed:retry`, `messenger:failed:remove`,
+  `messenger:show`) read every message the stream stores on the transport's own subjects, without a consumer info read;
+  `getMessageCount()` (`messenger:stats`) is the stream's message count; and `get()` (`messenger:consume`) throws a
+  `TransportException` that names the option. The builder refuses, with the option, what only a consumer would use
+  (`consumer`, `retry_handler: nats`, `retry_via`, a positive `nak_delay`, `ack_wait`, `max_deliver`, `backoff`,
+  `max_ack_pending`, `inactive_threshold`, `replay_policy`, `ack_sync`) and `stream_retention: interest`, and `setup()`
+  refuses an existing interest stream: an interest stream without a consumer acknowledges a publish and stores nothing
+  (measured on NATS 2.12.15); the caller of `setup()` gets that refusal as the `RuntimeException` "Failed to setup NATS
+  stream ..." that wraps its other refusals. A consumer an earlier setup made stays, and the listing no longer starts
+  above its ack floor: on a `limits` stream the messages a worker of that consumer handled are listed again, so clear
+  them when the option is turned on for such a stream (the README says how; measured on NATS 2.14.3). Docs:
+  "Provisioning the Stream & Consumer".
+
 ### Fixed
 
 - **With a deduplication id, the skip of `messenger:failed:retry` and a redispatch no longer lose the message (#230).**

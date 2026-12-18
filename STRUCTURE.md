@@ -95,7 +95,8 @@ tests/
 │   │                                           # stream_limits, nkey, jwt, token, pull_permission, ack_sync,
 │   │                                           # auto_setup, deduplicate, idle_connection, keepalive, large_messages,
 │   │                                           # leaf_node, max_deliver, reconnect, stream_placement, subjects, type_coercion,
-│   │                                           # stream_metadata, inbox_prefix, failed_messages, account_import
+│   │                                           # stream_metadata, inbox_prefix, failed_messages, account_import,
+│   │                                           # without_consumer
 │   ├── tests/Behat/NatsSetupContext.php        # all step definitions
 │   └── src/, config/, bin/, public/            # a minimal Symfony app exercising the transport end-to-end
 └── nats/                                       # Docker Compose + NATS configs + test TLS certificate generator
