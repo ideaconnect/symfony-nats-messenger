@@ -2105,6 +2105,40 @@ class NatsSetupContext implements Context
         );
     }
 
+    /**
+     * The send of one message fails with NATS's refusal of the transport's consumer on a work-queue stream (err_code
+     * 10100, #237), and the error names the consumer that reads the subjects and auto_setup, the option to turn off.
+     */
+    #[Then('sending a message should fail naming the consumer :consumerName that reads the work-queue stream')]
+    public function sendingAMessageShouldFailNamingTheConsumerThatReadsTheWorkQueueStream(string $consumerName): void
+    {
+        $process = new Process(['php', 'bin/console', 'app:send-test-messages', '1', '--env=test'], __DIR__ . '/../..');
+        $process->setTimeout(60);
+        $process->run();
+
+        $this->assertCommandFailedSaying($process, 'filtered consumer not unique on workqueue stream. A stream with work-queue retention lets only one consumer read a subject');
+        $this->assertCommandFailedSaying($process, sprintf('the consumer "%s" already reads the subjects of this transport\'s consumer "client"', $consumerName));
+        $this->assertCommandFailedSaying($process, 'turn auto_setup off for it');
+    }
+
+    /**
+     * The stream's consumers, read as the admin, are exactly the one named: a transport that only sends created none.
+     */
+    #[Then('the NATS stream should have only the consumer :consumerName')]
+    public function theNatsStreamShouldHaveOnlyTheConsumerOfTheWorkQueueScenarios(string $consumerName): void
+    {
+        $client = $this->createNatsClient();
+        try {
+            $names = array_map(static fn (\IDCT\NATS\JetStream\Models\ConsumerInfo $consumer): string => $consumer->name, $client->jetStream()->listConsumers($this->testStreamName)->await());
+        } finally {
+            $client->disconnect()->await();
+        }
+
+        if ($names !== [$consumerName]) {
+            throw new \RuntimeException(sprintf('Expected only the consumer "%s" on stream "%s", got %s', $consumerName, $this->testStreamName, json_encode($names)));
+        }
+    }
+
     #[Given('I have a messenger transport configured with max messages per subject of :maxMessages')]
     public function iHaveAMessengerTransportConfiguredWithMaxMessagesPerSubject(int $maxMessages): void
     {
