@@ -2081,7 +2081,9 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * the new settings. Then creates a durable pull consumer with explicit ACK
      * policy and validates it matches expectations.
      *
-     * @throws RuntimeException If stream or consumer setup fails
+     * @throws RuntimeException If stream or consumer setup fails. A refusal the transport makes itself (a
+     *                          TransportException, as for a live interest stream with without_consumer) is wrapped
+     *                          as well, and is the previous exception.
      */
     public function setup(): void
     {
@@ -2222,7 +2224,11 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * update leaves an existing stream's retention as it was, and an interest stream without a consumer acknowledges a
      * publish and stores nothing, so every message sent would be lost without an error.
      *
-     * @throws TransportException When the stream's retention is interest
+     * The caller of setup() does not get this exception itself. As with every other refusal inside setup(), the
+     * last arm there wraps it: a RuntimeException "Failed to setup NATS stream '<stream>': " followed by this
+     * message, with this exception as its previous one.
+     *
+     * @throws TransportException When the stream's retention is interest; setup() wraps it in a RuntimeException
      */
     private function assertTheStreamKeepsMessagesWithoutAConsumer(?StreamInfo $stream): void
     {

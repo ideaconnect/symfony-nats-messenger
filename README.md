@@ -3307,7 +3307,7 @@ In the DSN it is `?without_consumer=true`. It defaults to `false`, and without i
 | sending, the failure transport's copy | as before |
 | `messenger:failed:show`, `messenger:show` | list every message the stream stores on the transport's topic and `additional_subjects`, oldest first; with a consumer the listing starts at its ack floor |
 | `messenger:failed:retry`, `messenger:failed:remove` | as before: the message is read by its stream sequence and deleted from the stream when Symfony is done with it |
-| `messenger:stats` | the number of messages the stream stores (a delayed message that waits counts too) |
+| `messenger:stats` | the number of messages the whole stream stores (a delayed message that waits counts too), so on a stream other transports share it counts theirs as well, while the listing shows only this transport's |
 | `messenger:consume` | fails with a `TransportException` that names the option |
 
 - **What is refused.** The builder refuses, next to the option, what only a consumer would use: `consumer`,
@@ -3320,6 +3320,15 @@ In the DSN it is `?without_consumer=true`. It defaults to `false`, and without i
 - **A consumer that already exists stays.** Turning the option on for a stream an earlier setup gave a consumer
   does not delete that consumer, and the listing does not read it. Delete it yourself if you do not want it
   (`nats consumer rm <stream> <consumer>`).
+- **What that consumer handled is listed again.** With a consumer the listing starts above its ack floor. With
+  the option it starts at the stream's first message. A `limits` stream still stores the messages that
+  `messenger:consume failed` handled, so after the switch `messenger:failed:show` lists them again and
+  `messenger:failed:retry` without ids handles each a second time (measured on NATS 2.14.3). Clear them first.
+  Before the switch, read the floor (`nats consumer info <stream> <consumer>`, "Acknowledgment Floor", the stream
+  sequence) and purge up to it: `nats stream purge <stream> --seq <floor + 1>`. The purge takes every subject of
+  the stream, so on a stream other transports share, remove by id. After the switch, the ids
+  `messenger:failed:show` lists are stream sequences: `messenger:failed:remove` those up to the floor. A
+  `workqueue` stream has nothing to clear: it drops a message when it is acknowledged.
 - **Back to a consumer.** Remove the option and run `messenger:setup-transports`. The consumer is created with
   `deliver_policy=all`, so a worker then receives every message the stream still stores.
 

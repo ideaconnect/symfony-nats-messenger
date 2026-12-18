@@ -3803,10 +3803,20 @@ final class NatsTransportTest extends TestCase
         $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['without_consumer' => true]);
         $transport->setJetStreamContext($jetStream);
 
-        $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage('NATS stream "test-stream" has interest retention, and this transport has no consumer (without_consumer): the stream keeps a message only for the consumers it has, so it would store nothing of what the transport sends. Use a stream with limits or work-queue retention, or remove the option.');
+        $refusal = 'NATS stream "test-stream" has interest retention, and this transport has no consumer (without_consumer): the stream keeps a message only for the consumers it has, so it would store nothing of what the transport sends. Use a stream with limits or work-queue retention, or remove the option.';
 
-        $transport->setup();
+        try {
+            $transport->setup();
+            self::fail('setup() accepted a live interest stream without a consumer.');
+        } catch (\RuntimeException $failure) {
+            // What the caller gets: setup()'s own wrapper, as for its other refusals, not the TransportException.
+            self::assertSame(\RuntimeException::class, $failure::class);
+            self::assertSame("Failed to setup NATS stream 'test-stream': " . $refusal, $failure->getMessage());
+
+            $previous = $failure->getPrevious();
+            self::assertInstanceOf(TransportException::class, $previous);
+            self::assertSame($refusal, $previous->getMessage());
+        }
     }
 
     /**

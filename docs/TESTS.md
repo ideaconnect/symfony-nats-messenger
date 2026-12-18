@@ -835,7 +835,8 @@ The option that sets a transport up without a consumer, for one that is only sen
 - `tests/unit/Options/NatsTransportConfigurationTest.php`: `testWithoutConsumerAccessorReturnsConstructorValue` (the
   constructor's default is a transport with a consumer).
 - `tests/unit/NatsTransportTest.php`: `testSetupWithoutConsumerCreatesTheStreamAlone`,
-  `testSetupWithoutConsumerUpdatesAnExistingStreamAlone`, `testSetupWithoutConsumerRefusesALiveInterestStream`,
+  `testSetupWithoutConsumerUpdatesAnExistingStreamAlone`, `testSetupWithoutConsumerRefusesALiveInterestStream` (the
+  caller gets setup()'s `RuntimeException` with its prefix, and the `TransportException` as the previous one),
   `testSendWithoutConsumerSetsUpTheStreamAloneAndPublishes`, `testGetWithoutConsumerRefusesAndPullsNothing`,
   `testGetMessageCountWithoutConsumerIsTheStreamsCount`,
   `testGetMessageCountWithoutConsumerIsZeroWhenTheStreamCannotBeRead`. The JetStream mock expects no `getConsumer` and

@@ -19,7 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`consumer`, `retry_handler: nats`, `retry_via`, a positive `nak_delay`, `ack_wait`, `max_deliver`, `backoff`,
   `max_ack_pending`, `inactive_threshold`, `replay_policy`, `ack_sync`) and `stream_retention: interest`, and `setup()`
   refuses an existing interest stream: an interest stream without a consumer acknowledges a publish and stores nothing
-  (measured on NATS 2.12.15). A consumer an earlier setup made stays. Docs: "Provisioning the Stream & Consumer".
+  (measured on NATS 2.12.15); the caller of `setup()` gets that refusal as the `RuntimeException` "Failed to setup NATS
+  stream ..." that wraps its other refusals. A consumer an earlier setup made stays, and the listing no longer starts
+  above its ack floor: on a `limits` stream the messages a worker of that consumer handled are listed again, so clear
+  them when the option is turned on for such a stream (the README says how; measured on NATS 2.14.3). Docs:
+  "Provisioning the Stream & Consumer".
 
 ### Fixed
 
