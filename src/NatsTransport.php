@@ -2230,9 +2230,9 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * update leaves an existing stream's retention as it was, and an interest stream without a consumer acknowledges a
      * publish and stores nothing, so every message sent would be lost without an error.
      *
-     * The caller of setup() does not get this exception itself. As with every other refusal inside setup(), the
-     * last arm there wraps it: a RuntimeException "Failed to setup NATS stream '<stream>': " followed by this
-     * message, with this exception as its previous one.
+     * The caller of setup() does not get this exception itself. As with the transport's other refusals inside
+     * setup(), the last arm there wraps it: a RuntimeException "Failed to setup NATS stream '<stream>': " followed by
+     * this message, with this exception as its previous one.
      *
      * @throws TransportException When the stream's retention is interest; setup() wraps it in a RuntimeException
      */
