@@ -55,9 +55,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other consumer whose filters take one of the transport's, says that a work-queue stream lets one consumer read a
   subject, and gives the ways out: `auto_setup` off for a transport that only sends, deleting a consumer a sending
   application created (its undelivered messages stay in the stream), or the same `consumer` name with the same
-  options. A list that fails or is refused leaves the names out. The server's words and the client's exception as
-  previous stay; what a send's setup creates does not change. Tested by unit tests in `NatsTransportTest` and a Behat
-  scenario in `nats_auto_setup.feature`.
+  options. A list that fails or is refused leaves the names out, and the client logs an error line for a refused one.
+  The server's words and the client's exception as previous stay, so a log alert that matches them still matches
+  (README, "Upgrading from 5.18.2"); what a send's setup creates does not change. Tested by unit tests in
+  `NatsTransportTest` and a Behat scenario in `nats_auto_setup.feature`.
 
 ### Testing & CI
 
