@@ -10515,7 +10515,6 @@ final class NatsTransportTest extends TestCase
     /**
      * A consumer list the user may not read, or one that fails, leaves the names out of the same message, and the
      * caller still gets the setup's RuntimeException with the server's refusal as its previous.
-     *
      */
     #[DataProvider('workQueueConsumerListsThatFail')]
     public function testAWorkQueueRefusalWhoseConsumerListFailsNamesNoConsumer(\Throwable $listFailure): void
