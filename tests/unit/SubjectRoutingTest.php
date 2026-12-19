@@ -705,6 +705,127 @@ final class SubjectRoutingTest extends TestCase
     }
 
     /**
+     * mergeSubjects() leaves out a desired subject (the topic, an additional_subjects entry, or the
+     * scheduled-messages delayed pattern) that a subject already on the stream covers, literally or through a
+     * wildcard: an operator's stream made with `orders.>` or `orders.*` already stores the topic `orders.created`,
+     * and sending it again made JetStream refuse the update as an overlap (err_code 10052, #241).
+     *
+     * @param list<string> $existingSubjects
+     * @param list<string> $expectedSubjects
+     * @param list<string> $expectedFilters
+     */
+    #[DataProvider('wildcardStreamMergeProvider')]
+    public function testSetupLeavesOutADesiredSubjectAWildcardOnTheStreamAlreadyCovers(
+        array $existingSubjects,
+        string $topic,
+        ?string $additionalSubjects,
+        bool $scheduledMessages,
+        array $expectedSubjects,
+        array $expectedFilters,
+    ): void {
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::once())
+            ->method('addStream')
+            ->willReturnCallback(static fn (): Future => Future::error(new JetStreamException('stream already exists', 400)));
+        // Called once to decide the overlap, or twice when scheduled_messages is on: once more beforehand, to
+        // check that the stream to update keeps delayed messages ({@see assertTheStreamToSetUpKeepsDelayedMessages()}).
+        $jetStream->expects(self::atLeastOnce())
+            ->method('getStream')
+            ->with('test-stream')
+            ->willReturn(Future::complete(self::existingStreamWithSubjects($existingSubjects)));
+        $jetStream->expects(self::once())
+            ->method('updateStream')
+            ->with('test-stream', self::callback(static fn (array $options): bool => ($options['subjects'] ?? null) === $expectedSubjects))
+            ->willReturn(Future::complete());
+        $jetStream->expects(self::once())
+            ->method('addConsumer')
+            ->with('test-stream', self::callback(static function (ConsumerConfiguration $config) use ($expectedFilters): bool {
+                $options = $config->toArray();
+
+                return count($expectedFilters) === 1
+                    ? ($options['filter_subject'] ?? null) === $expectedFilters[0] && !array_key_exists('filter_subjects', $options)
+                    : ($options['filter_subjects'] ?? null) === $expectedFilters && !array_key_exists('filter_subject', $options);
+            }))
+            ->willReturn(Future::complete($this->consumerInfo(
+                count($expectedFilters) === 1 ? ['filter_subject' => $expectedFilters[0]] : ['filter_subjects' => $expectedFilters],
+            )));
+        if ($scheduledMessages) {
+            self::answerTheApiLevel($jetStream);
+        }
+        $transport = $this->transport(
+            $jetStream,
+            ['additional_subjects' => $additionalSubjects, 'scheduled_messages' => $scheduledMessages],
+            sprintf('nats://localhost:4222/test-stream/%s', $topic),
+        );
+
+        $transport->setup();
+    }
+
+    /**
+     * @return iterable<string, array{list<string>, string, ?string, bool, list<string>, list<string>}>
+     */
+    public static function wildcardStreamMergeProvider(): iterable
+    {
+        yield 'the topic covered by a > wildcard' => [['orders.>'], 'orders.created', null, false, ['orders.>'], ['orders.created']];
+        yield 'the topic covered by a * wildcard' => [['orders.*'], 'orders.created', null, false, ['orders.*'], ['orders.created']];
+        yield 'scheduled messages, the delayed pattern covered too' => [['orders.>'], 'orders.created', null, true, ['orders.>'], ['orders.created']];
+        yield 'scheduled messages, the delayed pattern not covered' => [['orders.*'], 'orders.created', null, true, ['orders.*', 'orders.created.delayed.>'], ['orders.created']];
+        yield 'an additional_subjects entry covered by the wildcard too' => [['orders.>'], 'orders.created', 'orders.updated.>', false, ['orders.>'], ['orders.created', 'orders.updated.>']];
+        yield "another transport's pattern already on the shared stream" => [['jobs', 'orders.>'], 'orders.created', null, false, ['jobs', 'orders.>'], ['orders.created']];
+    }
+
+    /**
+     * mergeSubjects() only ever adds: a desired pattern that *covers* a subject already on the stream (the other
+     * direction) is still sent, since dropping or replacing an operator's subject is not setup()'s call to make
+     * (README, "Removing a pattern"). JetStream refuses the overlap as before, and setup() reports it.
+     *
+     * @param list<string> $existingSubjects
+     * @param list<string> $expectedSubjects
+     */
+    #[DataProvider('overlapStillRefusedOnUpdateProvider')]
+    public function testSetupStillRefusesWhenADesiredPatternCoversAnExistingSubject(
+        array $existingSubjects,
+        string $topic,
+        string $additionalSubjects,
+        array $expectedSubjects,
+    ): void {
+        $overlapMessage = sprintf('subject "%s" overlaps with "%s"', $additionalSubjects, $existingSubjects[0]);
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->expects(self::once())
+            ->method('addStream')
+            ->willReturnCallback(static fn (): Future => Future::error(new JetStreamException('stream already exists', 400)));
+        $jetStream->expects(self::once())
+            ->method('getStream')
+            ->with('test-stream')
+            ->willReturn(Future::complete(self::existingStreamWithSubjects($existingSubjects)));
+        $jetStream->expects(self::once())
+            ->method('updateStream')
+            ->with('test-stream', self::callback(static fn (array $options): bool => ($options['subjects'] ?? null) === $expectedSubjects))
+            ->willReturnCallback(static fn (): Future => Future::error(new JetStreamException($overlapMessage, 400, errCode: 10052)));
+        $jetStream->expects(self::never())->method('addConsumer');
+        $transport = $this->transport(
+            $jetStream,
+            ['additional_subjects' => $additionalSubjects],
+            sprintf('nats://localhost:4222/test-stream/%s', $topic),
+        );
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage("Failed to setup NATS stream 'test-stream': {$overlapMessage}");
+
+        $transport->setup();
+    }
+
+    /**
+     * @return iterable<string, array{list<string>, string, string, list<string>}>
+     */
+    public static function overlapStillRefusedOnUpdateProvider(): iterable
+    {
+        yield 'a partial overlap' => [['orders.*.updated'], 'orders.created', 'orders.eu.>', ['orders.*.updated', 'orders.created', 'orders.eu.>']];
+        yield 'a desired pattern that covers a literal on the stream' => [['orders.eu.created'], 'orders.created', 'orders.eu.>', ['orders.eu.created', 'orders.created', 'orders.eu.>']];
+        yield 'a desired pattern that covers a wildcard on the stream' => [['orders.*'], 'jobs', 'orders.>', ['orders.*', 'jobs', 'orders.>']];
+    }
+
+    /**
      * @param list<string> $existingFilters
      */
     #[DataProvider('existingConsumerFiltersProvider')]
@@ -916,6 +1037,21 @@ final class SubjectRoutingTest extends TestCase
     }
 
     /**
+     * The transport's stream as it already exists, with an operator-chosen list of subjects (a wildcard among
+     * them, or another transport's own pattern), as {@see getExistingStream()} reads it before an update.
+     *
+     * @param list<string> $subjects
+     */
+    private static function existingStreamWithSubjects(array $subjects): StreamInfo
+    {
+        return new StreamInfo(
+            name: 'test-stream',
+            subjects: $subjects,
+            raw: ['config' => ['name' => 'test-stream', 'subjects' => $subjects, 'storage' => 'file', 'compression' => 'none']],
+        );
+    }
+
+    /**
      * Scripts the stream's write on a JetStream double: the create returns the stream, or the stream exists, the
      * read returns it and the update gives no reply.
      */
@@ -956,17 +1092,19 @@ final class SubjectRoutingTest extends TestCase
     }
 
     /**
-     * A transport with additional_subjects set to {@see self::EXTRA} unless the options override it.
+     * A transport with additional_subjects set to {@see self::EXTRA} unless the options override it, on
+     * {@see self::DSN} unless $dsn overrides it (a topic other than 'test-topic', for a test that reads the
+     * stream's existing subjects against it).
      *
      * @param array<string, mixed> $options
      */
-    private function transport(JetStreamContext $jetStream, array $options = []): JetStreamInjectedNatsTransport
+    private function transport(JetStreamContext $jetStream, array $options = [], string $dsn = self::DSN): JetStreamInjectedNatsTransport
     {
         $serializer = $this->createStub(SerializerInterface::class);
         $serializer->method('encode')->willReturn(['body' => 'encoded']);
         $serializer->method('decode')->willReturn(new Envelope(new \stdClass()));
 
-        $transport = new JetStreamInjectedNatsTransport(self::DSN, $options + ['additional_subjects' => self::EXTRA], $serializer);
+        $transport = new JetStreamInjectedNatsTransport($dsn, $options + ['additional_subjects' => self::EXTRA], $serializer);
         $transport->setJetStreamContext($jetStream);
 
         return $transport;
