@@ -21,8 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pattern that covers an existing subject is not treated the same way: it is still sent, and the server still
   refuses the overlap, since dropping or replacing an operator's subject is not `setup()`'s call to make (README,
   "Removing a pattern"). Because setup now goes through on such a stream, it writes the transport's stream options
-  over it, as any update of an existing stream does; a stream option the transport leaves unset becomes unlimited
-  (README, "Upgrading from 5.18.2").
+  over it, as any update of an existing stream does: `stream_max_age`, `stream_max_bytes`, `stream_max_messages` and
+  `stream_max_messages_per_subject` left unset become unlimited (README, "Upgrading from 5.18.2").
 - **With a deduplication id, the skip of `messenger:failed:retry` and a redispatch no longer lose the message (#230).**
   With `deduplicate: true` on the transport a message failed on or on its failure transport, or a
   `DeduplicationIdStamp` of the application's, the copy that the skip sends back to the failure transport, and the one
