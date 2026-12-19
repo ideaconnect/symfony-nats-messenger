@@ -3147,9 +3147,9 @@ framework:
 
 The `events` stream will have both `orders` and `payments` as subjects.
 
-> **Tested by:** `testReadmeDsnExamplesParseSuccessfully[README: multi-subject orders]`, `testReadmeDsnExamplesParseSuccessfully[README: multi-subject payments]`, `testReadmeMultiSubjectOptionsAreAccepted`, `testSetupUpdatesExistingStreamMergesSubjectsAndPreservesServerConfig`, Behat scenario `Setup command merges subjects for transports sharing one stream`
+> **Tested by:** `testReadmeDsnExamplesParseSuccessfully[README: multi-subject orders]`, `testReadmeDsnExamplesParseSuccessfully[README: multi-subject payments]`, `testReadmeMultiSubjectOptionsAreAccepted`, `testSetupUpdatesExistingStreamMergesSubjectsAndPreservesServerConfig`, `testSetupLeavesOutADesiredSubjectAWildcardOnTheStreamAlreadyCovers`, `testSetupStillRefusesWhenADesiredPatternCoversAnExistingSubject`, Behat scenarios `Setup command merges subjects for transports sharing one stream`, `Setup leaves the topic out of a stream whose wildcard subject already covers it, and still sets up and consumes`
 
-> **Note:** When a stream already exists, setup reads the current JetStream configuration, merges in any new subjects, and then overlays the stream settings managed by this transport. Existing subjects are preserved, duplicate subjects are not added, and the existing storage backend is kept for already-created streams.
+> **Note:** When a stream already exists, setup reads the current JetStream configuration, merges in any new subjects, and then overlays the stream settings managed by this transport. Existing subjects are preserved, duplicate subjects are not added, and the existing storage backend is kept for already-created streams. A subject that a pattern already on the stream covers, such as `orders.created` on a stream with `orders.>`, is not added either: the stream already stores it, and JetStream refuses a stream whose subjects overlap. A transport whose own pattern covers a subject already on the stream is still refused the same way (`subject "orders.created" overlaps with "orders.>"`): set up the transport with the covering pattern first, or create the stream with it, and once the covered subject is removed by hand ("Removing a pattern" below), the transport with the literal subject no longer adds it back.
 
 ### Per-Message Subjects
 
