@@ -790,6 +790,7 @@ final class SubjectRoutingTest extends TestCase
         array $expectedSubjects,
     ): void {
         $overlapMessage = sprintf('subject "%s" overlaps with "%s"', $additionalSubjects, $existingSubjects[0]);
+        $rejection = new JetStreamException($overlapMessage, 400, errCode: 10052);
         $jetStream = $this->createMock(JetStreamContext::class);
         $jetStream->expects(self::once())
             ->method('addStream')
@@ -801,7 +802,7 @@ final class SubjectRoutingTest extends TestCase
         $jetStream->expects(self::once())
             ->method('updateStream')
             ->with('test-stream', self::callback(static fn (array $options): bool => ($options['subjects'] ?? null) === $expectedSubjects))
-            ->willReturnCallback(static fn (): Future => Future::error(new JetStreamException($overlapMessage, 400, errCode: 10052)));
+            ->willReturnCallback(static fn (): Future => Future::error($rejection));
         $jetStream->expects(self::never())->method('addConsumer');
         $transport = $this->transport(
             $jetStream,
@@ -809,10 +810,14 @@ final class SubjectRoutingTest extends TestCase
             sprintf('nats://localhost:4222/test-stream/%s', $topic),
         );
 
-        $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage("Failed to setup NATS stream 'test-stream': {$overlapMessage}");
-
-        $transport->setup();
+        try {
+            $transport->setup();
+            self::fail('setup() should have refused the overlap');
+        } catch (\RuntimeException $refusal) {
+            self::assertSame("Failed to setup NATS stream 'test-stream': {$overlapMessage}", $refusal->getMessage());
+            self::assertSame($rejection, $refusal->getPrevious());
+            self::assertSame(10052, $rejection->getErrCode());
+        }
     }
 
     /**
