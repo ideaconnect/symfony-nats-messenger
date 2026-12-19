@@ -189,6 +189,22 @@ class NatsSetupContext implements Context
     }
 
     /**
+     * Creates the stream out-of-band with an operator-chosen subject list, such as a wildcard that already
+     * covers the transport's own topic (#241): setup() must not send the topic again, which JetStream would
+     * refuse as an overlap.
+     */
+    #[Given('the NATS stream already exists with subjects :subjects')]
+    public function theNatsStreamAlreadyExistsWithSubjects(string $subjects): void
+    {
+        if (!$this->shouldNatsBeRunning) {
+            throw new \RuntimeException('NATS must be running to create a stream');
+        }
+
+        $client = $this->createNatsClient();
+        $client->jetStream()->createStream($this->testStreamName, array_map('trim', explode(',', $subjects)))->await();
+    }
+
+    /**
      * Creates the stream out-of-band with a placement, the way an operator pins a stream to tagged
      * servers via the nats CLI or Terraform.
      *
@@ -2335,6 +2351,27 @@ class NatsSetupContext implements Context
                     sprintf('Expected shared stream to contain subject "%s", but subjects were: %s', $expectedSubject, implode(', ', $subjects))
                 );
             }
+        }
+    }
+
+    /**
+     * Pins the whole subjects list, unlike {@see theStreamShouldIncludeTheSharedSubjects()}'s contains-check: a
+     * wrong shape of mergeSubjects() that adds the topic back onto a stream whose wildcard already covers it
+     * (#241) would pass a contains-check but not this one.
+     */
+    #[Then('the stream\'s subjects should be exactly :subjects')]
+    public function theStreamsSubjectsShouldBeExactly(string $subjects): void
+    {
+        $client = $this->createNatsClient();
+        $streamInfo = $client->jetStream()->getStream($this->testStreamName)->await();
+        $streamConfig = is_array($streamInfo->raw['config'] ?? null) ? $streamInfo->raw['config'] : [];
+        $actual = is_array($streamConfig['subjects'] ?? null) ? array_map('strval', $streamConfig['subjects']) : [];
+        $expected = array_map('trim', explode(',', $subjects));
+
+        if ($actual !== $expected) {
+            throw new \RuntimeException(
+                sprintf('Expected the stream\'s subjects to be exactly [%s], but got [%s]', implode(', ', $expected), implode(', ', $actual))
+            );
         }
     }
 

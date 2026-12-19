@@ -55,6 +55,21 @@ Feature: NATS Stream Setup
     Then the setup should complete successfully
     And the stream should include the shared subjects
 
+  @shared-stream
+  Scenario: Setup leaves the topic out of a stream whose wildcard subject already covers it, and still sets up and consumes
+    Given I have a messenger transport configured with max age of 15 minutes
+    And the NATS stream already exists with subjects "test.>"
+    And the test files directory is clean
+    When I run the messenger setup command
+    Then the setup should complete successfully
+    And the stream's subjects should be exactly "test.>"
+    And the durable consumer "client" should filter on "test.messages"
+    When I send 1 messages to the transport
+    Then the messenger stats should show 1 messages waiting
+    When I start a messenger consumer
+    And I wait for messages to be consumed
+    Then all 1 messages should be consumed
+
   Scenario: Setup command fails gracefully when NATS is unavailable
     Given NATS server is not running
     And I have a messenger transport configured with max age of 15 minutes using "IDCT\NatsMessenger\Serializer\IgbinarySerializer"

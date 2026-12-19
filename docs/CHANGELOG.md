@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`setup()` no longer sends a subject a wildcard already on the stream covers, so an operator's wildcard stream works with `messenger:setup-transports` and `auto_setup` (#241).**
+  `mergeSubjects()` skipped a desired subject (the topic, an `additional_subjects` entry, or the scheduled-messages
+  delayed pattern) only when the stream already listed it literally. A stream an operator made with a wildcard, such
+  as `orders.>` or `orders.*`, already stores a topic such as `orders.created`, but the update sent it again, and
+  JetStream refused the stream as an overlap (err_code 10052): `messenger:setup-transports` failed and created no
+  consumer, and with `auto_setup` every `send()` and `get()` failed, on every NATS release (2.10.29 through 2.15.3).
+  The same happened when two transports shared a stream and one of them had an `additional_subjects` pattern the
+  build-time check does not see across transports. `mergeSubjects()` now skips a desired subject that any subject
+  already on the stream matches as a filter, the same check the durable consumer's filters already use. A desired
+  pattern that covers an existing subject is not treated the same way: it is still sent, and the server still
+  refuses the overlap, since dropping or replacing an operator's subject is not `setup()`'s call to make (README,
+  "Removing a pattern"). Because setup now goes through on such a stream, it writes the transport's stream options
+  over it, as any update of an existing stream does: `stream_max_age`, `stream_max_bytes`, `stream_max_messages` and
+  `stream_max_messages_per_subject` left unset become unlimited (README, "Upgrading from 5.18.2").
 - **With a deduplication id, the skip of `messenger:failed:retry` and a redispatch no longer lose the message (#230).**
   With `deduplicate: true` on the transport a message failed on or on its failure transport, or a
   `DeduplicationIdStamp` of the application's, the copy that the skip sends back to the failure transport, and the one
