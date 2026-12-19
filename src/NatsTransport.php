@@ -4170,6 +4170,14 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     }
 
     /**
+     * Adds to $existingSubjects every $desiredSubjects entry not already covered by one of them.
+     *
+     * JetStream refuses a stream whose subjects overlap, so a desired subject already covered by an
+     * existing one (literally, or by a wildcard such as `orders.>` covering `orders.created`) must not be
+     * sent again: the stream already stores it. A desired pattern that covers an existing subject is not
+     * the same case ({@see matchedByOneOf()} is not called with the arguments swapped): it is still added
+     * and the server still refuses the overlap, which setup() reports as usual.
+     *
      * @param list<string> $existingSubjects
      * @param list<string> $desiredSubjects
      * @return list<string>
@@ -4179,7 +4187,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
         $mergedSubjects = $existingSubjects;
 
         foreach ($desiredSubjects as $subject) {
-            if (!in_array($subject, $mergedSubjects, true)) {
+            if (!self::matchedByOneOf($mergedSubjects, $subject)) {
                 $mergedSubjects[] = $subject;
             }
         }
