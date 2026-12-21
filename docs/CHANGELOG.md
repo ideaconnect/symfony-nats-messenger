@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`decode()` is now given `extra`: `['subject' => $subject]`, the subject the message was stored under, as Symfony
+  Messenger 8.2's AMQP transport passes its routing key** (#243). This lets a serializer pick the message class from
+  the subject on a transport that reads several of them (the topic plus `additional_subjects`, or per-message
+  subjects via `NatsSubjectStamp`), without a Symfony `type` header. Given on every delivery `get()` yields and every
+  message `all()` and `find()` list, with or without `additional_subjects`, on every Symfony Messenger release this
+  bridge supports; carried into the decoding failure too, so a redispatch from the failure transport (Messenger 8.1
+  and later) still has it. See README, "Creating Custom Serializers" and "Upgrading from 5.18.2".
+
 ### Fixed
 
 - **`setup()` no longer sends a subject a wildcard already on the stream covers, so an operator's wildcard stream works with `messenger:setup-transports` and `auto_setup` (#241).**
