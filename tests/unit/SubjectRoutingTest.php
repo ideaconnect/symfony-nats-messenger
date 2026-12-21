@@ -26,6 +26,7 @@ use PHPUnit\Framework\MockObject\Stub;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\DependencyInjection\ServiceLocator;
 use Symfony\Component\Messenger\Envelope;
+use Symfony\Component\Messenger\Exception\MessageDecodingFailedException;
 use Symfony\Component\Messenger\MessageBus;
 use Symfony\Component\Messenger\Middleware\SendMessageMiddleware;
 use Symfony\Component\Messenger\Stamp\DelayStamp;
@@ -388,6 +389,76 @@ final class SubjectRoutingTest extends TestCase
 
         self::assertCount(1, $envelopes);
         self::assertNull($envelopes[0]->last(NatsReceivedSubjectStamp::class));
+    }
+
+    /**
+     * decode() is given the subject each message arrived on as extra.subject, whether it is the topic or one of
+     * additional_subjects: the same subject the stamp names after decoding.
+     */
+    public function testGetGivesDecodeTheArrivalSubjectOfEachMessageAsExtra(): void
+    {
+        $jetStream = $this->createStub(JetStreamContext::class);
+        $jetStream->method('fetchBatch')->willReturn(Future::complete([
+            new NatsMessage(subject: 'test-topic', sid: 1, replyTo: '$JS.ACK.test-stream.client.1.1.1.0.0', payload: 'encoded'),
+            new NatsMessage(subject: 'test-topic.updated.42', sid: 2, replyTo: '$JS.ACK.test-stream.client.1.2.1.0.0', payload: 'encoded'),
+        ]));
+        $serializer = $this->recordingSerializer($decoded);
+        $transport = new JetStreamInjectedNatsTransport(self::DSN, ['additional_subjects' => self::EXTRA], $serializer);
+        $transport->setJetStreamContext($jetStream);
+
+        iterator_to_array($transport->get(), false);
+
+        self::assertSame([
+            ['body' => 'encoded', 'headers' => [], 'extra' => ['subject' => 'test-topic']],
+            ['body' => 'encoded', 'headers' => [], 'extra' => ['subject' => 'test-topic.updated.42']],
+        ], $decoded);
+    }
+
+    /**
+     * Without additional_subjects every message arrives on the topic, and decode() still gets it as extra.subject.
+     */
+    public function testGetGivesDecodeTheTopicAsExtraWithoutAdditionalSubjects(): void
+    {
+        $jetStream = $this->createStub(JetStreamContext::class);
+        $jetStream->method('fetchBatch')->willReturn(Future::complete([
+            new NatsMessage(subject: 'test-topic', sid: 1, replyTo: '$JS.ACK.test-stream.client.1.1.1.0.0', payload: 'encoded'),
+        ]));
+        $serializer = $this->recordingSerializer($decoded);
+        $transport = new JetStreamInjectedNatsTransport(self::DSN, ['additional_subjects' => null], $serializer);
+        $transport->setJetStreamContext($jetStream);
+
+        iterator_to_array($transport->get(), false);
+
+        self::assertSame([
+            ['body' => 'encoded', 'headers' => [], 'extra' => ['subject' => 'test-topic']],
+        ], $decoded);
+    }
+
+    /**
+     * From Symfony Messenger 8.1 on, a decoding failure's encodedEnvelope carries the arrival subject too, since it
+     * is built from the same $encoded array decode() was given.
+     */
+    public function testFromMessenger81TheDecodingFailureCarriesTheArrivalSubjectAsExtra(): void
+    {
+        if (!(new \ReflectionClass(MessageDecodingFailedException::class))->hasMethod('wrap')) {
+            self::markTestSkipped('Symfony Messenger before 8.1 has no MessageDecodingFailedException::wrap().');
+        }
+
+        $jetStream = $this->createStub(JetStreamContext::class);
+        $jetStream->method('fetchBatch')->willReturn(Future::complete([
+            new NatsMessage(subject: 'test-topic.updated.42', sid: 1, replyTo: '$JS.ACK.test-stream.client.1.1.1.0.0', payload: 'broken'),
+        ]));
+        $serializer = $this->createStub(SerializerInterface::class);
+        $serializer->method('decode')->willThrowException(new MessageDecodingFailedException('decode failed'));
+        $transport = new JetStreamInjectedNatsTransport(self::DSN, ['additional_subjects' => self::EXTRA], $serializer);
+        $transport->setJetStreamContext($jetStream);
+
+        $envelopes = [...$transport->get()];
+
+        self::assertCount(1, $envelopes);
+        $failure = $envelopes[0]->getMessage();
+        self::assertInstanceOf(MessageDecodingFailedException::class, $failure);
+        self::assertSame(['body' => 'broken', 'headers' => [], 'extra' => ['subject' => 'test-topic.updated.42']], $failure->encodedEnvelope);
     }
 
     public function testSetupCreatesTheStreamAndConsumerWithTheAdditionalSubjects(): void
@@ -1007,6 +1078,25 @@ final class SubjectRoutingTest extends TestCase
         );
 
         return $jetStream;
+    }
+
+    /**
+     * A serializer double that records every array decode() is given, in order, and decodes each into an empty
+     * envelope.
+     *
+     * @param list<array<string, mixed>>|null $decoded
+     */
+    private function recordingSerializer(?array &$decoded): SerializerInterface
+    {
+        $decoded = [];
+        $serializer = $this->createStub(SerializerInterface::class);
+        $serializer->method('decode')->willReturnCallback(function (array $encodedEnvelope) use (&$decoded): Envelope {
+            $decoded[] = $encodedEnvelope;
+
+            return new Envelope(new \stdClass());
+        });
+
+        return $serializer;
     }
 
     /**

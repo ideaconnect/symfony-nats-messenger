@@ -118,6 +118,33 @@ final class FailingOnAnUndecodableBodySerializer implements SerializerInterface
 }
 
 /**
+ * Decorates another serializer, recording every array decode() is given, in order, before forwarding the call to
+ * it: the stored-stream double's own serializer ({@see ListableReceiverTest::$serializer}) decodes for real, so
+ * the decorator can wrap it without changing a test's decoding behaviour.
+ */
+final class DecodeRecordingSerializer implements SerializerInterface
+{
+    /** @var list<array<string, mixed>> */
+    public array $decoded = [];
+
+    public function __construct(private readonly SerializerInterface $inner)
+    {
+    }
+
+    public function decode(array $encodedEnvelope): Envelope
+    {
+        $this->decoded[] = $encodedEnvelope;
+
+        return $this->inner->decode($encodedEnvelope);
+    }
+
+    public function encode(Envelope $envelope): array
+    {
+        return $this->inner->encode($envelope);
+    }
+}
+
+/**
  * all() and find() (ListableReceiverInterface), and what a listed envelope does in ack(), reject() and send(): the
  * commands that list messages (Symfony's `messenger:show`, `messenger:failed:show`, `messenger:failed:remove` and
  * `messenger:failed:retry`) on a NATS transport (#217).
@@ -720,6 +747,65 @@ final class ListableReceiverTest extends TestCase
         $envelope = $this->transport(['additional_subjects' => ['failed.extra.>']])->find('1');
 
         self::assertSame('failed.extra.a', $envelope?->last(NatsReceivedSubjectStamp::class)?->subject);
+    }
+
+    /**
+     * all() and find() give decode() the subject the message was stored under as extra.subject, with or without
+     * additional_subjects: without them it is the topic, as every message is stored on it.
+     *
+     * @param array<string, mixed> $options
+     * @param list<string> $filters
+     */
+    #[DataProvider('listingMethodsAndSubjectsProvider')]
+    public function testAllAndFindGiveDecodeTheStoredSubjectAsExtra(string $method, array $options, array $filters, string $subject): void
+    {
+        $this->filters = $filters;
+        $this->store(1, $subject, 'first');
+        $decoding = new DecodeRecordingSerializer($this->serializer);
+        $this->serializer = $decoding;
+        $transport = $this->transport($options);
+
+        if ($method === 'all') {
+            iterator_to_array($transport->all(), false);
+        } else {
+            $transport->find('1');
+        }
+
+        self::assertSame([['body' => $this->stored[1]['payload'], 'headers' => [], 'extra' => ['subject' => $subject]]], $decoding->decoded);
+    }
+
+    /** @return iterable<string, array{string, array<string, mixed>, list<string>, string}> */
+    public static function listingMethodsAndSubjectsProvider(): iterable
+    {
+        yield 'all(), with additional_subjects' => ['all', ['additional_subjects' => ['failed.extra.>']], ['failed', 'failed.extra.>'], 'failed.extra.a'];
+        yield 'all(), the topic alone' => ['all', [], ['failed'], 'failed'];
+        yield 'find(), with additional_subjects' => ['find', ['additional_subjects' => ['failed.extra.>']], ['failed', 'failed.extra.>'], 'failed.extra.a'];
+        yield 'find(), the topic alone' => ['find', [], ['failed'], 'failed'];
+    }
+
+    /**
+     * From Symfony Messenger 8.1 on, a listed message's decoding failure carries the subject it was stored under as
+     * extra too, as a successful decode of all() or find() does.
+     */
+    public function testFromMessenger81AllGivesTheDecodingFailureTheStoredSubjectAsExtra(): void
+    {
+        if (!(new \ReflectionClass(MessageDecodingFailedException::class))->hasMethod('wrap')) {
+            self::markTestSkipped('Symfony Messenger before 8.1 has no MessageDecodingFailedException::wrap().');
+        }
+
+        $this->filters = ['failed', 'failed.extra.>'];
+        $this->stored[1] = ['subject' => 'failed.extra.a', 'payload' => FailingOnAnUndecodableBodySerializer::UNDECODABLE];
+        $transport = $this->transport(['additional_subjects' => ['failed.extra.>']]);
+        $transport->passesOnDecodeFailures = true;
+
+        $envelope = $this->onlyEnvelope($transport->all());
+
+        $failure = $envelope->getMessage();
+        self::assertInstanceOf(MessageDecodingFailedException::class, $failure);
+        self::assertSame(
+            ['body' => FailingOnAnUndecodableBodySerializer::UNDECODABLE, 'headers' => [], 'extra' => ['subject' => 'failed.extra.a']],
+            $failure->encodedEnvelope,
+        );
     }
 
     public function testFindRunsAutoSetupBeforeItReads(): void

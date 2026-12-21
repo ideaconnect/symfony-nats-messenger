@@ -487,6 +487,7 @@ final class NatsTransportTest extends TestCase
             ->with([
                 'body' => 'payload',
                 'headers' => ['foo' => 'bar'],
+                'extra' => ['subject' => 'test-topic'],
             ])
             ->willReturn(new Envelope(new \stdClass()));
 
@@ -514,7 +515,7 @@ final class NatsTransportTest extends TestCase
         // the `[]` arm of get()'s rawHeaders ternary.
         $serializer->expects(self::once())
             ->method('decode')
-            ->with(['body' => 'payload', 'headers' => []])
+            ->with(['body' => 'payload', 'headers' => [], 'extra' => ['subject' => 'test-topic']])
             ->willReturn(new Envelope(new \stdClass()));
 
         $jetStream = $this->createMock(JetStreamContext::class);
@@ -552,7 +553,7 @@ final class NatsTransportTest extends TestCase
 
         $envelopes = array_values(iterator_to_array($transport->get()));
 
-        self::assertSame([['body' => 'payload', 'headers' => ['foo' => 'bar', '007' => 'z']]], $serializer->decoded);
+        self::assertSame([['body' => 'payload', 'headers' => ['foo' => 'bar', '007' => 'z'], 'extra' => ['subject' => 'test-topic']]], $serializer->decoded);
         self::assertCount(1, $envelopes);
         self::assertSame('reply-id', $envelopes[0]->last(TransportMessageIdStamp::class)?->getId());
     }
@@ -1119,7 +1120,7 @@ final class NatsTransportTest extends TestCase
         self::assertSame('decode failed', $failure->getMessage());
         self::assertSame(42, $failure->getCode());
         self::assertSame($decodeError, $failure->getPrevious());
-        self::assertSame(['body' => 'broken', 'headers' => []], $failure->encodedEnvelope);
+        self::assertSame(['body' => 'broken', 'headers' => [], 'extra' => ['subject' => 'test-topic']], $failure->encodedEnvelope);
         self::assertSame('$JS.ACK.test-stream.client.1.7.1.0.0', $envelopes[0]->last(TransportMessageIdStamp::class)?->getId());
     }
 

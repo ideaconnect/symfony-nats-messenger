@@ -1254,7 +1254,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             // fromWireBlock() reads a message without headers (null, or an empty block) as no headers.
             $headers = self::stringNamedHeaders(NatsHeaders::fromWireBlock($message->rawHeaders));
 
-            $encoded = ['body' => $message->payload, 'headers' => $headers];
+            $encoded = ['body' => $message->payload, 'headers' => $headers, 'extra' => ['subject' => $message->subject]];
             try {
                 $decoded = $this->serializer->decode($encoded);
             } catch (MessageDecodingFailedException $e) {
@@ -1567,7 +1567,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             return null;
         }
 
-        $encoded = ['body' => $payload, 'headers' => self::stringNamedHeaders(NatsHeaders::fromWireBlock($rawHeaders))];
+        $encoded = ['body' => $payload, 'headers' => self::stringNamedHeaders(NatsHeaders::fromWireBlock($rawHeaders)), 'extra' => ['subject' => $subject]];
         try {
             $decoded = $this->serializer->decode($encoded);
         } catch (MessageDecodingFailedException $e) {
