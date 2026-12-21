@@ -28,8 +28,8 @@ final class OrderCancelled
  * serializer that names the message type from the subject a message arrived on (`extra.subject`) when there is no
  * `type` header already, and leaves a message that already has one unchanged - a retry or a failure-transport
  * copy, which Symfony Messenger encodes itself, with `type` and the stamps that count retries in their headers.
- * This class must compile and work correctly - if the transport's `extra` key ever changes shape, this test class
- * will break, catching drift.
+ * This class must compile and work correctly. The shape of extra itself is held by the transport's tests
+ * (SubjectRoutingTest, ListableReceiverTest), not by this file.
  */
 final class SubjectTypeSerializer implements SerializerInterface
 {
