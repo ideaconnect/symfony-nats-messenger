@@ -550,6 +550,14 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
     each such refusal (measured on NATS 2.10.29 and 2.15.4).
   - Nothing changes in the configuration, and what a send's setup creates is unchanged. For an application that only
     sends, see [An Application That Only Sends](#an-application-that-only-sends).
+- **`decode()` is now given `extra`: `['subject' => $subject]`, the subject the message was stored under** (#243).
+  Symfony's own serializers (`PhpSerializer`, `Serializer`) and this bridge's `AbstractEnveloperSerializer` read
+  only `body` and `headers`, so they are unaffected. A serializer of your own that requires the encoded envelope to
+  have exactly `body` and `headers`, or that stores the whole array as it is given, now sees the extra key. A
+  decoding failure (`MessageDecodingFailedException::wrap()`, Symfony Messenger 8.1 and later) carries `extra` into
+  the failure transport too, since it is built from the same array. See
+  [Creating Custom Serializers](#creating-custom-serializers).
+  - Nothing changes in the configuration.
 - **`setup()` (and so `messenger:setup-transports` and a send's or get's `auto_setup`) no longer fails with err_code
   10052 (`subject "orders.>" overlaps with "orders.created"`) on an existing stream whose wildcard already covers the
   topic, an `additional_subjects` entry or `{topic}.delayed.>`, and it leaves the stream's subjects as they are**
@@ -736,6 +744,74 @@ class MyCustomSerializer extends AbstractEnveloperSerializer
 ```
 
 > **Tested by:** `readmeCustomSerializerExample_EncodeDecode_RoundTrips`, `readmeCustomSerializerExample_DecodeInvalidBody_ThrowsException` - the exact code above is compiled and exercised via `ReadmeExampleSerializer` in the unit tests.
+
+**What `decode()` receives.** Besides `body` and `headers`, `decode()` is given `extra`: `['subject' => $subject]`,
+the subject the message was stored under - the topic without `additional_subjects`, whichever subject it arrived on
+with them, and, for a delayed message, the subject it was scheduled for (never the `{topic}.delayed.<uuid>` subject
+it waited under). `extra` is given on every delivery `get()` yields and every message `all()` and `find()` list, on
+every Symfony Messenger release this bridge supports, from this release on. It is metadata the receiving transport
+adds, not part of what `encode()` produced, so a serializer must be able to decode without it, as the one below
+does for a message encoded by an older release of this bridge.
+
+A serializer that has several message classes on one transport, one per subject, can pick the class from
+`extra['subject']` instead of guessing from the body:
+
+```php
+use Symfony\Component\Messenger\Envelope;
+use Symfony\Component\Messenger\Exception\MessageDecodingFailedException;
+use Symfony\Component\Messenger\Transport\Serialization\SerializerInterface;
+
+final class SubjectTypeSerializer implements SerializerInterface
+{
+    private const TYPES = ['orders.created' => OrderCreated::class, 'orders.cancelled' => OrderCancelled::class];
+
+    public function __construct(private SerializerInterface $inner)
+    {
+    }
+
+    public function decode(array $encodedEnvelope): Envelope
+    {
+        if (!isset($encodedEnvelope['headers']['type'])) {
+            $type = self::TYPES[$encodedEnvelope['extra']['subject'] ?? ''] ?? null;
+            if ($type === null) {
+                throw new MessageDecodingFailedException('No type header, and no message class for the subject.');
+            }
+            $encodedEnvelope['headers']['type'] = $type;
+        }
+
+        return $this->inner->decode($encodedEnvelope);
+    }
+
+    public function encode(Envelope $envelope): array
+    {
+        return $this->inner->encode($envelope);
+    }
+}
+```
+
+The `type` header is checked first because a retry goes back to the subject the message arrived on
+(`testSendPublishesARetryToTheSubjectTheMessageArrivedOn`), not necessarily the class's own mapped subject, and a
+retry and a failure-transport copy are Symfony-encoded, with `type` and the stamps that count retries in their
+headers: a serializer that ignored an existing `type` header would misread those. Wire it as a service that
+decorates Symfony's own serializer, `messenger.transport.symfony_serializer`:
+
+```yaml
+# config/services.yaml
+services:
+    SubjectTypeSerializer:
+        decorates: messenger.transport.symfony_serializer
+        arguments: ['@.inner']
+```
+
+**Trust.** Symfony documents that a `SigningSerializer`'s signature does not cover `extra`
+(`SerializerInterface::decode()`'s own doc block in symfony/messenger 8.2; `MessageTypeAwareSerializerInterface`,
+deprecated since 8.2, is for choosing the message class without a signed `type` header, but not from `extra`). Its
+`InteropSerializer`, made for messages another application publishes, leaves `extra` out of what its
+`message_type` closure gets, which is why the example above is a serializer of its own rather than a
+`message_type` closure. A serializer that trusts the subject to name the message class is trusting it as much as
+the right to publish there: anyone who can publish to a mapped subject can make the serializer pick that class.
+
+> **Tested by:** `tests/unit/Serializer/SubjectTypeSerializerTest.php` (the exact code above, with a recording inner serializer so `symfony/serializer` stays out of `require-dev`): `testDecodeAddsTheTypeHeaderFromTheSubjectWhenThereIsNone`, `testDecodeLeavesAMessageWithATypeHeaderUnchanged`, `testDecodeWithoutExtraIsADecodingFailure`, `testDecodeOfASubjectOutsideTheMapIsADecodingFailure`.
 
 **What `decode()` must throw.** What decides is the serializer the transport gets, not only what `decode()` throws.
 Through FrameworkBundle, Symfony Messenger 8.1 and later put a `SigningSerializer` around every transport
