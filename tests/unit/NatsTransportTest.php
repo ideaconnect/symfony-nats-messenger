@@ -606,31 +606,154 @@ final class NatsTransportTest extends TestCase
         $transport->send(new Envelope(new \stdClass()));
     }
 
-    public function testGetTermsEmptyPayloadMessagesToStopRedelivery(): void
+    /**
+     * A serializer may encode a message to an empty body, as Protobuf does one whose fields all have their default
+     * value, with the class in a header or in extra['subject'] (#245).
+     *
+     * @param array<string, string> $headers
+     */
+    #[DataProvider('emptyBodiesOfMessages')]
+    public function testGetGivesAnEmptyBodyToDecode(array $headers): void
     {
-        $serializer = $this->createMock(SerializerInterface::class);
-        $serializer->expects(self::once())
-            ->method('decode')
-            ->willReturn(new Envelope(new \stdClass()));
+        $decoded = [];
+        $serializer = $this->createStub(SerializerInterface::class);
+        $serializer->method('decode')->willReturnCallback(static function (array $encoded) use (&$decoded): Envelope {
+            $decoded[] = $encoded;
 
+            return new Envelope(new \stdClass());
+        });
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->method('fetchBatch')->willReturn(Future::complete([
+            new NatsMessage('test-topic', 1, 'reply-empty', '', $headers === [] ? null : NatsHeaders::toWireBlock($headers)),
+        ]));
+        $jetStream->expects(self::never())->method('term');
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, [], $serializer);
+        $transport->setJetStreamContext($jetStream);
+        $envelopes = array_values(iterator_to_array($transport->get(), false));
+
+        self::assertSame([['body' => '', 'headers' => $headers, 'extra' => ['subject' => 'test-topic']]], $decoded);
+        self::assertCount(1, $envelopes);
+        self::assertSame('reply-empty', $envelopes[0]->last(TransportMessageIdStamp::class)?->getId());
+    }
+
+    /** @return iterable<string, array{array<string, string>}> */
+    public static function emptyBodiesOfMessages(): iterable
+    {
+        yield 'a type header' => [['type' => 'App\\Message\\Ping']];
+        yield 'no header at all' => [[]];
+        yield 'only Nats-Msg-Id' => [['Nats-Msg-Id' => 'ping-1']];
+    }
+
+    /**
+     * The marker NATS 2.11 and later can store for a subject whose last message it removed (ADR-43) is no message of
+     * the application: it is TERMed, in every retry mode, and never decoded.
+     */
+    #[DataProvider('markerReasons')]
+    public function testGetTermsAMarkerOfTheServerWithoutDecodingIt(string $reason): void
+    {
+        $decoded = [];
+        $serializer = $this->createStub(SerializerInterface::class);
+        $serializer->method('decode')->willReturnCallback(static function (array $encoded) use (&$decoded): Envelope {
+            $decoded[] = $encoded['body'];
+
+            return new Envelope(new \stdClass());
+        });
         $jetStream = $this->createMock(JetStreamContext::class);
         $jetStream->expects(self::once())
             ->method('fetchBatch')
             ->willReturn(Future::complete([
-                new NatsMessage('test-topic', 1, 'reply-empty', ''),
+                new NatsMessage('test-topic', 1, 'reply-marker', '', NatsHeaders::toWireBlock(['Nats-Marker-Reason' => $reason, 'Nats-TTL' => '1m0s', 'Nats-Rollup' => 'sub'])),
                 new NatsMessage('test-topic', 2, 'reply-valid', 'payload'),
             ]));
+        $jetStream->expects(self::never())->method('ack');
+        $jetStream->expects(self::never())->method('ackSync');
 
         $transport = new RuntimeRetryHandlerNatsTransport(self::VALID_DSN, [], $serializer);
         $transport->setJetStreamContext($jetStream);
+        $envelopes = array_values(iterator_to_array($transport->get(), false));
 
-        $envelopes = array_values(iterator_to_array($transport->get()));
-
+        self::assertSame(['payload'], $decoded);
         self::assertCount(1, $envelopes);
         self::assertSame('reply-valid', $envelopes[0]->last(TransportMessageIdStamp::class)?->getId());
-        // The empty-payload message can never decode into an envelope, so it is TERMed (not
-        // silently skipped) to stop JetStream redelivering it forever - regardless of retry handler.
-        self::assertSame(['term:reply-empty'], $transport->failureActions);
+        self::assertSame(['term:reply-marker'], $transport->failureActions);
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function markerReasons(): iterable
+    {
+        yield 'MaxAge' => ['MaxAge'];
+        yield 'Remove' => ['Remove'];
+        yield 'Purge' => ['Purge'];
+    }
+
+    public function testGetDecodesAMessageWithABodyAndAMarkerHeader(): void
+    {
+        $serializer = $this->createMock(SerializerInterface::class);
+        $serializer->expects(self::once())->method('decode')->willReturn(new Envelope(new \stdClass()));
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->method('fetchBatch')->willReturn(Future::complete([
+            new NatsMessage('test-topic', 1, 'reply-id', 'payload', NatsHeaders::toWireBlock(['Nats-Marker-Reason' => 'MaxAge'])),
+        ]));
+        $jetStream->expects(self::never())->method('term');
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, [], $serializer);
+        $transport->setJetStreamContext($jetStream);
+
+        self::assertCount(1, iterator_to_array($transport->get(), false));
+    }
+
+    public function testFromMessenger81AnEmptyBodyTheSerializerRefusesGoesOnAsTheDecodingFailure(): void
+    {
+        if (!(new \ReflectionClass(MessageDecodingFailedException::class))->hasMethod('wrap')) {
+            self::markTestSkipped('Symfony Messenger before 8.1 has no MessageDecodingFailedException::wrap().');
+        }
+
+        $serializer = $this->createStub(SerializerInterface::class);
+        $serializer->method('decode')->willThrowException(new MessageDecodingFailedException('empty body'));
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->method('fetchBatch')->willReturn(Future::complete([
+            new NatsMessage('test-topic', 1, 'reply-empty', ''),
+        ]));
+        $jetStream->expects(self::never())->method('term');
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, [], $serializer);
+        $transport->setJetStreamContext($jetStream);
+        $envelopes = array_values(iterator_to_array($transport->get(), false));
+
+        self::assertCount(1, $envelopes);
+        $failure = $envelopes[0]->getMessage();
+        self::assertInstanceOf(MessageDecodingFailedException::class, $failure);
+        self::assertSame(['body' => '', 'headers' => [], 'extra' => ['subject' => 'test-topic']], $failure->encodedEnvelope);
+    }
+
+    public function testBeforeMessenger81AnEmptyBodyTheSerializerRefusesIsTermedAndItsErrorThrown(): void
+    {
+        $decodeError = new MessageDecodingFailedException('empty body');
+        $serializer = $this->createStub(SerializerInterface::class);
+        $serializer->method('decode')->willThrowException($decodeError);
+        $jetStream = $this->createMock(JetStreamContext::class);
+        $jetStream->method('fetchBatch')->willReturn(Future::complete([
+            new NatsMessage('test-topic', 1, 'reply-empty', ''),
+        ]));
+        $jetStream->expects(self::once())->method('term')
+            ->with(self::callback(static fn (NatsMessage $message): bool => $message->replyTo === 'reply-empty'))
+            ->willReturn(Future::complete());
+
+        $transport = new class (self::VALID_DSN, [], $serializer) extends RuntimeTestableNatsTransport {
+            protected function messengerPassesOnDecodeFailures(): bool
+            {
+                return false;
+            }
+        };
+        $transport->setJetStreamContext($jetStream);
+
+        try {
+            iterator_to_array($transport->get(), false);
+            self::fail('get() should have thrown the decode error');
+        } catch (MessageDecodingFailedException $thrown) {
+            self::assertSame($decodeError, $thrown);
+        }
     }
 
     /**
