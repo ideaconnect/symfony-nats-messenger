@@ -14,10 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the subject on a transport that reads several of them (the topic plus `additional_subjects`, or per-message
   subjects via `NatsSubjectStamp`), without a Symfony `type` header. Given on every delivery `get()` yields and every
   message `all()` and `find()` list, with or without `additional_subjects`, on every Symfony Messenger release this
-  bridge supports; carried into the decoding failure too (Messenger 8.1 and later), which a failure transport keeps
-  when its serializer stores the PHP object (`PhpSerializer`, FrameworkBundle's default, and `IgbinarySerializer`),
-  so a retry from there still has it. Symfony's `Serializer` stores only the original body and headers, so the subject
-  is lost there. See README, "Creating Custom Serializers" and "Upgrading from 5.18.2".
+  bridge supports; carried into the decoding failure too (Messenger 8.1 and later). A failure transport keeps that
+  `extra` when its serializer stores the PHP object (`PhpSerializer`, FrameworkBundle's default, and
+  `IgbinarySerializer`), so a retry from there still has the subject. Symfony's `Serializer` stores only the original
+  body and headers, so the subject is lost there. See README, "Creating Custom Serializers" and "Upgrading from
+  5.18.2".
 
 ### Fixed
 

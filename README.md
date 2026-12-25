@@ -555,9 +555,9 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   only `body` and `headers`, so they are unaffected. A serializer of your own that requires the encoded envelope to
   have exactly `body` and `headers`, or that stores the whole array as it is given, now sees the extra key. A
   decoding failure (`MessageDecodingFailedException::wrap()`, Symfony Messenger 8.1 and later) carries `extra`,
-  since it is built from the same array, and a failure transport keeps it when its serializer stores the PHP object
-  (`PhpSerializer`, FrameworkBundle's default, and `IgbinarySerializer`). Symfony's `Serializer` stores only the
-  original body and headers, so the subject is lost there. See
+  since it is built from the same array. A failure transport keeps that `extra` when its serializer stores the PHP
+  object (`PhpSerializer`, FrameworkBundle's default, and `IgbinarySerializer`). Symfony's `Serializer` stores only
+  the original body and headers, so the subject is lost there. See
   [Creating Custom Serializers](#creating-custom-serializers).
   - Nothing changes in the configuration.
 - **`setup()` (and so `messenger:setup-transports` and a send's or get's `auto_setup`) no longer fails with err_code
