@@ -554,8 +554,10 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   Symfony's own serializers (`PhpSerializer`, `Serializer`) and this bridge's `AbstractEnveloperSerializer` read
   only `body` and `headers`, so they are unaffected. A serializer of your own that requires the encoded envelope to
   have exactly `body` and `headers`, or that stores the whole array as it is given, now sees the extra key. A
-  decoding failure (`MessageDecodingFailedException::wrap()`, Symfony Messenger 8.1 and later) carries `extra` into
-  the failure transport too, since it is built from the same array. See
+  decoding failure (`MessageDecodingFailedException::wrap()`, Symfony Messenger 8.1 and later) carries `extra`,
+  since it is built from the same array. A failure transport keeps that `extra` when its serializer stores the PHP
+  object (`PhpSerializer`, FrameworkBundle's default, and `IgbinarySerializer`). Symfony's `Serializer` stores only
+  the original body and headers, so the subject is lost there. See
   [Creating Custom Serializers](#creating-custom-serializers).
   - Nothing changes in the configuration.
 - **`setup()` (and so `messenger:setup-transports` and a send's or get's `auto_setup`) no longer fails with err_code
@@ -573,7 +575,7 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
     [Multi-Subject Streams](#multi-subject-streams)).
   - Nothing changes in the configuration.
 
-> **Tested by:** `testSendNamesTheStreamMessageACopyWasReadFromLastInItsMessageId` (`NatsTransportTest`), `testAListedEnvelopeNamesTheMessageItWasReadFromOnlyWhenItCarriesADeduplicationId`, `testAListedDecodingFailureNamesTheMessageItWasReadFromWhateverItCarries`, `testASkippedMessageWithADeduplicationIdStaysInTheFailureTransport`, `testARedispatchedMessageWithADeduplicationIdIsStoredOnItsTransport`, `testARedispatchedMessageThatAWorkerCouldNotDecodeIsStoredOnItsTransport`, `testARedispatchedMessageThatFailsAgainGetsARetryAndAFailureCopyOfItsOwn`, `testASkipWhoseCopyIsStoredAlreadyDeletesTheOriginalAndKeepsOneCopy`, `testARedispatchWhoseCopyIsStoredAlreadyDeletesTheOriginalAndKeepsOneCopy` (`ListableReceiverTest`), `testTheSerializersKeepIt`, `testARedispatchKeepsIt` (`CopiedFromStreamStampTest`), the Behat scenarios `With deduplicate a failed message skipped by messenger:failed:retry stays in the failure transport`, `With deduplicate a failed message redispatched by messenger:failed:retry is stored on its transport` and `With deduplicate a message the worker could not decode, redispatched by messenger:failed:retry, is stored on its transport` (`nats_failed_messages.feature`), the example `failed-messages.php`; `testSetupNamesTheConsumerThatReadsTheWorkQueueSubjects`, `testSendWithAutoSetupNamesTheConsumerThatReadsTheWorkQueueSubjects`, `testGetWithAutoSetupNamesTheConsumerThatReadsTheWorkQueueSubjects`, `testTheWorkQueueRefusalNamesAConsumerThatReadsAnAdditionalSubject`, `testTheWorkQueueRefusalNamesAConsumerWithoutAFilterOnce`, `testTheWorkQueueRefusalNamesNeitherTheOwnConsumerNorOneOnAnotherSubject`, `testAWorkQueueRefusalWhoseConsumerListFailsNamesNoConsumer`, `testAnotherConsumerRefusalThanTheWorkQueueOneReadsNoConsumerList`, `testAMoveAndScaleRejectionReadsNoConsumerListUnlikeTheWorkQueueRefusal` (`NatsTransportTest`), the Behat scenario `A send with auto setup next to the worker's consumer on a work-queue stream fails naming it` (`nats_auto_setup.feature`); `testSetupLeavesOutADesiredSubjectAWildcardOnTheStreamAlreadyCovers`, `testSetupStillRefusesWhenADesiredPatternCoversAnExistingSubject` (`SubjectRoutingTest`), the Behat scenario `Setup leaves the topic out of a stream whose wildcard subject already covers it, and still sets up and consumes` (`nats_setup.feature`); `testSetupUpdateResetsUnsetStreamLimitsToUnlimited` (`NatsTransportTest`); `testGetGivesDecodeTheArrivalSubjectOfEachMessageAsExtra`, `testGetGivesDecodeTheTopicAsExtraWithoutAdditionalSubjects`, `testFromMessenger81TheDecodingFailureCarriesTheArrivalSubjectAsExtra` (`SubjectRoutingTest`), `testAllAndFindGiveDecodeTheStoredSubjectAsExtra`, `testFromMessenger81AllGivesTheDecodingFailureTheStoredSubjectAsExtra` (`ListableReceiverTest`).
+> **Tested by:** `testSendNamesTheStreamMessageACopyWasReadFromLastInItsMessageId` (`NatsTransportTest`), `testAListedEnvelopeNamesTheMessageItWasReadFromOnlyWhenItCarriesADeduplicationId`, `testAListedDecodingFailureNamesTheMessageItWasReadFromWhateverItCarries`, `testASkippedMessageWithADeduplicationIdStaysInTheFailureTransport`, `testARedispatchedMessageWithADeduplicationIdIsStoredOnItsTransport`, `testARedispatchedMessageThatAWorkerCouldNotDecodeIsStoredOnItsTransport`, `testARedispatchedMessageThatFailsAgainGetsARetryAndAFailureCopyOfItsOwn`, `testASkipWhoseCopyIsStoredAlreadyDeletesTheOriginalAndKeepsOneCopy`, `testARedispatchWhoseCopyIsStoredAlreadyDeletesTheOriginalAndKeepsOneCopy` (`ListableReceiverTest`), `testTheSerializersKeepIt`, `testARedispatchKeepsIt` (`CopiedFromStreamStampTest`), the Behat scenarios `With deduplicate a failed message skipped by messenger:failed:retry stays in the failure transport`, `With deduplicate a failed message redispatched by messenger:failed:retry is stored on its transport` and `With deduplicate a message the worker could not decode, redispatched by messenger:failed:retry, is stored on its transport` (`nats_failed_messages.feature`), the example `failed-messages.php`; `testSetupNamesTheConsumerThatReadsTheWorkQueueSubjects`, `testSendWithAutoSetupNamesTheConsumerThatReadsTheWorkQueueSubjects`, `testGetWithAutoSetupNamesTheConsumerThatReadsTheWorkQueueSubjects`, `testTheWorkQueueRefusalNamesAConsumerThatReadsAnAdditionalSubject`, `testTheWorkQueueRefusalNamesAConsumerWithoutAFilterOnce`, `testTheWorkQueueRefusalNamesNeitherTheOwnConsumerNorOneOnAnotherSubject`, `testAWorkQueueRefusalWhoseConsumerListFailsNamesNoConsumer`, `testAnotherConsumerRefusalThanTheWorkQueueOneReadsNoConsumerList`, `testAMoveAndScaleRejectionReadsNoConsumerListUnlikeTheWorkQueueRefusal` (`NatsTransportTest`), the Behat scenario `A send with auto setup next to the worker's consumer on a work-queue stream fails naming it` (`nats_auto_setup.feature`); `testSetupLeavesOutADesiredSubjectAWildcardOnTheStreamAlreadyCovers`, `testSetupStillRefusesWhenADesiredPatternCoversAnExistingSubject` (`SubjectRoutingTest`), the Behat scenario `Setup leaves the topic out of a stream whose wildcard subject already covers it, and still sets up and consumes` (`nats_setup.feature`); `testSetupUpdateResetsUnsetStreamLimitsToUnlimited` (`NatsTransportTest`); `testGetGivesDecodeTheArrivalSubjectOfEachMessageAsExtra`, `testGetGivesDecodeTheTopicAsExtraWithoutAdditionalSubjects`, `testFromMessenger81TheDecodingFailureCarriesTheArrivalSubjectAsExtra` (`SubjectRoutingTest`), `testAllAndFindGiveDecodeTheStoredSubjectAsExtra`, `testFromMessenger81AllGivesTheDecodingFailureTheStoredSubjectAsExtra` (`ListableReceiverTest`); `testAFailureStoredByPhpSerializerKeepsTheSubjectTheMessageArrivedOn` (`SubjectTypeSerializerTest`).
 
 ### Logging
 
@@ -798,10 +800,38 @@ decorates Symfony's own serializer, `messenger.transport.symfony_serializer`:
 ```yaml
 # config/services.yaml
 services:
-    SubjectTypeSerializer:
+    App\Serializer\SubjectTypeSerializer:
         decorates: messenger.transport.symfony_serializer
         arguments: ['@.inner']
 ```
+
+The transport has to name that serializer in its `serializer:` key: by default FrameworkBundle gives a transport
+without one `PhpSerializer`, and the class is never called. The failure transport names `PhpSerializer`:
+
+```yaml
+# config/packages/messenger.yaml
+framework:
+  messenger:
+    failure_transport: failed
+    transports:
+      orders:
+        dsn: 'nats-jetstream://localhost:4222/my-orders-stream/orders.created'
+        serializer: messenger.transport.symfony_serializer
+        options:
+          additional_subjects: ['orders.cancelled']
+      failed:
+        dsn: 'nats-jetstream://localhost:4222/my-failed-stream/my-failed-topic'
+        serializer: messenger.transport.native_php_serializer
+```
+
+**Retrying from the failure transport.** From Symfony Messenger 8.1 on, a message without a `type` header on a subject
+the map does not name goes to the failure transport as the decoding failure. `PhpSerializer` keeps its `extra`, so a
+retry finds the class once the map names the subject. With Symfony's `Serializer` on the failure transport,
+`extra['subject']` is by then the failure transport's own subject, and the retry fails with the same error. Deploy the
+new map before the retry: from 8.1.11 on, `messenger:failed:retry` deletes a message that cannot be decoded again
+(with `--redispatch`, Messenger 8.2 and later, the message stays in the failure transport). `PhpSerializer`
+unserializes what it reads, so allow only the application's own workers to publish to the failure transport's topic
+(see [Security Considerations](#security-considerations)).
 
 **Trust.** A `SigningSerializer`'s signature covers the body and the headers, never `extra` (symfony/messenger
 v8.2.2, `SigningSerializer::getSignedPayload()`), so a message class picked from the subject is not covered by one.
@@ -810,7 +840,7 @@ Symfony's `InteropSerializer`, made for messages another application publishes, 
 `message_type` closure. A serializer that trusts the subject to name the message class is trusting it as much as
 the right to publish there: anyone who can publish to a mapped subject can make the serializer pick that class.
 
-> **Tested by:** `tests/unit/Serializer/SubjectTypeSerializerTest.php` (the exact code above, with a recording inner serializer so `symfony/serializer` stays out of `require-dev`): `testDecodeAddsTheTypeHeaderFromTheSubjectWhenThereIsNone`, `testDecodeLeavesAMessageWithATypeHeaderUnchanged`, `testDecodeWithoutExtraIsADecodingFailure`, `testDecodeOfASubjectOutsideTheMapIsADecodingFailure`.
+> **Tested by:** `tests/unit/Serializer/SubjectTypeSerializerTest.php` (the exact code above, with a recording inner serializer so `symfony/serializer` stays out of `require-dev`): `testDecodeAddsTheTypeHeaderFromTheSubjectWhenThereIsNone`, `testDecodeLeavesAMessageWithATypeHeaderUnchanged`, `testDecodeWithoutExtraIsADecodingFailure`, `testDecodeOfASubjectOutsideTheMapIsADecodingFailure`, `testAFailureStoredByPhpSerializerKeepsTheSubjectTheMessageArrivedOn`.
 
 **What `decode()` must throw.** What decides is the serializer the transport gets, not only what `decode()` throws.
 Through FrameworkBundle, Symfony Messenger 8.1 and later put a `SigningSerializer` around every transport
