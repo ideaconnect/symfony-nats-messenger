@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace IDCT\NatsMessenger\Tests\Unit;
 
 use Amp\Future;
+use IDCT\NATS\Core\NatsHeaders;
 use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\Exception\PermissionViolationException;
@@ -168,7 +169,10 @@ final class ListableReceiverTest extends TestCase
 
     private const MAX_READS = 50;
 
-    /** @var array<int, array{subject: string, payload: string}> The stored messages, by stream sequence. */
+    /**
+     * @var array<int, array{subject: string, payload: string, headers?: string}> The stored messages, by stream
+     *                                                                            sequence; headers as a wire block.
+     */
     private array $stored = [];
 
     /** @var array<string, array<int, array{subject: string, payload: string}>> The messages published to other streams, by stream and sequence. */
@@ -374,15 +378,72 @@ final class ListableReceiverTest extends TestCase
     }
 
     /**
-     * get() TERMs a message with an empty payload, which can never decode into an envelope; a listing leaves it out, and
-     * it does not count towards the limit.
+     * get() TERMs a marker of the server (ADR-43), which is no message of the application; a listing leaves it out, does
+     * not decode it, and it does not count towards the limit.
      */
-    public function testAllLeavesOutAMessageWithAnEmptyPayload(): void
+    #[DataProvider('markerReasons')]
+    public function testAllLeavesOutAMarkerOfTheServer(string $reason): void
     {
-        $this->stored[1] = ['subject' => 'failed', 'payload' => ''];
+        $decoding = new DecodeRecordingSerializer($this->serializer);
+        $this->serializer = $decoding;
+        $this->stored[1] = ['subject' => 'failed', 'payload' => '', 'headers' => self::markerHeaders($reason)];
         $this->store(2, 'failed', 'second');
 
         self::assertSame(['second'], array_map(self::nameOf(...), iterator_to_array($this->transport()->all(1), false)));
+        self::assertSame([$this->stored[2]['payload']], array_column($decoding->decoded, 'body'));
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function markerReasons(): iterable
+    {
+        yield 'MaxAge' => ['MaxAge'];
+        yield 'Remove' => ['Remove'];
+        yield 'Purge' => ['Purge'];
+    }
+
+    #[DataProvider('listings')]
+    public function testAListingKeepsAMessageWithABodyAndAMarkerHeader(string $listing): void
+    {
+        $this->store(1, 'failed', 'first');
+        $this->stored[1]['headers'] = self::markerHeaders('MaxAge');
+        $transport = $this->transport();
+
+        $envelope = $listing === 'all' ? $this->onlyEnvelope($transport->all()) : $transport->find('1') ?? self::fail('Not found');
+
+        self::assertSame('first', self::nameOf($envelope));
+    }
+
+    /**
+     * A serializer may encode a message to an empty body; a listing gives it to decode() as get() does (#245).
+     *
+     * @param array<string, string> $headers
+     */
+    #[DataProvider('listingsOfAnEmptyBody')]
+    public function testAllAndFindGiveDecodeAnEmptyBody(string $listing, array $headers): void
+    {
+        $accepting = $this->createStub(SerializerInterface::class);
+        $accepting->method('decode')->willReturn(new Envelope(new \stdClass()));
+        $decoding = new DecodeRecordingSerializer($accepting);
+        $this->serializer = $decoding;
+        $this->stored[1] = ['subject' => 'failed', 'payload' => ''];
+        if ($headers !== []) {
+            $this->stored[1]['headers'] = NatsHeaders::toWireBlock($headers);
+        }
+        $transport = $this->transport();
+
+        $envelope = $listing === 'all' ? $this->onlyEnvelope($transport->all()) : $transport->find('1') ?? self::fail('Not found');
+
+        self::assertSame([['body' => '', 'headers' => $headers, 'extra' => ['subject' => 'failed']]], $decoding->decoded);
+        self::assertSame('1', self::idOf($envelope));
+    }
+
+    /** @return iterable<string, array{string, array<string, string>}> */
+    public static function listingsOfAnEmptyBody(): iterable
+    {
+        yield 'all(), a type header' => ['all', ['type' => 'App\\Message\\Ping']];
+        yield 'all(), no header at all' => ['all', []];
+        yield 'find(), a type header' => ['find', ['type' => 'App\\Message\\Ping']];
+        yield 'find(), no header at all' => ['find', []];
     }
 
     /**
@@ -732,11 +793,15 @@ final class ListableReceiverTest extends TestCase
         self::assertSame('first', self::nameOf($this->transport()->find('1') ?? self::fail('Not found')));
     }
 
-    public function testFindOfAMessageWithAnEmptyPayloadIsNull(): void
+    #[DataProvider('markerReasons')]
+    public function testFindOfAMarkerOfTheServerIsNull(string $reason): void
     {
-        $this->stored[1] = ['subject' => 'failed', 'payload' => ''];
+        $decoding = new DecodeRecordingSerializer($this->serializer);
+        $this->serializer = $decoding;
+        $this->stored[1] = ['subject' => 'failed', 'payload' => '', 'headers' => self::markerHeaders($reason)];
 
         self::assertNull($this->transport()->find('1'));
+        self::assertSame([], $decoding->decoded);
     }
 
     public function testFindAddsTheSubjectStampWithAdditionalSubjects(): void
@@ -1534,6 +1599,14 @@ final class ListableReceiverTest extends TestCase
     }
 
     /**
+     * The headers of a marker the server stores (ADR-43), as a wire block.
+     */
+    private static function markerHeaders(string $reason): string
+    {
+        return NatsHeaders::toWireBlock(['Nats-Marker-Reason' => $reason, 'Nats-TTL' => '1m0s', 'Nats-Rollup' => 'sub']);
+    }
+
+    /**
      * The JetStream double over {@see $stored}. A refusal or failure given for a method is thrown by it instead.
      *
      * Its publishes go to $stream: {@see $stored} for the failure transport's own stream, {@see $otherStreams} for any
@@ -1585,7 +1658,7 @@ final class ListableReceiverTest extends TestCase
             ksort($this->stored);
             foreach ($this->stored as $sequence => $message) {
                 if ($sequence >= $start && self::takes($subject, $message['subject'])) {
-                    return Future::complete(new StoredMessage($message['subject'], $sequence, '2026-12-10T00:00:00Z', $message['payload']));
+                    return Future::complete(new StoredMessage($message['subject'], $sequence, '2026-12-10T00:00:00Z', $message['payload'], $message['headers'] ?? null));
                 }
             }
 
@@ -1603,7 +1676,7 @@ final class ListableReceiverTest extends TestCase
 
             return $message === null
                 ? Future::error(new JetStreamException('no message found', 404, null, 10037))
-                : Future::complete(new NatsMessage($message['subject'], 0, null, $message['payload']));
+                : Future::complete(new NatsMessage($message['subject'], 0, null, $message['payload'], $message['headers'] ?? null));
         });
 
         $jetStream->method('deleteMessage')->willReturnCallback(function (string $stream, int $sequence) use ($deleteFails, $deleteConfirmed, $refused): Future {

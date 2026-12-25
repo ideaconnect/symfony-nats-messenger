@@ -119,7 +119,7 @@ examples/                                       # Runnable scripts, one per beha
                                                 # retry-via-nak-past-max-deliver, retry-via-nak-consumer-info, retry-via-nak-server-behaviour,
                                                 # retry-via-nak-across-a-restart, retry-via-copy-or-nak,
                                                 # nats-retry-several-handlers, retry-via-copy, nats-retry-backoff, external-signer,
-                                                # serializer-exception, refused-pull, inbox-prefix, creds-login, leaf-node,
+                                                # serializer-exception, empty-body, refused-pull, inbox-prefix, creds-login, leaf-node,
                                                 # stream-metadata, per-message-subjects
 
 scripts/
@@ -251,7 +251,8 @@ through `ConsumerInfo::maxDeliver()`, `filterSubjects()`, `replayPolicy()`, `des
 **Consuming**
 1. `messenger:consume nats_transport` loops `NatsTransport::get()`.
 2. `fetchBatch(...)` pulls up to `batching` messages (bounded by `max_batch_timeout`).
-3. Each non-empty message is decoded and yielded with its reply token.
+3. Each message is decoded and yielded with its reply token, one with an empty body too; a server marker (an empty
+   body with a `Nats-Marker-Reason` header) is TERMed instead.
 4. Handler success → `ack()`; failure/exception → `reject()` → TERM or NAK per `retry_handler`; a delivery sent
    for retry is NAKed, with Symfony's delay under `retry_via=nak`.
 

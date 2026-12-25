@@ -1158,8 +1158,8 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * 404 but 503, or 409 when the consumer is deleted mid-pull, and without auto_setup that
      * JetStreamException propagates.
      * A message without a reply (ack) subject is skipped (it can be neither acknowledged nor
-     * rejected); a message with an empty payload is TERMed so JetStream stops redelivering it,
-     * since it can never decode into an envelope. A header whose name is a decimal integer, such as
+     * rejected), and a marker of the server ({@see isMarker()}) is TERMed and not decoded. Every other
+     * message goes to the serializer, one with an empty body too. A header whose name is a decimal integer, such as
      * `1`, is not passed to the serializer, whose decode() takes string names. A message the serializer
      * cannot decode (a MessageDecodingFailedException) is handled as Symfony's own transports handle it:
      * from Symfony Messenger 8.1 on it goes on as the decoding failure, which the worker handles and
@@ -1241,18 +1241,16 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
                 continue;
             }
 
-            // An empty payload can never decode into a Messenger envelope. Skipping it without
-            // acknowledging would leave it unacked, so JetStream would redeliver it every ack_wait
-            // forever (a poison loop). TERM it instead - redelivery cannot fix an empty body - so
-            // it is dropped regardless of the configured retry handler.
-            if ($message->payload === '') {
+            // fromWireBlock() reads a message without headers (null, or an empty block) as no headers.
+            $headers = self::stringNamedHeaders(NatsHeaders::fromWireBlock($message->rawHeaders));
+
+            // A marker is no message of the application. Left unsettled, JetStream would deliver it again every
+            // ack_wait, so it is TERMed, whatever the retry handler.
+            if (self::isMarker($message->payload, $headers)) {
                 $this->sendTerm($replyTo);
 
                 continue;
             }
-
-            // fromWireBlock() reads a message without headers (null, or an empty block) as no headers.
-            $headers = self::stringNamedHeaders(NatsHeaders::fromWireBlock($message->rawHeaders));
 
             $encoded = ['body' => $message->payload, 'headers' => $headers, 'extra' => ['subject' => $message->subject]];
             try {
@@ -1328,6 +1326,20 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     }
 
     /**
+     * Whether a message read from the stream is a marker (ADR-43): an empty body with a `Nats-Marker-Reason` header,
+     * whatever its value. NATS 2.11 and later can store one in place of the last message of a subject that the
+     * stream's max age removed, with `subject_delete_marker_ttl` set on the stream. An empty body without the header
+     * is a message like any other: a serializer may encode a message to it, as Protobuf does one whose fields all have
+     * their default value (#245).
+     *
+     * @param array<string, string> $headers
+     */
+    private static function isMarker(string $payload, array $headers): bool
+    {
+        return $payload === '' && isset($headers['Nats-Marker-Reason']);
+    }
+
+    /**
      * Lists the messages the consumer has still to handle, oldest first, without consuming them: Symfony's
      * `messenger:show` and `messenger:failed:show`, `messenger:failed:remove` and `messenger:failed:retry` read them so.
      *
@@ -1349,8 +1361,8 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * {@see ListedFromStreamStamp}, by which ack() and reject() delete it instead of settling a delivery; with
      * additional_subjects also the {@see NatsReceivedSubjectStamp} of its subject. None of a delivery's: no
      * ReceivedInNatsModeStamp, and no retry count from a delivery count. A message the serializer cannot decode is
-     * handled as get() and Symfony's own transports handle it ({@see listedEnvelope()}), and one with an empty payload,
-     * which get() TERMs, is not listed.
+     * handled as get() and Symfony's own transports handle it ({@see listedEnvelope()}), and a marker of the server
+     * ({@see isMarker()}), which get() TERMs, is not listed.
      *
      * @param int|null $limit The most messages to list; null for all of them, and below 1 for none
      *
@@ -1409,7 +1421,7 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * Anything else is no id of this transport's and gives null, which Symfony reports as "not found": among others the
      * delivery token a TransportMessageIdStamp of get() holds, which no Symfony command passes here. Null as well when
      * the message is at or below the consumer's ack floor (handled), is no longer stored, or is on a subject no filter
-     * of the consumer takes, such as another transport's on the same stream, and for an empty payload.
+     * of the consumer takes, such as another transport's on the same stream, and for a marker of the server.
      *
      * @throws TransportException When the consumer does not exist, or the user may not ask for its info or read the
      *                            stream's messages (naming the subject to grant)
@@ -1546,8 +1558,8 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     }
 
     /**
-     * The envelope of a message read from the stream by {@see all()} or {@see find()}, or null for an empty payload,
-     * which can never decode into one (get() TERMs it).
+     * The envelope of a message read from the stream by {@see all()} or {@see find()}, or null for a marker of the
+     * server ({@see isMarker()}), which get() TERMs.
      *
      * A message the serializer cannot decode (a MessageDecodingFailedException) is handled as get() and Symfony's own
      * transports handle it: from Symfony Messenger 8.1 on it is listed as the decoding failure, whose `messenger:show`
@@ -1563,11 +1575,12 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      */
     private function listedEnvelope(int $sequence, string $subject, string $payload, ?string $rawHeaders): ?Envelope
     {
-        if ($payload === '') {
+        $headers = self::stringNamedHeaders(NatsHeaders::fromWireBlock($rawHeaders));
+        if (self::isMarker($payload, $headers)) {
             return null;
         }
 
-        $encoded = ['body' => $payload, 'headers' => self::stringNamedHeaders(NatsHeaders::fromWireBlock($rawHeaders)), 'extra' => ['subject' => $subject]];
+        $encoded = ['body' => $payload, 'headers' => $headers, 'extra' => ['subject' => $subject]];
         try {
             $decoded = $this->serializer->decode($encoded);
         } catch (MessageDecodingFailedException $e) {

@@ -154,7 +154,8 @@ apply only with the option on.
   timeout`. It triggers a check next time. A server-answered empty pull counts as connection use.
 - **Delivery identity:** outgoing `TransportMessageIdStamp` is a UUID; incoming it holds the
   JetStream reply/ACK subject. ACK, reject and keepalive depend on that incoming token. Messages
-  without it are skipped; empty payloads are TERMed to avoid an endless poison-message loop.
+  without it are skipped. A server marker (an empty body with a `Nats-Marker-Reason` header, ADR-43) is TERMed; every
+  other message is decoded, one with an empty body too, as a serializer may encode a message to it (#245).
   A decode failure (a `MessageDecodingFailedException`) is handled as Symfony's own transports
   handle it (5.10.0): from Symfony Messenger 8.1 on it becomes a decoding-failure message; before
   8.1 `get()` TERMs it and throws. Any other serializer exception propagates unsettled. Nats mode

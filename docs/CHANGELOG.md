@@ -86,6 +86,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The server's words and the client's exception as previous stay, so a log alert that matches them still matches
   (README, "Upgrading from 5.18.2"); what a send's setup creates does not change. Tested by unit tests in
   `NatsTransportTest` and a Behat scenario in `nats_auto_setup.feature`.
+- **A message with an empty body is no longer TERMed without being decoded (#245).** `get()` TERMed every message with
+  an empty body, logged nothing and sent the failure transport nothing, and `all()` and `find()` left it out. A
+  serializer of the application's may encode a message to an empty body, with the class in a header or in
+  `extra['subject']` (Protobuf does so for a message whose fields all have their default value): `send()` published it
+  and the worker dropped it, on a work-queue stream for good. All three now give every body to `decode()`, except a
+  marker the server stored (ADR-43): an empty body with a `Nats-Marker-Reason` header. An empty body the serializer
+  refuses is handled as any message that cannot be decoded, so before Symfony Messenger 8.1 it now stops the worker.
+  Tested by unit tests in `NatsTransportTest` and `ListableReceiverTest` and by `examples/empty-body.php` (README,
+  "Upgrading from 5.18.2").
 
 ### Testing & CI
 
