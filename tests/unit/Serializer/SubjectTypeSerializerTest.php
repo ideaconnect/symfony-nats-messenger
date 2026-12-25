@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace IDCT\NatsMessenger\Tests\Unit\Serializer;
 
+use PHPUnit\Framework\Attributes\RequiresMethod;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Messenger\Envelope;
 use Symfony\Component\Messenger\Exception\MessageDecodingFailedException;
+use Symfony\Component\Messenger\Transport\Serialization\PhpSerializer;
 use Symfony\Component\Messenger\Transport\Serialization\SerializerInterface;
 
 /**
@@ -136,5 +138,29 @@ final class SubjectTypeSerializerTest extends TestCase
         }
 
         self::assertSame([], $inner->decoded);
+    }
+
+    #[RequiresMethod(MessageDecodingFailedException::class, 'wrap')]
+    public function testAFailureStoredByPhpSerializerKeepsTheSubjectTheMessageArrivedOn(): void
+    {
+        $inner = new RecordingInnerSerializer();
+        $serializer = new SubjectTypeSerializer($inner);
+        $failureTransportSerializer = new PhpSerializer();
+
+        $stored = $failureTransportSerializer->encode(MessageDecodingFailedException::wrap(
+            ['body' => '{"id":2}', 'headers' => [], 'extra' => ['subject' => 'orders.cancelled']],
+            'No type header, and no message class for the subject.',
+        ));
+        // The failure transport gives decode() the subject its own copy is stored under.
+        $failure = $failureTransportSerializer->decode($stored + ['extra' => ['subject' => 'failed']])->getMessage();
+        self::assertInstanceOf(MessageDecodingFailedException::class, $failure);
+
+        // A retry hands the failure's envelope to the serializer of the transport the message arrived on.
+        $serializer->decode($failure->encodedEnvelope);
+
+        self::assertSame(
+            [['body' => '{"id":2}', 'headers' => ['type' => OrderCancelled::class], 'extra' => ['subject' => 'orders.cancelled']]],
+            $inner->decoded,
+        );
     }
 }
