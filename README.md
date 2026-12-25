@@ -572,6 +572,20 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
   - A transport whose own pattern covers a subject already on the stream is still refused, as before (see
     [Multi-Subject Streams](#multi-subject-streams)).
   - Nothing changes in the configuration.
+- **A message with an empty body is given to `decode()` instead of being dropped** (#245). `get()` TERMed every message
+  with an empty body and logged nothing, and `all()` and `find()` left it out, so a message that a serializer encoded
+  to an empty body (Protobuf does, with every field at its default value) was published and then dropped by the worker.
+  Only a marker of the server, an empty body with a `Nats-Marker-Reason` header, is still dropped.
+  - From Symfony Messenger 8.1 on, an empty body the serializer refuses goes through the retry strategy and to the
+    failure transport (nats mode TERMs it). That includes an empty message another application published: the
+    transport's serializers and Symfony's refuse it.
+  - Before 8.1 it stops the worker, and `all()` and `find()` delete it and throw, as for any body that cannot be
+    decoded.
+  - A serializer of your own now gets `''`. One that throws something other than a `MessageDecodingFailedException`
+    for it, as `json_decode('', flags: JSON_THROW_ON_ERROR)` does, can leave the message unsettled: the worker stops,
+    and the message comes back after `ack_wait`, for ever without `max_deliver` (see
+    ["What `decode()` must throw"](#creating-custom-serializers)).
+  - Nothing changes in the configuration.
 
 > **Tested by:** `testSendNamesTheStreamMessageACopyWasReadFromLastInItsMessageId` (`NatsTransportTest`), `testAListedEnvelopeNamesTheMessageItWasReadFromOnlyWhenItCarriesADeduplicationId`, `testAListedDecodingFailureNamesTheMessageItWasReadFromWhateverItCarries`, `testASkippedMessageWithADeduplicationIdStaysInTheFailureTransport`, `testARedispatchedMessageWithADeduplicationIdIsStoredOnItsTransport`, `testARedispatchedMessageThatAWorkerCouldNotDecodeIsStoredOnItsTransport`, `testARedispatchedMessageThatFailsAgainGetsARetryAndAFailureCopyOfItsOwn`, `testASkipWhoseCopyIsStoredAlreadyDeletesTheOriginalAndKeepsOneCopy`, `testARedispatchWhoseCopyIsStoredAlreadyDeletesTheOriginalAndKeepsOneCopy` (`ListableReceiverTest`), `testTheSerializersKeepIt`, `testARedispatchKeepsIt` (`CopiedFromStreamStampTest`), the Behat scenarios `With deduplicate a failed message skipped by messenger:failed:retry stays in the failure transport`, `With deduplicate a failed message redispatched by messenger:failed:retry is stored on its transport` and `With deduplicate a message the worker could not decode, redispatched by messenger:failed:retry, is stored on its transport` (`nats_failed_messages.feature`), the example `failed-messages.php`; `testSetupNamesTheConsumerThatReadsTheWorkQueueSubjects`, `testSendWithAutoSetupNamesTheConsumerThatReadsTheWorkQueueSubjects`, `testGetWithAutoSetupNamesTheConsumerThatReadsTheWorkQueueSubjects`, `testTheWorkQueueRefusalNamesAConsumerThatReadsAnAdditionalSubject`, `testTheWorkQueueRefusalNamesAConsumerWithoutAFilterOnce`, `testTheWorkQueueRefusalNamesNeitherTheOwnConsumerNorOneOnAnotherSubject`, `testAWorkQueueRefusalWhoseConsumerListFailsNamesNoConsumer`, `testAnotherConsumerRefusalThanTheWorkQueueOneReadsNoConsumerList`, `testAMoveAndScaleRejectionReadsNoConsumerListUnlikeTheWorkQueueRefusal` (`NatsTransportTest`), the Behat scenario `A send with auto setup next to the worker's consumer on a work-queue stream fails naming it` (`nats_auto_setup.feature`); `testSetupLeavesOutADesiredSubjectAWildcardOnTheStreamAlreadyCovers`, `testSetupStillRefusesWhenADesiredPatternCoversAnExistingSubject` (`SubjectRoutingTest`), the Behat scenario `Setup leaves the topic out of a stream whose wildcard subject already covers it, and still sets up and consumes` (`nats_setup.feature`); `testSetupUpdateResetsUnsetStreamLimitsToUnlimited` (`NatsTransportTest`); `testGetGivesDecodeTheArrivalSubjectOfEachMessageAsExtra`, `testGetGivesDecodeTheTopicAsExtraWithoutAdditionalSubjects`, `testFromMessenger81TheDecodingFailureCarriesTheArrivalSubjectAsExtra` (`SubjectRoutingTest`), `testAllAndFindGiveDecodeTheStoredSubjectAsExtra`, `testFromMessenger81AllGivesTheDecodingFailureTheStoredSubjectAsExtra` (`ListableReceiverTest`).
 
@@ -752,6 +766,17 @@ it waited under). `extra` is given on every delivery `get()` yields and every me
 every Symfony Messenger release this bridge supports, from this release on. It is metadata the receiving transport
 adds, not part of what `encode()` produced, so a serializer must not need it for a message it can decode otherwise:
 the one below reads it only for a message without a `type` header, and one without either is a decoding failure.
+
+The `body` can be the empty string: a serializer may encode a message to it, as Protobuf does for a message whose fields
+all have their default value, with the class in a header or taken from `extra['subject']`. `get()`, `all()` and
+`find()` give such a body to `decode()` as any other. A serializer that cannot read it throws a
+`MessageDecodingFailedException`. `AbstractEnveloperSerializer` does so before `deserialize()` runs, so a serializer
+whose messages can be empty implements `SerializerInterface` itself. A marker of the server never reaches `decode()`:
+an empty body with a `Nats-Marker-Reason` header, which NATS 2.11 and later can store where the max age of a stream
+with `subject_delete_marker_ttl` removed the last message of a subject. `get()` TERMs it, and `all()` and `find()`
+leave it out.
+
+> **Tested by:** `testGetGivesAnEmptyBodyToDecode`, `testGetTermsAMarkerOfTheServerWithoutDecodingIt`, `testGetDecodesAMessageWithABodyAndAMarkerHeader`, `testFromMessenger81AnEmptyBodyTheSerializerRefusesGoesOnAsTheDecodingFailure`, `testBeforeMessenger81AnEmptyBodyTheSerializerRefusesIsTermedAndItsErrorThrown` (`NatsTransportTest`), `testAllAndFindGiveDecodeAnEmptyBody`, `testAllLeavesOutAMarkerOfTheServer`, `testFindOfAMarkerOfTheServerIsNull`, `testAListingKeepsAMessageWithABodyAndAMarkerHeader` (`ListableReceiverTest`), the example `empty-body.php`.
 
 A serializer that has several message classes on one transport, one per subject, can pick the class from
 `extra['subject']` instead of guessing from the body:
@@ -940,6 +965,7 @@ the test server and print `OK` when what they show held:
 | `nats-retry.php` | `retry_handler: nats` with Symfony's default retry strategy: NATS redelivers a message whose handler failed, and the transport warns that the strategy is on; a message that cannot be decoded is TERMed, and stops a worker only before Symfony Messenger 8.1; an unrecoverable failure runs once |
 | `nats-retry-several-handlers.php` | `retry_handler: nats` with two handlers of one message, one failing for good and the other once: the first delivery is NAKed in either order of the handlers, with `max_retries` 0 and 3, and the second is TERMed once the unrecoverable failure is left alone; two handlers failing for good are TERMed at once |
 | `serializer-exception.php` | a serializer whose `decode()` throws something other than a `MessageDecodingFailedException`: without `max_deliver`, two `get()` calls an `ack_wait` apart both throw it, with the delivery still pending acknowledgement; with `max_deliver: 2`, `get()` throws it twice and then returns nothing, with `MAX_DELIVERIES` published for the delivery and nothing pending |
+| `empty-body.php` | a serializer that leaves out default values, so that two of three messages have an empty body: `all()` lists all three and `get()` receives them; from NATS 2.11 on, the marker of an expired message is TERMed without being decoded |
 | `retry-via-nak.php` | `retry_via: nak`: Symfony's retry strategy decides, and NATS redelivers the failed message after a NAK with Symfony's delay; a message Symfony gives up on is TERMed, with one copy in the failure transport |
 | `retry-via-nak-edge-cases.php` | `retry_via: nak` at its edges: a delivery nobody settled, a message that cannot be decoded, the `reject()` of older Symfony Messenger releases, a message published with a retry count, what the builder refuses, and a consumer whose `max_deliver` the option does not say |
 | `retry-via-nak-past-max-deliver.php` | `retry_via: nak` with a low `max_deliver`: the retry of the last delivery it allows goes out as a copy, so Symfony's strategy runs to its end |
