@@ -85,9 +85,10 @@ apply only with the option on.
   idle and post-failure checks, but Closed-state recovery still applies. `close()` resets the
   connection and provisioning state; the same transport remains reusable.
 - **Default mode** (`reconnect: false`; decided in #81, kept in #95 and client #249): Symfony owns
-  recovery. The operation that meets a lost connection fails with the client's exception and the
-  transport sends nothing again; the next operation checks the connection and dials. A worker exits on
-  a failed pull, ACK (`ack_sync` included) or retry copy, its supervisor starts a new one, and the
+  recovery. The operation that meets a lost connection fails with the client's exception (`get()` with a
+  `TransportException` over it, #249) and the transport sends nothing again; the next operation checks the
+  connection and dials. A worker exits on a failed pull (unless its transport has a `cooldown_strategy`,
+  Messenger 8.2), ACK (`ack_sync` included) or retry copy, its supervisor starts a new one, and the
   message comes back after `ack_wait`. Do not add a resend of a failed write in this mode: a worker that
   should outlive the loss of its server is what `reconnect: true` is for (`resend_on_reconnect` requires
   it). The PING before a failed delivery's NAK/TERM is a check before the write, not a resend.
@@ -135,6 +136,11 @@ apply only with the option on.
   fail. Since 5.8.0 `reject()` and `ack()`'s NAK of a left-out retry arm `checkBeforeNextUse` first, so a PING reads
   the close and the NAK/TERM goes out on the recovered or newly dialled connection. The ACK of a handled message
   stays unchecked by the transport (no round trip per message); client 2.28.0 covers it on plain sockets.
+- **A failed `get()`** throws Symfony's `TransportException` over the client's exception or `setup()`'s (#249), because
+  the Worker of Messenger 8.2 sits out only that type with a `cooldown_strategy`. #76, #130 and #216 had translated
+  single cases before. The option covers `get()` alone: a failed `ack()` still ends the worker, and a refused dial holds
+  the worker's other transports for 6 s (the client's three attempts). The strategy counts failed messages too, so
+  the README's example has `failure_threshold: 2`: with 1 every failed message pauses the transport.
 - **Pull status:** 408 is empty; 404 is historically empty. A missing consumer normally gives 503,
   and deletion during a pull can give 409. With `auto_setup`, 404/409/503 cause one provisioning
   attempt and one retried pull; repeated 409/503 propagate. Since 5.7.0, `409 Server Shutdown`

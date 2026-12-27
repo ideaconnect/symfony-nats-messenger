@@ -144,7 +144,15 @@ composer nats:stop               # stop NATS
   `NatsOptions` proves nothing about a login, which is how `jwt` and `nkey` shipped unable to log in.
 - **Pull consumers + explicit ACK.** A message is only "processed" once ACK'd. This underpins
   `retry_handler` and shared-consumer load balancing.
-- **`get()` reads JetStream 408 and 404 as an empty pull** (no messages); other codes propagate. A
+- **A failed `get()` throws `TransportException` (#249).** `get()` puts every `\RuntimeException` of `pull()` (the
+  connection, `auto_setup`'s `setup()`, the check of the stream, the pull and its recovery) under Symfony's
+  `TransportException`, with the same message and the exception as its previous one; a `TransportException` passes as it
+  is. `ReceiverInterface::get()` declares that type, and with a transport's `cooldown_strategy` (Messenger 8.2) the
+  Worker sits out only that type: any other exception ends it, and its other transports with it. So what `get()` asks
+  the server before it decodes goes into `pull()`, whose own catches still see the client's types. Not wrapped: an
+  exception of the serializer (the decode loop is outside `pull()`), a `\LogicException` or an `\Error`, which a
+  cooldown would hide behind a warning, and what `send()`, `ack()` and `reject()` throw, where the Worker catches nothing.
+- **`get()` reads JetStream 408 and 404 as an empty pull** (no messages); over any other code it fails. A
   missing consumer reports 503, not 404: with `auto_setup` it is re-provisioned once, otherwise `get()` throws.
   The client also reports a pull that got no answer before its own deadline as 408 ("No messages received
   within timeout"); that one makes the next operation PING first, since the server did not answer.

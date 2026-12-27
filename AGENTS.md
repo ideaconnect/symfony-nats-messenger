@@ -188,6 +188,12 @@ composer nats:stop               # Stop NATS
   and the client watches the connection until `request_timeout` all the same; client 2.30.1 (#131) keeps to that with
   `reconnect: true` too, which `GracefulStopPullTest` checks with the real client and a held dial. A restart or lame duck scenario on CI that fails with
   `JetStream pull request ended with status 503` is a real failure now.
+- A failed `get()` throws `TransportException` (#249): `get()` puts every `\RuntimeException` of `pull()` (the connection,
+  `auto_setup`'s `setup()`, the check of the stream, the pull and its recovery) under it, with the same message and the
+  exception as its previous one, since `ReceiverInterface` declares that type and the Worker's `cooldown_strategy`
+  (Messenger 8.2) sits out no other. What `get()` asks the server before it decodes goes into `pull()`. An exception of
+  the serializer, a `\LogicException` and an `\Error` are not wrapped. Test it with `assertGetFailedOver()`
+  (`tests/Support/AssertsFailedGets.php`).
 - A pull the server refuses for lack of permission is a `TransportException` naming the subject to grant (#130), from
   the `PermissionViolationException` of client 2.36.1 and later, and is no failure of the connection. 2.36.1 does not
   fail a pull that has received a message, nor see a refusal whose subject it cannot match to the pull's

@@ -13,9 +13,10 @@
  * sends after the failover, without an exception. The client reports the loss and the recovery through the
  * logger the transport was given.
  *
- * Without `reconnect: true` the get() that runs into the lost connection fails with the client's
- * ConnectionException ("Reconnect is disabled") and `messenger:consume` exits. The worker its supervisor starts in
- * its place knows only the server its DSN names, so it cannot connect until that server is back.
+ * Without `reconnect: true` the get() that runs into the lost connection fails with a TransportException over the
+ * client's ConnectionException ("Reconnect is disabled") and `messenger:consume` exits, unless the transport has a
+ * `cooldown_strategy` (Symfony Messenger 8.2, README "Losing the Connection"). The worker its supervisor starts in its
+ * place knows only the server its DSN names, so it cannot connect until that server is back.
  *
  * Mirrors the README "Automatic Reconnect" and "Logging" sections. Needs the test cluster and docker
  * (composer nats:start). Run: php examples/cluster-failover.php

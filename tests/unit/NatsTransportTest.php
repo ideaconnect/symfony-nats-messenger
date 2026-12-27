@@ -32,6 +32,7 @@ use IDCT\NatsMessenger\Stamp\CopiedFromStreamStamp;
 use IDCT\NatsMessenger\Stamp\DeduplicationIdStamp;
 use IDCT\NatsMessenger\Stamp\ReceivedInNatsModeStamp;
 use IDCT\NatsMessenger\Stamp\UnrecoverableFailureStamp;
+use IDCT\NatsMessenger\Tests\Support\AssertsFailedGets;
 use IDCT\NatsMessenger\Tests\Support\NoticeOnWakeup;
 use IDCT\NatsMessenger\Tests\Support\RecordedErrors;
 use IDCT\NatsMessenger\Tests\Support\RecordingLogger;
@@ -259,6 +260,8 @@ class DeliveryTimeNatsTransport extends RuntimeTestableNatsTransport
 
 final class NatsTransportTest extends TestCase
 {
+    use AssertsFailedGets;
+
     private const VALID_DSN = 'nats://admin:password@localhost:4222/test-stream/test-topic';
 
     /** What the refusal of a delayed send adds to the refusal of scheduled_messages. */
@@ -911,23 +914,21 @@ final class NatsTransportTest extends TestCase
         }
     }
 
-    public function testGetRethrowsUnexpectedJetStreamExceptions(): void
+    public function testGetThrowsATransportExceptionOverAnUnexpectedJetStreamException(): void
     {
         $serializer = $this->createMock(SerializerInterface::class);
         $serializer->expects(self::never())->method('decode');
 
+        $unexpected = new JetStreamException('unexpected failure', 500);
         $jetStream = $this->createMock(JetStreamContext::class);
         $jetStream->expects(self::once())
             ->method('fetchBatch')
-            ->willReturn(Future::error(new JetStreamException('unexpected failure', 500)));
+            ->willReturn(Future::error($unexpected));
 
         $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, [], $serializer);
         $transport->setJetStreamContext($jetStream);
 
-        $this->expectException(JetStreamException::class);
-        $this->expectExceptionMessage('unexpected failure');
-
-        iterator_to_array($transport->get());
+        self::assertGetFailedOver($unexpected, self::failureOf(static fn () => iterator_to_array($transport->get())));
     }
 
     /**
@@ -2570,10 +2571,11 @@ final class NatsTransportTest extends TestCase
     }
 
     /**
-     * Guard: any other client failure of a pull propagates as it is, not as a TransportException, and the next
-     * operation checks the connection, as before #76.
+     * Any other failure of the connection in a pull keeps the client's message, with nothing added about the
+     * subscription limit: get() throws a TransportException over it (#249), and the next operation checks the
+     * connection, as before #76.
      */
-    public function testPullThatFailedOnTheConnectionOtherwisePropagatesAsItIs(): void
+    public function testPullThatFailedOnTheConnectionOtherwiseThrowsATransportExceptionWithTheClientsMessage(): void
     {
         $lost = new ConnectionException('Connection is not open');
         $jetStream = $this->createMock(JetStreamContext::class);
@@ -2590,12 +2592,7 @@ final class NatsTransportTest extends TestCase
         $transport = new ClockedNatsTransport(self::VALID_DSN, ['ping_after_idle' => 30]);
         $transport->setClient($client);
 
-        try {
-            iterator_to_array($transport->get());
-            self::fail('expected get() to fail');
-        } catch (\Throwable $e) {
-            self::assertSame($lost, $e);
-        }
+        self::assertGetFailedOver($lost, self::failureOf(static fn () => iterator_to_array($transport->get())));
 
         self::assertSame([], iterator_to_array($transport->get()));
     }
@@ -5002,20 +4999,18 @@ final class NatsTransportTest extends TestCase
         $jetStream->expects(self::exactly(2))->method('addConsumer')->willReturn(Future::complete($consumerInfo));
         // The retry after re-provisioning hits a genuine error, which must surface rather than be
         // flattened into an empty batch like a 404 or 408 would be.
+        $unavailable = new JetStreamException('backend unavailable', 500);
         $jetStream->expects(self::exactly(2))
             ->method('fetchBatch')
             ->willReturnOnConsecutiveCalls(
                 Future::error(new JetStreamException('consumer not found', 404)),
-                Future::error(new JetStreamException('backend unavailable', 500)),
+                Future::error($unavailable),
             );
 
         $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['auto_setup' => true]);
         $transport->setJetStreamContext($jetStream);
 
-        $this->expectException(JetStreamException::class);
-        $this->expectExceptionMessage('backend unavailable');
-
-        iterator_to_array($transport->get());
+        self::assertGetFailedOver($unavailable, self::failureOf(static fn () => iterator_to_array($transport->get())));
     }
 
     /**
@@ -5122,8 +5117,8 @@ final class NatsTransportTest extends TestCase
     }
 
     /**
-     * Only a status that can mean a missing stream or consumer calls for provisioning again: any other error
-     * from the pull propagates as it is.
+     * Only a status that can mean a missing stream or consumer calls for provisioning again: over any other error
+     * from the pull get() fails at once.
      */
     public function testAutoSetupDoesNotReprovisionForAnUnexpectedPullError(): void
     {
@@ -5136,17 +5131,15 @@ final class NatsTransportTest extends TestCase
             push: false,
             raw: ['config' => ['ack_policy' => 'explicit', 'deliver_policy' => 'all', 'filter_subject' => 'test-topic']],
         )));
+        $unavailable = new JetStreamException('backend unavailable', 500);
         $jetStream->expects(self::once())
             ->method('fetchBatch')
-            ->willReturn(Future::error(new JetStreamException('backend unavailable', 500)));
+            ->willReturn(Future::error($unavailable));
 
         $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['auto_setup' => true]);
         $transport->setJetStreamContext($jetStream);
 
-        $this->expectException(JetStreamException::class);
-        $this->expectExceptionMessage('backend unavailable');
-
-        iterator_to_array($transport->get());
+        self::assertGetFailedOver($unavailable, self::failureOf(static fn () => iterator_to_array($transport->get())));
     }
 
     /**
@@ -5213,20 +5206,19 @@ final class NatsTransportTest extends TestCase
 
     public function testGetStillPropagates503WhenAutoSetupIsDisabled(): void
     {
+        $noResponders = new JetStreamException('JetStream pull request ended with status 503', 503);
         $jetStream = $this->createMock(JetStreamContext::class);
         $jetStream->expects(self::never())->method('addStream');
         $jetStream->expects(self::once())
             ->method('fetchBatch')
-            ->willReturn(Future::error(new JetStreamException('JetStream pull request ended with status 503', 503)));
+            ->willReturn(Future::error($noResponders));
 
         $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, []);
         $transport->setJetStreamContext($jetStream);
 
         // Historical contract for the default configuration: only 404 and 408 read as an empty queue,
         // anything else surfaces so the operator sees it.
-        $this->expectException(JetStreamException::class);
-
-        iterator_to_array($transport->get());
+        self::assertGetFailedOver($noResponders, self::failureOf(static fn () => iterator_to_array($transport->get())));
     }
 
     public function testSetupPreservesAnOriginalReplayPolicyWhenTheOptionIsRemoved(): void
@@ -7880,13 +7872,12 @@ final class NatsTransportTest extends TestCase
         $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['scheduled_messages' => true, 'auto_setup' => true], null, $logger);
         $transport->setJetStreamContext($jetStream);
 
-        try {
-            iterator_to_array($transport->get());
-            self::fail('expected get() to fail in setup()');
-        } catch (\RuntimeException $e) {
-            self::assertSame("Failed to setup NATS stream 'test-stream': refused", $e->getMessage());
-            self::assertSame($refused, $e->getPrevious());
-        }
+        $failure = self::failureOf(static fn () => iterator_to_array($transport->get()));
+        $setupFailure = $failure->getPrevious();
+        self::assertInstanceOf(\RuntimeException::class, $setupFailure);
+        self::assertSame("Failed to setup NATS stream 'test-stream': refused", $setupFailure->getMessage());
+        self::assertSame($refused, $setupFailure->getPrevious());
+        self::assertGetFailedOver($setupFailure, $failure);
 
         self::assertSame([], $logger->messagesAt('warning'));
     }
@@ -10560,13 +10551,12 @@ final class NatsTransportTest extends TestCase
         $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, ['auto_setup' => true, 'consumer' => 'worker']);
         $transport->setJetStreamContext($jetStream);
 
-        try {
-            iterator_to_array($transport->get());
-            self::fail('get() was expected to fail while provisioning.');
-        } catch (\RuntimeException $exception) {
-            self::assertWorkQueueRefusalNames('client', $exception, $rejection);
-            self::assertStringContainsString('the subjects of this transport\'s consumer "worker" (test-topic)', $exception->getMessage());
-        }
+        $failure = self::failureOf(static fn () => iterator_to_array($transport->get()));
+        $setupFailure = $failure->getPrevious();
+        self::assertInstanceOf(\RuntimeException::class, $setupFailure);
+        self::assertWorkQueueRefusalNames('client', $setupFailure, $rejection);
+        self::assertStringContainsString('the subjects of this transport\'s consumer "worker" (test-topic)', $setupFailure->getMessage());
+        self::assertGetFailedOver($setupFailure, $failure);
     }
 
     /**
@@ -11342,9 +11332,9 @@ final class NatsTransportTest extends TestCase
     }
 
     /**
-     * The 409s that report a configuration error keep their meaning. Without auto_setup they propagate; with it the
-     * consumer is provisioned once and the repeated 409 propagates, since no amount of polling heals a pull from a
-     * push consumer or a batch above the consumer's maximum, and an empty batch would hide the misconfiguration.
+     * The 409s that report a configuration error keep their meaning. Without auto_setup get() fails over them; with it
+     * the consumer is provisioned once and get() fails over the repeated 409, since no amount of polling heals a pull
+     * from a push consumer or a batch above the consumer's maximum, and an empty batch would hide the misconfiguration.
      *
      * @param array<string, mixed> $options
      */
@@ -11352,20 +11342,16 @@ final class NatsTransportTest extends TestCase
     public function testA409ReportingAConfigurationErrorStaysVisible(array $options, string $description): void
     {
         $autoSetup = $options['auto_setup'] ?? false;
+        $conflict = new JetStreamException('JetStream pull request ended with status 409: ' . $description, 409);
         $jetStream = $this->createMock(JetStreamContext::class);
         $jetStream->expects(self::exactly($autoSetup ? 2 : 0))->method('addStream')->willReturn(Future::complete());
         $jetStream->expects(self::exactly($autoSetup ? 2 : 0))->method('addConsumer')->willReturn(Future::complete($this->consumerInfo()));
-        $jetStream->expects(self::exactly($autoSetup ? 2 : 1))->method('fetchBatch')->willReturnCallback(
-            static fn (): Future => Future::error(new JetStreamException('JetStream pull request ended with status 409: ' . $description, 409)),
-        );
+        $jetStream->expects(self::exactly($autoSetup ? 2 : 1))->method('fetchBatch')->willReturnCallback(static fn (): Future => Future::error($conflict));
 
         $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, $options);
         $transport->setJetStreamContext($jetStream);
 
-        $this->expectException(JetStreamException::class);
-        $this->expectExceptionMessage($description);
-
-        iterator_to_array($transport->get());
+        self::assertGetFailedOver($conflict, self::failureOf(static fn () => iterator_to_array($transport->get())));
     }
 
     /**
@@ -11381,22 +11367,18 @@ final class NatsTransportTest extends TestCase
 
     /**
      * The two readings belong to a 409: another status whose description happens to name a shutdown is what it was,
-     * here a 503 that propagates without auto_setup.
+     * here a 503 that get() fails over without auto_setup.
      */
     public function testOnlyA409CarriesTheServerEndedReadings(): void
     {
+        $noResponders = new JetStreamException('JetStream pull request ended with status 503: Server Shutdown', 503);
         $jetStream = $this->createMock(JetStreamContext::class);
-        $jetStream->expects(self::once())->method('fetchBatch')->willReturn(
-            Future::error(new JetStreamException('JetStream pull request ended with status 503: Server Shutdown', 503)),
-        );
+        $jetStream->expects(self::once())->method('fetchBatch')->willReturn(Future::error($noResponders));
 
         $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, []);
         $transport->setJetStreamContext($jetStream);
 
-        $this->expectException(JetStreamException::class);
-        $this->expectExceptionMessage('status 503: Server Shutdown');
-
-        iterator_to_array($transport->get());
+        self::assertGetFailedOver($noResponders, self::failureOf(static fn () => iterator_to_array($transport->get())));
     }
 
     // ---------------------------------------------------------------------------------------------------------
