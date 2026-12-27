@@ -1119,6 +1119,7 @@ framework:
           reconnect: false                  # Who recovers a lost connection (default: false)
                                             # false => the operation in flight fails and the transport dials
                                             #          again on the next one; a worker exits and is restarted
+                                            #          (unless its transport has a cooldown_strategy)
                                             # true  => the NATS client re-dials in the background and the
                                             #          operations wait for it (see Automatic Reconnect)
           max_reconnect_attempts: null      # Attempts per recovery before the client gives up
@@ -1399,8 +1400,10 @@ framework:
   `User Authentication Expired`, which names the cause, rather than one pull later with a bare `Authorization Violation`.
   Use `reconnect: true` for a worker that keeps running through a rotation: with reconnect off the expiry can also reach
   the worker as a lost connection with no mention of it (the next write failed before the server's error was read),
-  and a lost connection ends a worker in that mode, as it always has. `Account Authentication Expired` is not read
-  this way, as a new user JWT cannot cure it.
+  and a lost connection ends a worker in that mode, as it always has. From `get()`, neither failure ends a worker
+  whose transport has a [`cooldown_strategy`](#keeping-a-workers-other-transports-running-cooldown_strategy):
+  the worker logs a warning and tries again. `Account Authentication Expired` is not read this way, as a new user
+  JWT cannot cure it.
 - The file is checked when the transport is built: a path that is not a readable file, a file without both blocks,
   a JWT block without a JWT and a seed that is not a user's are refused then, and nothing of the file is kept. Only
   `null` means no file: an empty or blank value is refused, as for `nkey_seed`. A path is no secret, so it also works in
@@ -2301,7 +2304,7 @@ framework:
           consumer: 'worker'
         # Symfony's own key, beside options: the transport refuses it inside them.
         cooldown_strategy:
-          failure_threshold: 1  # cool down at the first failure (Symfony's default: 5)
+          failure_threshold: 2  # failures in a row, failed messages count as well (Symfony's default: 5)
           delay: 10000          # ms: about 10 s, then 20 s, 40 s and at most 60 s (Symfony's default: 1000)
       notifications:
         dsn: 'doctrine://default'
@@ -2311,16 +2314,17 @@ The first `get()` after a cooldown dials again, so the worker receives from NATS
 option does not do on this transport:
 
 - **A `get()` that dials holds the whole worker.** The worker calls its transports one after another, and a refused
-  dial takes about 6 seconds, whatever [`connection_timeout`](#connection-timeout) is. So cool down at the first
-  failure, for longer than a dial takes, and leave [`reconnect`](#automatic-reconnect) off: with it such a `get()` runs
-  the client's whole attempt loop. Measured over 60 s without a server (Messenger 8.2.2, client 2.52.2), with
+  dial takes about 6 seconds, whatever [`connection_timeout`](#connection-timeout) is. So cool down after few
+  failures, for longer than a dial takes, and leave [`reconnect`](#automatic-reconnect) off: with it such a `get()`
+  runs the client's whole attempt loop. Measured over 60 s without a server (Messenger 8.2.2, client 2.52.2), with
   `jitter: 0`, NATS named first and another transport that always has a message, which takes 100 ms to handle:
 
   | `failure_threshold`, `delay`, `multiplier` | Messages handled | Worker held by dials |
   |---|---|---|
   | 5, 1000, 2 (Symfony's defaults) | 120 | 48 s |
   | 1, 1000, 2 | 300 | 30 s |
-  | 1, 10000, 2 (as above) | 419 | 18 s |
+  | 1, 10000, 2 | 419 | 18 s |
+  | 2, 10000, 2 (as above) | 359 | 24 s |
   | 1, 10000, 2, with `reconnect: true` and `max_reconnect_attempts: 2` | 233 | 37 s |
   | 5, 1000, 2, the other transport named first | 599 | 0 s (NATS not pulled) |
 
@@ -2328,16 +2332,20 @@ option does not do on this transport:
   message.
 - **It counts failed messages too.** Symfony's strategy cools a transport down when its messages fail as well, unless
   they fail for good (an unrecoverable failure). With `failure_threshold: 1` every such message pauses this transport:
-  four waiting messages that all fail were handled at 0, 10, 30 and 70 s. To count failed `get()` calls only, name a
-  service of your own (`cooldown_strategy: { service: ... }`, a `CooldownStrategyInterface`) whose `recordFailure()`
-  ignores a failure that comes with an envelope.
+  four waiting messages that all fail were handled at 0, 10, 30 and 70 s. Hence the 2 above: a handled message resets
+  the count, so one failed message between handled ones pauses nothing, and an outage costs one dial more. To count
+  failed `get()` calls only, name a service of your own (`cooldown_strategy: { service: ... }`, a
+  `CooldownStrategyInterface`) whose `recordFailure()` ignores a failure that comes with an envelope.
 - **It covers `get()` only.** When the server goes away while a handler runs, the acknowledgement after it fails and
   ends the worker, with the option too (see
   [A Handler Failing During the Loss](#a-handler-failing-during-the-loss)). Keep the supervisor that starts a new one.
 - **A mistake that lasts cools down too.** A missing consumer without `auto_setup`, a missing permission or an
   `auto_setup` that fails no longer ends the worker. Its sign is then Symfony's warning `Fetching messages from
   transport orders failed: ...`, one for each attempt: watch for it.
-- **An exception of the serializer still ends the worker** (see
+- **It does not sit out an exception of the serializer.** Through FrameworkBundle, as configured above, such an
+  exception makes the message one that cannot be decoded: the worker removes it and runs on, and the message is lost
+  unless a failure transport keeps it. Only with a transport built without the bundle does the exception end the
+  worker, and the message comes back after `ack_wait` (see
   ["What `decode()` must throw"](#creating-custom-serializers)).
 
 > **Tested by:** `testAWorkerWithACooldownStrategyGoesOnWithItsOtherTransportAndPullsAgainAfterTheCooldown`, `testAFailedGetThrowsATransportExceptionOverTheFailure`, `testAnExceptionOfTheSerializerLeavesGetAsItWasThrown`, `testALogicExceptionFromThePullLeavesGetAsItWasThrown` (`FailedGetTest`)
