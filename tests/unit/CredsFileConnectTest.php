@@ -14,6 +14,7 @@ use IDCT\NATS\Transport\TransportClosedException;
 use IDCT\NATS\Transport\TransportInterface;
 use IDCT\NatsMessenger\NatsTransport;
 use IDCT\NatsMessenger\Options\NatsTransportConfiguration;
+use IDCT\NatsMessenger\Tests\Support\AssertsFailedGets;
 use IDCT\NatsMessenger\Tests\Support\ClientInjectedNatsTransport;
 use IDCT\NatsMessenger\Tests\Support\FaultInjectingNatsServer;
 use IDCT\NatsMessenger\Tests\Support\SubscriptionLimitNatsServer;
@@ -37,6 +38,8 @@ use Symfony\Component\Messenger\Transport\Serialization\PhpSerializer;
 #[RequiresPhpExtension('sodium')]
 final class CredsFileConnectTest extends TestCase
 {
+    use AssertsFailedGets;
+
     private const DSN = 'nats://localhost:4222/orders/orders.created';
 
     private const NONCE = 'a-nonce-from-the-server';
@@ -155,8 +158,10 @@ final class CredsFileConnectTest extends TestCase
             $transport->close();
         }
 
-        self::assertInstanceOf(ConnectionException::class, $failure);
-        self::assertStringContainsString('User Authentication Expired', self::messagesOf($failure));
+        $cause = $failure->getPrevious();
+        self::assertInstanceOf(ConnectionException::class, $cause);
+        self::assertGetFailedOver($cause, $failure);
+        self::assertStringContainsString('User Authentication Expired', self::messagesOf($cause));
     }
 
     /**
@@ -209,7 +214,7 @@ final class CredsFileConnectTest extends TestCase
         $options = $credsFile ? ['creds_file' => $this->files->write(expiresAt: $expired ? time() - 1 : time() + 3600)] : [];
         [$transport] = $this->transportWithAPullThatFails($exception, $options, false);
 
-        self::assertSame($exception, self::failureOf(static fn () => iterator_to_array($transport->get(), false)));
+        self::assertGetFailedOver($exception, self::failureOf(static fn () => iterator_to_array($transport->get(), false)));
     }
 
     /**
@@ -348,16 +353,5 @@ final class CredsFileConnectTest extends TestCase
         $message->id = $id;
 
         return $message;
-    }
-
-    private static function failureOf(\Closure $operation): \Throwable
-    {
-        try {
-            $operation();
-        } catch (\Throwable $failure) {
-            return $failure;
-        }
-
-        self::fail('expected the operation to fail');
     }
 }

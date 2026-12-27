@@ -1155,8 +1155,8 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * no messages (JetStream status 408, or 404) is an
      * empty result, and so is one the server did not answer, though the next operation then checks
      * the connection first, unless ping_after_idle is 0. A missing consumer or stream does not report
-     * 404 but 503, or 409 when the consumer is deleted mid-pull, and without auto_setup that
-     * JetStreamException propagates.
+     * 404 but 503, or 409 when the consumer is deleted mid-pull, and without auto_setup get() fails over
+     * that JetStreamException.
      * A message without a reply (ack) subject is skipped (it can be neither acknowledged nor
      * rejected), and a marker of the server ({@see isMarker()}) is TERMed and not decoded. Every other
      * message goes to the serializer, one with an empty body too. A header whose name is a decimal integer, such as
@@ -1185,6 +1185,12 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * a pull the server refuses because the connection's user may not pull from the consumer, naming the subject
      * the user needs to publish to (#130).
      *
+     * Any other failure before the messages are decoded - of the dial, of setup() with auto_setup, of the check of
+     * the stream, of the pull - is a TransportException too, with the message of the exception it failed with and that
+     * exception as its previous one (#249). That type decides what a worker does from Symfony Messenger 8.2 on: with
+     * a `cooldown_strategy` on the transport it leaves the transport alone for a while and goes on with its others,
+     * and any other exception ends it.
+     *
      * Each envelope carries its delivery token in a TransportMessageIdStamp, and in nats mode a
      * {@see ReceivedInNatsModeStamp} with the same token as well, by which
      * {@see EventListener\AddUnrecoverableFailureStampListener} tells the deliveries whose failure this
@@ -1197,38 +1203,21 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      *
      * @return iterable<Envelope>
      *
-     * @throws TransportException If the pull fails because the connection is at its subscription limit, or because
-     *                            its user may not pull from the consumer, or because its pulls got 503 while the
-     *                            consumer exists for three times request_timeout in a row.
+     * @throws TransportException If the connection cannot be opened, setup() fails with auto_setup, the stream would
+     *                            drop delayed messages, or the pull fails; the previous exception is the client's or
+     *                            setup()'s, where there is one.
      */
     public function get(/* int $fetchSize = 1 */): iterable // @phpstan-ignore parameter.notFound (declared in a comment, as ReceiverInterface declares it until Symfony 9)
     {
-        $this->warnIfNakDelayHasNoEffect();
-        $this->autoSetupIfEnabled();
-        // A worker is the process that sends Symfony's delayed retries, so it checks before its first pull.
-        $this->assertTheStreamKeepsDelayedMessages(null);
-
         try {
-            $this->pullFoundTheConsumer = false;
-            $messages = $this->fetchBatchMessages();
-        } catch (JetStreamException $exception) {
-            $messages = $this->recoverFromFetchFailure($exception);
-
-            if ($messages === null) {
-                return [];
-            }
-        } catch (ConnectionException $exception) {
-            if (!$this->pullEndedByAnExpiryTheFileRenewed($exception)) {
-                throw $exception;
-            }
-
-            return [];
-        } finally {
-            // A pull that ended any other way than with a 503 whose question found the consumer (messages, an empty
-            // pull, another status, an exception) ends the run of such pulls (#216).
-            if (!$this->pullFoundTheConsumer) {
-                $this->consumerFoundSince = null;
-            }
+            $messages = $this->pull();
+        } catch (TransportException $failure) {
+            throw $failure;
+        } catch (\RuntimeException $failure) {
+            // The client's exceptions and setup()'s. Not \Throwable: a LogicException or a TypeError is a bug, which a
+            // cooldown would hide behind a warning. The decode loop below stays outside, so an exception of the
+            // serializer leaves get() as it was thrown (#126).
+            throw new TransportException($failure->getMessage(), 0, $failure);
         }
 
         foreach ($messages as $message) {
@@ -1278,6 +1267,43 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
             }
 
             yield $this->withDeliveryCountAsRetryCount($decoded->with(...$stamps), $message);
+        }
+    }
+
+    /**
+     * Everything get() does before it decodes: provisions with auto_setup, checks the stream before a worker's first
+     * pull, pulls, and decides what a failed pull means.
+     *
+     * Apart from get() so that get() can turn what fails here, and only here, into Symfony's TransportException
+     * (#249). The exceptions stay the client's within this method, since its own catches tell them apart.
+     *
+     * @return list<NatsMessage> The pulled messages, none for a pull that reads as empty.
+     */
+    private function pull(): array
+    {
+        $this->warnIfNakDelayHasNoEffect();
+        $this->autoSetupIfEnabled();
+        // A worker is the process that sends Symfony's delayed retries, so it checks before its first pull.
+        $this->assertTheStreamKeepsDelayedMessages(null);
+
+        try {
+            $this->pullFoundTheConsumer = false;
+
+            return $this->fetchBatchMessages();
+        } catch (JetStreamException $exception) {
+            return $this->recoverFromFetchFailure($exception) ?? [];
+        } catch (ConnectionException $exception) {
+            if (!$this->pullEndedByAnExpiryTheFileRenewed($exception)) {
+                throw $exception;
+            }
+
+            return [];
+        } finally {
+            // A pull that ended any other way than with a 503 whose question found the consumer (messages, an empty
+            // pull, another status, an exception) ends the run of such pulls (#216).
+            if (!$this->pullFoundTheConsumer) {
+                $this->consumerFoundSince = null;
+            }
         }
     }
 
@@ -2596,14 +2622,14 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * Called internally by {@see jetStream()} before every JetStream call. Unless `reconnect` is on, the client
      * runs with reconnect off, so a connection the server closed or one that dropped leaves it in its terminal
      * Closed state, as do refused credentials, and it then refuses every request. Dialling again is what keeps
-     * a long-lived process working after that (#49): a consumer worker exits on the failed get() and its
-     * supervisor starts a new one, but a process that sends for longer than one request - a web app in
-     * worker mode, a daemon, a handler that dispatches - used to fail every later operation until it was
-     * restarted. The client releases what it held on every terminal close, so a fresh connect() starts
-     * clean. As after {@see close()}, auto_setup verifies provisioning again on the new connection. With
-     * `reconnect` on the client recovers a lost connection itself and the transport leaves it to that
-     * ({@see clientOwnsRecovery()}); a client that gave up is Closed and dialled again the same way, which in
-     * that mode runs the client's attempt loop.
+     * a long-lived process working after that (#49): a consumer worker exits on the failed get(), unless the
+     * transport has a cooldown_strategy (Symfony Messenger 8.2, #249), and its supervisor starts a new one, but
+     * a process that sends for longer than one request - a web app in worker mode, a daemon, a handler that
+     * dispatches - used to fail every later operation until it was restarted. The client releases what it held
+     * on every terminal close, so a fresh connect() starts clean. As after {@see close()}, auto_setup verifies
+     * provisioning again on the new connection. With `reconnect` on the client recovers a lost connection itself
+     * and the transport leaves it to that ({@see clientOwnsRecovery()}); a client that gave up is Closed and
+     * dialled again the same way, which in that mode runs the client's attempt loop.
      */
     private function connectIfNeeded(): void
     {

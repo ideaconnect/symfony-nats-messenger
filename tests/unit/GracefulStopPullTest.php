@@ -15,6 +15,7 @@ use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\JetStream\Enum\NoRespondersCause;
 use IDCT\NATS\JetStream\JetStreamContext;
 use IDCT\NATS\JetStream\Models\ConsumerInfo;
+use IDCT\NatsMessenger\Tests\Support\AssertsFailedGets;
 use IDCT\NatsMessenger\Tests\Support\ClientInjectedNatsTransport;
 use IDCT\NatsMessenger\Tests\Support\FaultInjectingNatsServer;
 use IDCT\NatsMessenger\Tests\Support\RecordingLogger;
@@ -53,6 +54,8 @@ use Symfony\Component\Messenger\Transport\Serialization\PhpSerializer;
  */
 final class GracefulStopPullTest extends TestCase
 {
+    use AssertsFailedGets;
+
     private const DSN = 'nats://localhost:4222/orders/orders.created';
 
     private const BUDGET_MS = 5000;
@@ -167,7 +170,7 @@ final class GracefulStopPullTest extends TestCase
 
     /**
      * An answer that the consumer or its stream is missing, or another JetStream error, comes from a server that stays,
-     * and the 503 keeps its reading as a missing consumer: without auto_setup it propagates, unchanged. An answer also
+     * and the 503 keeps its reading as a missing consumer: without auto_setup get() fails over it. An answer also
      * shows that the connection works, so the next operation does not check it first.
      */
     #[DataProvider('answers')]
@@ -187,7 +190,7 @@ final class GracefulStopPullTest extends TestCase
 
         $transport = $this->transport($client);
 
-        self::assertSame($pull, self::failureOf(static fn () => iterator_to_array($transport->get())));
+        self::assertGetFailedOver($pull, self::failureOf(static fn () => iterator_to_array($transport->get())));
         self::assertSame([], iterator_to_array($transport->get()));
     }
 
@@ -223,7 +226,7 @@ final class GracefulStopPullTest extends TestCase
 
         $transport = $this->transport($client);
 
-        self::assertSame($pull, self::failureOf(static fn () => iterator_to_array($transport->get())));
+        self::assertGetFailedOver($pull, self::failureOf(static fn () => iterator_to_array($transport->get())));
         self::assertSame([], iterator_to_array($transport->get()));
     }
 
@@ -297,7 +300,7 @@ final class GracefulStopPullTest extends TestCase
 
         $transport = $this->transport($client, ['reconnect' => $reconnect]);
 
-        self::assertSame($pull, self::failureOf(static fn () => iterator_to_array($transport->get())));
+        self::assertGetFailedOver($pull, self::failureOf(static fn () => iterator_to_array($transport->get())));
         self::assertSame([], iterator_to_array($transport->get()));
     }
 
@@ -329,7 +332,7 @@ final class GracefulStopPullTest extends TestCase
         if ($empty) {
             self::assertSame([], iterator_to_array($transport->get()));
         } else {
-            self::assertSame($pull, self::failureOf(static fn () => iterator_to_array($transport->get())));
+            self::assertGetFailedOver($pull, self::failureOf(static fn () => iterator_to_array($transport->get())));
         }
     }
 
@@ -729,9 +732,11 @@ final class GracefulStopPullTest extends TestCase
             $transport->close();
         }
 
-        self::assertInstanceOf(JetStreamException::class, $failure);
-        self::assertSame(503, $failure->getCode());
-        self::assertSame(self::PULL_503, $failure->getMessage());
+        $pull = $failure->getPrevious();
+        self::assertInstanceOf(JetStreamException::class, $pull);
+        self::assertSame(503, $pull->getCode());
+        self::assertSame(self::PULL_503, $pull->getMessage());
+        self::assertGetFailedOver($pull, $failure);
         self::assertSame(['PULL _INBOX.JS.FETCH', 'PUBLISH ' . self::QUESTION], array_values(array_filter(
             $server->received(),
             static fn (string $line): bool => str_starts_with($line, 'PULL') || str_starts_with($line, 'PUBLISH'),
@@ -903,9 +908,11 @@ final class GracefulStopPullTest extends TestCase
             $transport->close();
         }
 
-        self::assertInstanceOf(JetStreamException::class, $failure);
-        self::assertSame(503, $failure->getCode());
-        self::assertSame(self::PULL_503, $failure->getMessage());
+        $pull = $failure->getPrevious();
+        self::assertInstanceOf(JetStreamException::class, $pull);
+        self::assertSame(503, $pull->getCode());
+        self::assertSame(self::PULL_503, $pull->getMessage());
+        self::assertGetFailedOver($pull, $failure);
         self::assertGreaterThanOrEqual(2 * self::DEADLINE_MS / 1000 * 0.9, $elapsed, sprintf('the pull ended after %.3f s, before the deadline of the question asked again', $elapsed));
         $questions = array_filter($server->received(), static fn (string $line): bool => $line === 'PUBLISH ' . self::QUESTION);
         self::assertCount(2, $questions, 'the question was asked once more');
@@ -1080,16 +1087,5 @@ final class GracefulStopPullTest extends TestCase
             push: false,
             raw: ['config' => ['ack_policy' => 'explicit', 'deliver_policy' => 'all', 'filter_subject' => 'orders.created']],
         );
-    }
-
-    private static function failureOf(\Closure $operation): \Throwable
-    {
-        try {
-            $operation();
-        } catch (\Throwable $failure) {
-            return $failure;
-        }
-
-        self::fail('expected the operation to fail');
     }
 }
