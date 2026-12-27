@@ -13,8 +13,8 @@
  * The admin user sets the stream and the consumer up and sends a message. The user own_inbox of tests/nats/nats.conf,
  * who may subscribe only under "own_inbox.>", counts the message, receives and acknowledges it and counts again with
  * inbox_prefix: own_inbox. Without the option the same user's send fails naming the grant "_INBOX.>", and so does
- * setup(), under "Failed to setup NATS stream ...", a pull fails on _INBOX.JS.FETCH.<id>, and the count reads 0, as it
- * does on any error.
+ * setup(), under "Failed to setup NATS stream ...", a pull fails on _INBOX.JS.FETCH.<id>, with Symfony's
+ * TransportException over the client's exception (#249), and the count reads 0, as it does on any error.
  *
  * Mirrors the README section "A User Limited to Its Own Inbox Prefix". Needs the test server (composer nats:start),
  * which knows the user own_inbox. Run:
@@ -28,6 +28,7 @@ require __DIR__ . '/_bootstrap.php';
 use IDCT\NATS\Exception\ConnectionException;
 use IDCT\NatsMessenger\NatsTransport;
 use Symfony\Component\Messenger\Envelope;
+use Symfony\Component\Messenger\Exception\TransportException;
 use Symfony\Component\Messenger\Transport\Serialization\PhpSerializer;
 
 const INBOX_PREFIX_SERVER_PORT = 4222;
@@ -104,7 +105,21 @@ try {
     ) {
         throw new RuntimeException('expected setup() to fail with the setup\'s RuntimeException over the client\'s, got ' . ($setupFailure === null ? 'none' : $setupFailure::class . ': ' . $setupFailure->getMessage()));
     }
-    $pull = failureOf('get()', static fn () => iterator_to_array($withoutPrefix->get(), false), 'its reply-inbox subscription "_INBOX.JS.FETCH.');
+    $pullFailure = null;
+    try {
+        iterator_to_array($withoutPrefix->get(), false);
+    } catch (TransportException $failure) {
+        $pullFailure = $failure;
+    }
+    $cause = $pullFailure?->getPrevious();
+    if (
+        $pullFailure === null
+        || !$cause instanceof ConnectionException
+        || $pullFailure->getMessage() !== $cause->getMessage()
+        || !str_contains($cause->getMessage(), 'its reply-inbox subscription "_INBOX.JS.FETCH.')
+    ) {
+        throw new RuntimeException('expected get() to fail with a TransportException over the client\'s ConnectionException, got ' . ($pullFailure === null ? 'none' : $pullFailure::class . ': ' . $pullFailure->getMessage()));
+    }
     $count = $withoutPrefix->getMessageCount();
     if ($count !== 0) {
         throw new RuntimeException(sprintf('without inbox_prefix: expected the count to read 0, got %d', $count));
@@ -113,7 +128,7 @@ try {
     printf(
         "OK inbox-prefix: with inbox_prefix own_inbox the user counted 1, received and acknowledged the message and counted 0; without it the send failed with \"%s\", setup() with that message after \"Failed to setup NATS stream '...': \", the pull with \"%s\", and the count read 0\n",
         $send,
-        $pull,
+        $pullFailure->getMessage(),
     );
 } finally {
     $withoutPrefix->close();
