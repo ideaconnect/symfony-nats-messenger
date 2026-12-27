@@ -1203,12 +1203,15 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      *
      * @return iterable<Envelope>
      *
-     * @throws TransportException If the connection cannot be opened, setup() fails with auto_setup, the stream would
-     *                            drop delayed messages, or the pull fails; the previous exception is the client's or
-     *                            setup()'s, where there is one.
+     * @throws TransportException If the connection, auto_setup, the check of the stream or the pull fails (#249): among
+     *                            others because the connection is at its subscription limit, or because
+     *                            its user may not pull from the consumer, or because its pulls got 503 while the
+     *                            consumer exists for three times request_timeout in a row.
      */
     public function get(/* int $fetchSize = 1 */): iterable // @phpstan-ignore parameter.notFound (declared in a comment, as ReceiverInterface declares it until Symfony 9)
     {
+        $this->warnIfNakDelayHasNoEffect();
+
         try {
             $messages = $this->pull();
         } catch (TransportException $failure) {
@@ -1271,8 +1274,8 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     }
 
     /**
-     * Everything get() does before it decodes: provisions with auto_setup, checks the stream before a worker's first
-     * pull, pulls, and decides what a failed pull means.
+     * What get() asks the server before it decodes: provisions with auto_setup, checks the stream before a worker's
+     * first pull, pulls, and decides what a failed pull means.
      *
      * Apart from get() so that get() can turn what fails here, and only here, into Symfony's TransportException
      * (#249). The exceptions stay the client's within this method, since its own catches tell them apart.
@@ -1281,7 +1284,6 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      */
     private function pull(): array
     {
-        $this->warnIfNakDelayHasNoEffect();
         $this->autoSetupIfEnabled();
         // A worker is the process that sends Symfony's delayed retries, so it checks before its first pull.
         $this->assertTheStreamKeepsDelayedMessages(null);
