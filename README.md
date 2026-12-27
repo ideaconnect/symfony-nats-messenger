@@ -588,8 +588,27 @@ Nothing to change in the configuration unless a transport has `nkey` or `jwt` se
     and the message comes back after `ack_wait`, for ever without `max_deliver` (see
     ["What `decode()` must throw"](#creating-custom-serializers)).
   - Nothing changes in the configuration.
+- **A failed `get()` throws Symfony's `TransportException`, with the exception it failed with as the previous one**
+  (#249). `get()` let the client's `ConnectionException` out when the connection was refused or lost, its
+  `JetStreamException` when the pull failed (503 for a missing consumer without `auto_setup`), and a plain
+  `\RuntimeException` when `auto_setup` failed. `ReceiverInterface::get()` declares a `TransportException`, and from
+  Symfony Messenger 8.2 on a transport's `cooldown_strategy` takes only that type, so the option had no effect on an
+  outage of NATS: the worker ended, and its other transports with it. The message is the same as before.
+  - Code of your own that calls `get()` and catches one of those types, or reads the exception's code, now catches
+    `Symfony\Component\Messenger\Exception\TransportException` and reads `getPrevious()`. When `auto_setup` failed, that
+    is the `\RuntimeException` of `setup()`, with the client's exception as its previous one in turn. A
+    `catch (\RuntimeException)` still catches all of them. An alert that matches the class needs the same change, one
+    that matches the message does not.
+  - A worker whose transport has a `cooldown_strategy` no longer ends at such a failure, a lasting one such as a missing
+    consumer included. See
+    [Keeping a Worker's Other Transports Running](#keeping-a-workers-other-transports-running-cooldown_strategy) for
+    the values to start with and for what the option does not cover.
+  - Without the option a worker ends as before, and the console prints both exceptions.
+  - `send()`, `ack()`, `reject()` and `setup()` throw what they threw, and an exception of the serializer still leaves
+    `get()` as it was thrown.
+  - Nothing changes in the configuration.
 
-> **Tested by:** `testSendNamesTheStreamMessageACopyWasReadFromLastInItsMessageId` (`NatsTransportTest`), `testAListedEnvelopeNamesTheMessageItWasReadFromOnlyWhenItCarriesADeduplicationId`, `testAListedDecodingFailureNamesTheMessageItWasReadFromWhateverItCarries`, `testASkippedMessageWithADeduplicationIdStaysInTheFailureTransport`, `testARedispatchedMessageWithADeduplicationIdIsStoredOnItsTransport`, `testARedispatchedMessageThatAWorkerCouldNotDecodeIsStoredOnItsTransport`, `testARedispatchedMessageThatFailsAgainGetsARetryAndAFailureCopyOfItsOwn`, `testASkipWhoseCopyIsStoredAlreadyDeletesTheOriginalAndKeepsOneCopy`, `testARedispatchWhoseCopyIsStoredAlreadyDeletesTheOriginalAndKeepsOneCopy` (`ListableReceiverTest`), `testTheSerializersKeepIt`, `testARedispatchKeepsIt` (`CopiedFromStreamStampTest`), the Behat scenarios `With deduplicate a failed message skipped by messenger:failed:retry stays in the failure transport`, `With deduplicate a failed message redispatched by messenger:failed:retry is stored on its transport` and `With deduplicate a message the worker could not decode, redispatched by messenger:failed:retry, is stored on its transport` (`nats_failed_messages.feature`), the example `failed-messages.php`; `testSetupNamesTheConsumerThatReadsTheWorkQueueSubjects`, `testSendWithAutoSetupNamesTheConsumerThatReadsTheWorkQueueSubjects`, `testGetWithAutoSetupNamesTheConsumerThatReadsTheWorkQueueSubjects`, `testTheWorkQueueRefusalNamesAConsumerThatReadsAnAdditionalSubject`, `testTheWorkQueueRefusalNamesAConsumerWithoutAFilterOnce`, `testTheWorkQueueRefusalNamesNeitherTheOwnConsumerNorOneOnAnotherSubject`, `testAWorkQueueRefusalWhoseConsumerListFailsNamesNoConsumer`, `testAnotherConsumerRefusalThanTheWorkQueueOneReadsNoConsumerList`, `testAMoveAndScaleRejectionReadsNoConsumerListUnlikeTheWorkQueueRefusal` (`NatsTransportTest`), the Behat scenario `A send with auto setup next to the worker's consumer on a work-queue stream fails naming it` (`nats_auto_setup.feature`); `testSetupLeavesOutADesiredSubjectAWildcardOnTheStreamAlreadyCovers`, `testSetupStillRefusesWhenADesiredPatternCoversAnExistingSubject` (`SubjectRoutingTest`), the Behat scenario `Setup leaves the topic out of a stream whose wildcard subject already covers it, and still sets up and consumes` (`nats_setup.feature`); `testSetupUpdateResetsUnsetStreamLimitsToUnlimited` (`NatsTransportTest`); `testGetGivesDecodeTheArrivalSubjectOfEachMessageAsExtra`, `testGetGivesDecodeTheTopicAsExtraWithoutAdditionalSubjects`, `testFromMessenger81TheDecodingFailureCarriesTheArrivalSubjectAsExtra` (`SubjectRoutingTest`), `testAllAndFindGiveDecodeTheStoredSubjectAsExtra`, `testFromMessenger81AllGivesTheDecodingFailureTheStoredSubjectAsExtra` (`ListableReceiverTest`); `testAFailureStoredByPhpSerializerKeepsTheSubjectTheMessageArrivedOn` (`SubjectTypeSerializerTest`).
+> **Tested by:** `testSendNamesTheStreamMessageACopyWasReadFromLastInItsMessageId` (`NatsTransportTest`), `testAListedEnvelopeNamesTheMessageItWasReadFromOnlyWhenItCarriesADeduplicationId`, `testAListedDecodingFailureNamesTheMessageItWasReadFromWhateverItCarries`, `testASkippedMessageWithADeduplicationIdStaysInTheFailureTransport`, `testARedispatchedMessageWithADeduplicationIdIsStoredOnItsTransport`, `testARedispatchedMessageThatAWorkerCouldNotDecodeIsStoredOnItsTransport`, `testARedispatchedMessageThatFailsAgainGetsARetryAndAFailureCopyOfItsOwn`, `testASkipWhoseCopyIsStoredAlreadyDeletesTheOriginalAndKeepsOneCopy`, `testARedispatchWhoseCopyIsStoredAlreadyDeletesTheOriginalAndKeepsOneCopy` (`ListableReceiverTest`), `testTheSerializersKeepIt`, `testARedispatchKeepsIt` (`CopiedFromStreamStampTest`), the Behat scenarios `With deduplicate a failed message skipped by messenger:failed:retry stays in the failure transport`, `With deduplicate a failed message redispatched by messenger:failed:retry is stored on its transport` and `With deduplicate a message the worker could not decode, redispatched by messenger:failed:retry, is stored on its transport` (`nats_failed_messages.feature`), the example `failed-messages.php`; `testSetupNamesTheConsumerThatReadsTheWorkQueueSubjects`, `testSendWithAutoSetupNamesTheConsumerThatReadsTheWorkQueueSubjects`, `testGetWithAutoSetupNamesTheConsumerThatReadsTheWorkQueueSubjects`, `testTheWorkQueueRefusalNamesAConsumerThatReadsAnAdditionalSubject`, `testTheWorkQueueRefusalNamesAConsumerWithoutAFilterOnce`, `testTheWorkQueueRefusalNamesNeitherTheOwnConsumerNorOneOnAnotherSubject`, `testAWorkQueueRefusalWhoseConsumerListFailsNamesNoConsumer`, `testAnotherConsumerRefusalThanTheWorkQueueOneReadsNoConsumerList`, `testAMoveAndScaleRejectionReadsNoConsumerListUnlikeTheWorkQueueRefusal` (`NatsTransportTest`), the Behat scenario `A send with auto setup next to the worker's consumer on a work-queue stream fails naming it` (`nats_auto_setup.feature`); `testSetupLeavesOutADesiredSubjectAWildcardOnTheStreamAlreadyCovers`, `testSetupStillRefusesWhenADesiredPatternCoversAnExistingSubject` (`SubjectRoutingTest`), the Behat scenario `Setup leaves the topic out of a stream whose wildcard subject already covers it, and still sets up and consumes` (`nats_setup.feature`); `testSetupUpdateResetsUnsetStreamLimitsToUnlimited` (`NatsTransportTest`); `testGetGivesDecodeTheArrivalSubjectOfEachMessageAsExtra`, `testGetGivesDecodeTheTopicAsExtraWithoutAdditionalSubjects`, `testFromMessenger81TheDecodingFailureCarriesTheArrivalSubjectAsExtra` (`SubjectRoutingTest`), `testAllAndFindGiveDecodeTheStoredSubjectAsExtra`, `testFromMessenger81AllGivesTheDecodingFailureTheStoredSubjectAsExtra` (`ListableReceiverTest`); `testAFailureStoredByPhpSerializerKeepsTheSubjectTheMessageArrivedOn` (`SubjectTypeSerializerTest`); `testAFailedGetThrowsATransportExceptionOverTheFailure`, `testAnExceptionOfTheSerializerLeavesGetAsItWasThrown`, `testAWorkerWithACooldownStrategyGoesOnWithItsOtherTransportAndPullsAgainAfterTheCooldown` (`FailedGetTest`).
 
 ### Logging
 
@@ -2225,7 +2244,8 @@ exception ends it; nothing in Symfony called it before those releases. An operat
 - The operation that runs into the lost connection fails. For `send()` that means the outcome is unknown:
   the server may or may not have stored the message. Once the client reports the connection closed, the
   next operation opens a new one, on a cluster possibly to another server (see
-  [Using a NATS Cluster](#using-a-nats-cluster)). A consumer worker exits on the failed `get()` and its
+  [Using a NATS Cluster](#using-a-nats-cluster)). A consumer worker exits on the failed `get()`, unless the
+  transport has a [`cooldown_strategy`](#keeping-a-workers-other-transports-running-cooldown_strategy), and its
   supervisor starts a new one; a process that sends for longer than one request (a web app in worker mode
   such as FrankenPHP or RoadRunner, a daemon, a handler that dispatches) keeps working from the next
   operation on.
@@ -2263,6 +2283,65 @@ options:
 
 > **Tested by:** `testOperationAfterTheClientClosedDialsAgain`, `testAutoSetupVerifiesTheNewConnectionBeforeTheSameCallPublishes`, `testFailedDialAfterTheClientClosedSurfacesAsTheConnectionErrorAndIsRetried`, `testIdleConnectionIsCheckedWithAPingAndKeptWhenTheServerAnswers`, `testIdleConnectionThatDoesNotAnswerThePingIsReplacedBeforeTheOperation`, `testPingUnansweredWithinTheConnectionTimeoutReplacesTheConnection`, `testRecentlyUsedConnectionIsNotPinged`, `testPingAfterIdleZeroTurnsTheCheckOff`, `testKeepaliveNeitherPingsNorDials`, `testOperationThatFailedOnTheConnectionMakesTheNextOneCheckItFirst`, `testJetStreamReplyDoesNotMakeTheNextOperationCheckTheConnection`, `testPullTheServerDidNotAnswerMakesTheNextOperationCheckTheConnection`, `testOnlyAPullTheServerDidNotAnswerMakesTheNextOneCheckTheConnection`, `testIdleTimeCountsFromTheEndOfAnEmptyPull`, `testSettlingAFailedDeliveryChecksTheConnectionFirst`, `testPingAfterIdleZeroTurnsTheCheckBeforeSettlingAFailedDeliveryOff`, `testBuildWithInvalidPingAfterIdleThrowsException`, `testTheWorkerClosesTheTransportWhenItStopsOnTheMessengerReleasesThatDoSo`, `testTheWorkerReadingTheWholePullFirstLeavesNoMessageHandledWhenTheSecondsDecodeFails`, Behat scenarios `A message sent after the server dropped the idle connection goes out` and `Without the check the message sent after the server dropped the connection fails`
 
+#### Keeping a Worker's Other Transports Running (`cooldown_strategy`)
+
+A failed `get()` ends the worker, and with it the other transports that worker consumes (`messenger:consume orders
+notifications`). From Symfony Messenger 8.2 on, a transport's `cooldown_strategy` keeps the worker running: when that
+transport's `get()` fails, the worker logs a warning, leaves the transport alone for a while and goes on with its
+others. A worker of that transport alone waits and tries again. The strategy takes only a `TransportException`, which
+`get()` throws when the connection, `auto_setup` or the pull fails (#249):
+
+```yaml
+framework:
+  messenger:
+    transports:
+      orders:
+        dsn: 'nats-jetstream://nats.internal:4222/orders/orders.created'
+        options:
+          consumer: 'worker'
+        # Symfony's own key, beside options: the transport refuses it inside them.
+        cooldown_strategy:
+          failure_threshold: 1  # cool down at the first failure (Symfony's default: 5)
+          delay: 10000          # ms: about 10 s, then 20 s, 40 s and at most 60 s (Symfony's default: 1000)
+      notifications:
+        dsn: 'doctrine://default'
+```
+
+The first `get()` after a cooldown dials again, so the worker receives from NATS once the server is back. What the
+option does not do on this transport:
+
+- **A `get()` that dials holds the whole worker.** The worker calls its transports one after another, and a refused
+  dial takes about 6 seconds, whatever [`connection_timeout`](#connection-timeout) is. So cool down at the first
+  failure, for longer than a dial takes, and leave [`reconnect`](#automatic-reconnect) off: with it such a `get()` runs
+  the client's whole attempt loop. Measured over 60 s without a server (Messenger 8.2.2, client 2.52.2), with
+  `jitter: 0`, NATS named first and another transport that always has a message, which takes 100 ms to handle:
+
+  | `failure_threshold`, `delay`, `multiplier` | Messages handled | Worker held by dials |
+  |---|---|---|
+  | 5, 1000, 2 (Symfony's defaults) | 120 | 48 s |
+  | 1, 1000, 2 | 300 | 30 s |
+  | 1, 10000, 2 (as above) | 419 | 18 s |
+  | 1, 10000, 2, with `reconnect: true` and `max_reconnect_attempts: 2` | 233 | 37 s |
+  | 5, 1000, 2, the other transport named first | 599 | 0 s (NATS not pulled) |
+
+  In the last row NATS is not pulled because a worker turns to a transport only when those named before it had no
+  message.
+- **It counts failed messages too.** Symfony's strategy cools a transport down when its messages fail as well, unless
+  they fail for good (an unrecoverable failure). With `failure_threshold: 1` every such message pauses this transport:
+  four waiting messages that all fail were handled at 0, 10, 30 and 70 s. To count failed `get()` calls only, name a
+  service of your own (`cooldown_strategy: { service: ... }`, a `CooldownStrategyInterface`) whose `recordFailure()`
+  ignores a failure that comes with an envelope.
+- **It covers `get()` only.** When the server goes away while a handler runs, the acknowledgement after it fails and
+  ends the worker, with the option too (see
+  [A Handler Failing During the Loss](#a-handler-failing-during-the-loss)). Keep the supervisor that starts a new one.
+- **A mistake that lasts cools down too.** A missing consumer without `auto_setup`, a missing permission or an
+  `auto_setup` that fails no longer ends the worker. Its sign is then Symfony's warning `Fetching messages from
+  transport orders failed: ...`, one for each attempt: watch for it.
+- **An exception of the serializer still ends the worker** (see
+  ["What `decode()` must throw"](#creating-custom-serializers)).
+
+> **Tested by:** `testAWorkerWithACooldownStrategyGoesOnWithItsOtherTransportAndPullsAgainAfterTheCooldown`, `testAFailedGetThrowsATransportExceptionOverTheFailure`, `testAnExceptionOfTheSerializerLeavesGetAsItWasThrown`, `testALogicExceptionFromThePullLeavesGetAsItWasThrown` (`FailedGetTest`)
+
 ### Subscription Limits
 
 The transport holds up to two subscriptions on its connection: the reply inbox of its requests, which the first
@@ -2276,12 +2355,13 @@ throws Symfony's `TransportException`, with the client's `SubscriptionLimitExcep
 Cannot pull from NATS stream "orders", consumer "worker": the subscription limit was exceeded. This transport requires capacity for at least two subscriptions per connection. Check server, account and user limits.
 ```
 
-Like any exception from `get()`, it ends a worker's run. Raise the limit to at least two. The operation after the
-failure checks the connection first, as after any other failure on it (see
+Like any failed `get()`, it ends a worker's run, unless the transport has a
+[`cooldown_strategy`](#keeping-a-workers-other-transports-running-cooldown_strategy). Raise the limit to at least
+two. The operation after the failure checks the connection first, as after any other failure on it (see
 [Losing the Connection](#losing-the-connection)): the server sends the same error when an account's limit is lowered
 below what the connection holds, and closes the connection right behind it.
 
-> **Tested by:** `testAtALimitOfOneThePullFailsWithATransportExceptionNamingTheLimit`, `testAtALimitOfOneAPullWhoseRefusalTheHeartbeatReadsFailsTheSameWay`, `testAtALimitOfTwoPullsDeliverAndAcknowledge`, `testALimitErrorTheServerClosesTheConnectionBehindKeepsTheCheckBeforeTheNextOperation`, `testALimitErrorTheServerClosesTheConnectionBehindLeavesAClosedClientThatIsReplacedWithoutACheck`, `testPullRefusedAtTheSubscriptionLimitFailsWithATransportExceptionAndTheNextOperationChecksTheConnection`, `testAutoSetupRetriedPullRefusedAtTheSubscriptionLimitFailsWithATransportException`, `testPullThatFailedOnTheConnectionOtherwisePropagatesAsItIs`
+> **Tested by:** `testAtALimitOfOneThePullFailsWithATransportExceptionNamingTheLimit`, `testAtALimitOfOneAPullWhoseRefusalTheHeartbeatReadsFailsTheSameWay`, `testAtALimitOfTwoPullsDeliverAndAcknowledge`, `testALimitErrorTheServerClosesTheConnectionBehindKeepsTheCheckBeforeTheNextOperation`, `testALimitErrorTheServerClosesTheConnectionBehindLeavesAClosedClientThatIsReplacedWithoutACheck`, `testPullRefusedAtTheSubscriptionLimitFailsWithATransportExceptionAndTheNextOperationChecksTheConnection`, `testAutoSetupRetriedPullRefusedAtTheSubscriptionLimitFailsWithATransportException`, `testPullThatFailedOnTheConnectionOtherwiseThrowsATransportExceptionWithTheClientsMessage`
 
 ### Permissions a Worker Needs
 
@@ -2383,11 +2463,13 @@ naming the subject to grant:
 Cannot pull from NATS stream "orders", consumer "worker". Grant the worker permission to publish to "$JS.API.CONSUMER.MSG.NEXT.orders.worker".
 ```
 
-Like any exception from `get()`, it ends a worker's run, so `messenger:consume` exits nonzero and a supervisor or health
-check sees it. Before, each refused pull waited `max_batch_timeout` plus a second and ended as an empty one: the worker
-ran on, reported nothing, and the messages waited for ever (#130). The refusal is no failure of the connection: the
-server answered and keeps it open, so a refused pull leaves the next operation subject to the usual `ping_after_idle`
-check, counted from the refused pull. With `auto_setup` the pull retried after re-provisioning gets the same treatment.
+Like any failed `get()`, it ends a worker's run, so `messenger:consume` exits nonzero and a supervisor or health check
+sees it, unless the transport has a [`cooldown_strategy`](#keeping-a-workers-other-transports-running-cooldown_strategy):
+the worker then logs a warning at each attempt instead. Before, each refused pull waited `max_batch_timeout` plus a
+second and ended as an empty one: the worker ran on, reported nothing, and the messages waited for ever (#130). The
+refusal is no failure of the connection: the server answered and keeps it open, so a refused pull leaves the next
+operation subject to the usual `ping_after_idle` check, counted from the refused pull. With `auto_setup` the pull
+retried after re-provisioning gets the same treatment.
 
 What client 2.36.1 does not fail (its release notes):
 
@@ -2446,7 +2528,8 @@ user whose only subscribe grant is its own prefix:
   violation). Grant the account subscribe permission for the reply-inbox wildcard "_INBOX.>" to use
   request()/requestMany().`, and `setup()` with a `\RuntimeException`, `Failed to setup NATS stream '<stream>': `
   followed by the same message, that `ConnectionException` as its previous exception;
-- each `get()` fails with the same exception class, `JetStream pull fetch failed: the server rejected its reply-inbox
+- each `get()` fails with Symfony's `TransportException`, a `ConnectionException` of the client's as its previous
+  exception and with the same message, `JetStream pull fetch failed: the server rejected its reply-inbox
   subscription "_INBOX.JS.FETCH.<id>": 'Permissions Violation for Subscription to "_INBOX.JS.FETCH.<id>"'`;
 - `messenger:stats` shows 0, as the count reads as 0 on any error.
 
@@ -2458,8 +2541,10 @@ Who recovers a lost connection is a choice between two modes.
 
 **`reconnect: false` (the default): Symfony owns recovery.** The NATS client runs with reconnect off. The
 operation that runs into the lost connection fails at once, the next one dials again, a consumer worker exits
-on the failed `get()` and its supervisor starts a new one, and Symfony's retries and failure transport take
-care of the message. See [Losing the Connection](#losing-the-connection); nothing below applies.
+on the failed `get()`, unless the transport has a
+[`cooldown_strategy`](#keeping-a-workers-other-transports-running-cooldown_strategy), and its supervisor starts a new
+one, and Symfony's retries and failure transport take care of the message. See
+[Losing the Connection](#losing-the-connection); nothing below applies.
 
 **`reconnect: true`: the client owns recovery.** The NATS client re-dials in the background as soon as it
 notices the loss, with exponential backoff (100 ms doubling up to 10 s, with jitter) and up to
@@ -2503,9 +2588,10 @@ In a DSN: `?reconnect=true&max_reconnect_attempts=20`.
   discarded; the messages come back after `ack_wait`, counting one delivery against `max_deliver`. The client
   reports the discard at error level through the logger the bundle gives it (`Reconnect exhausted: N bytes of
   buffered publishes were discarded`, under Monolog's `messenger` channel). The next operation dials again,
-  and with the option on that dial runs the client's attempt loop inside the operation. Exhaustion propagates
-  as the client's `ConnectionException` ("Reconnect attempts exhausted") rather than being flattened into an
-  empty queue, so a worker ends and its supervisor restarts it. The same loop runs for a failed first dial, so
+  and with the option on that dial runs the client's attempt loop inside the operation. Exhaustion surfaces
+  as the client's `ConnectionException` ("Reconnect attempts exhausted"), from `get()` as the previous exception
+  of a `TransportException` with that message, rather than being flattened into an empty queue, so a worker
+  without a `cooldown_strategy` ends and its supervisor restarts it. The same loop runs for a failed first dial, so
   `messenger:setup-transports` against a server that is down fails only after it.
 - What a worker gets: it polls through an outage shorter than one recovery cycle without exiting, every pull
   ending empty after `max_batch_timeout` plus a second. On a server released before nats-server 2.14.10 and 2.15.3,
@@ -2875,7 +2961,8 @@ What a process does when the server it is connected to goes away depends on
   one dials the next server in the client's list, learned ones included; a server there that is down as well
   costs that operation a failed dial, and the one after it tries the next. A process that keeps running, such
   as a long-lived sender, carries on through another server. A consumer worker exits on the failed `get()`,
-  though, and the worker its supervisor starts knows only the DSN's server again (see above).
+  though, unless the transport has a [`cooldown_strategy`](#keeping-a-workers-other-transports-running-cooldown_strategy),
+  and the worker its supervisor starts knows only the DSN's server again (see above).
 - **`reconnect: true`:** the client recovers the connection in the background on a server it learned, and a
   worker polls on. `cluster-failover.php` stops the server a worker is connected to halfway through its
   messages: the worker receives the rest through another server, without an exception. A handler that fails

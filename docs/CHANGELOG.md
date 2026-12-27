@@ -95,6 +95,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refuses is handled as any message that cannot be decoded, so before Symfony Messenger 8.1 it now stops the worker.
   Tested by unit tests in `NatsTransportTest` and `ListableReceiverTest` and by `examples/empty-body.php` (README,
   "Upgrading from 5.18.2").
+- **A failed `get()` throws Symfony's `TransportException`, so a transport's `cooldown_strategy` (Symfony Messenger 8.2)
+  applies to an outage of NATS (#249).** `get()` let the client's `ConnectionException` out for a refused or lost
+  connection, its `JetStreamException` for a failed pull (503 for a missing consumer without `auto_setup`), and the
+  `RuntimeException` of `setup()` with `auto_setup`. `ReceiverInterface::get()` declares a `TransportException`, and
+  the Worker takes only that type for a failure the strategy sits out, so the option had no effect: the worker ended at
+  the first failed pull, and the other transports it consumes with it. #76, #130 and #216 had translated three refused
+  pulls. Every `\RuntimeException` from the connection, `auto_setup`, the check of the stream before a worker's first
+  pull and the pull is now the previous exception of a `TransportException` with the same message. An exception of the
+  serializer still leaves `get()` as it was thrown, and so does a `\LogicException`; `send()`, `ack()` and `reject()`
+  throw what they threw. Code that catches the client's class around `get()` has to read `getPrevious()` (README,
+  "Upgrading from 5.18.2"). Without the option a worker ends as before. The README's new section on
+  `cooldown_strategy` has a configuration, what a dial costs the worker's other transports, and what the option does
+  not cover. Tested by the new `FailedGetTest`, through Symfony's Worker too, and by `examples/inbox-prefix.php`.
 
 ### Testing & CI
 

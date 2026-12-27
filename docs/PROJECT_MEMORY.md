@@ -135,6 +135,10 @@ apply only with the option on.
   fail. Since 5.8.0 `reject()` and `ack()`'s NAK of a left-out retry arm `checkBeforeNextUse` first, so a PING reads
   the close and the NAK/TERM goes out on the recovered or newly dialled connection. The ACK of a handled message
   stays unchecked by the transport (no round trip per message); client 2.28.0 covers it on plain sockets.
+- **A failed `get()`** throws Symfony's `TransportException` over the client's exception or `setup()`'s (#249), because
+  the Worker of Messenger 8.2 sits out only that type with a `cooldown_strategy`. #76, #130 and #216 had translated
+  single cases before. The option covers `get()` alone: a failed `ack()` still ends the worker, and a refused dial holds
+  the worker's other transports for 6 s (the client's three attempts). The strategy counts failed messages too.
 - **Pull status:** 408 is empty; 404 is historically empty. A missing consumer normally gives 503,
   and deletion during a pull can give 409. With `auto_setup`, 404/409/503 cause one provisioning
   attempt and one retried pull; repeated 409/503 propagate. Since 5.7.0, `409 Server Shutdown`
