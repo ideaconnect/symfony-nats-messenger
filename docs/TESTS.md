@@ -217,8 +217,8 @@ id.) The stamp on every listed envelope turns the #230 listing test red (2).
 
 Each of these wrong shapes, run on the whole unit suite, turns tests of this file red, and nothing else: `ack()` and
 `reject()` as in 5.17.0 (23 red), `send()` as in 5.17.0 (7), the walk from the floor instead of above it (6), the walks
-not merged in stream order (2), the limit ignored (1), the walk read on from the listed message itself (25), `find()`
-at the floor (1), `find()` of any subject (1), the id not compared with the listed sequence (1), a delete of a message
+not merged in stream order (2), the limit ignored (1), the walk read on from the listed message itself (28), `find()`
+at the floor (1), `find()` of any subject (1), the id not compared with the listed sequence (3), a delete of a message
 that is gone propagated (2), every 10057 taken for `deny_delete` (1), an unconfirmed delete passed (1), `find()` taking
 `filter_var()` alone (5), every empty payload left out of a listing, as up to 5.18.2 (4), no auto_setup in `all()` (1) or in `find()` (1), auto_setup after
 the consumer info read in `all()` (1) or in `find()` (1), the listed warning unused (4), a consumer without filters
