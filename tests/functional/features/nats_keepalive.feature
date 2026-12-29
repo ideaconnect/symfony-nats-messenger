@@ -3,8 +3,9 @@ Feature: Keepalive for long-running handlers (messenger:consume --keepalive)
   consumer while its handler is still working on it past the consumer's ack_wait. Symfony sends the
   keepalive from a SIGALRM handler, where the transport queues the in-progress acknowledgement instead
   of waiting for it: waiting there stopped the worker, or failed the message being handled, at the
-  first alarm (#48). The queued acknowledgement goes out the next time the handler waits on the event
-  loop, which the slow handler here does every 100 ms.
+  first alarm (#48). The queued acknowledgement goes out the next time the event loop runs. The slow
+  handler here waits on the loop once, for all of its 7 seconds: where the PHP extension `event` is
+  loaded, only the transport's timer then lets the alarm's handler run before the wait is over (#251).
 
   Background:
     Given NATS server is running
