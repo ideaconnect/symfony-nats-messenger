@@ -245,7 +245,10 @@ composer nats:stop               # stop NATS
   handler there was, and an exception that handler throws propagates as it is (#122). Which code raised it is read
   from the call stack (`raisedByTheDecoder()`), not from a file or line range.
 - **`keepalive()` queues, never waits.** Symfony calls it from a SIGALRM handler, where fibers cannot switch,
-  so it queues `inProgress()->ignore()`, which goes out the next time the event loop runs.
+  so it queues `inProgress()->ignore()`, which goes out the next time the event loop runs. With the `event` extension
+  PHP runs that handler only once something wakes the loop, so `get()` starts an unreferenced timer of one second with
+  an empty static callback before it yields its first message (`startWakingTheEventLoop()`, #251); `close()` and the
+  destructor end it.
 - **Duplicate protection:** a `DeduplicationIdStamp`, added on the first send with `deduplicate` or by the
   application, becomes `Nats-Msg-Id` = `<id>:<subject>:<retry count>`, plus `:failed:<receiver>` on a
   failure-transport copy, and last `:copy-of:<stream>:<sequence>` from the last `CopiedFromStreamStamp`. That stamp is

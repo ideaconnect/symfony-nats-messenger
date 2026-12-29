@@ -75,6 +75,7 @@ tests/
 │   ├── ComposerScriptsTest.php                 # composer test:functional runs past Composer's process timeout
 │   ├── SubscriptionLimitPullTest.php           # pulls at the subscription limit, real client over a scripted server
 │   ├── FailedGetTest.php                       # a failed get() is a TransportException, which a worker's cooldown_strategy sits out (#249)
+│   ├── KeepaliveTimerTest.php                  # the timer that wakes the event loop while messages are handled, so --keepalive works with ext-event (#251)
 │   ├── UnansweredPullTest.php                  # a pull the server never answered calls for a connection check
 │   ├── GracefulStopPullTest.php                # a pull's 503 from a server going away or a change of the consumer's leader is an empty batch (#106, #201)
 │   ├── ReconnectModeTest.php                   # reconnect: true, the real client over a connection that fails like a real one
@@ -173,7 +174,7 @@ The heart of the bridge. Responsibilities map almost 1:1 to `TransportInterface`
 | `all()` | `ListableReceiverInterface` (#217): one consumer info read gives the ack floor and the live filters; each filter is walked from floor + 1 with the leader's `STREAM.MSG.GET` (`getNextMessageForSubject()`, one request per message), the walks merged in stream order, lazily, up to the limit. The id is the stream sequence, in a `TransportMessageIdStamp` and a `ListedFromStreamStamp`; an envelope with a `DeduplicationIdStamp`, or whose message is a decoding failure, also gets a sendable `CopiedFromStreamStamp` (stream and sequence), which gives the copy a skip or a redispatch sends a `Nats-Msg-Id` of its own when the message has a deduplication id (#230, #232: a decoding failure's id may be inside its payload). Nothing about the consumer changes. |
 | `find()` | Reads one message by its stream sequence (`getStreamMessage()`); null for an id that is no sequence, at or below the ack floor, no longer stored, or on a subject no filter takes. |
 | `keepalive()` | `KeepaliveReceiverInterface`: queues an in-progress acknowledgement (`+WPI`) for the message's reply token, which restarts its `ack_wait`; Symfony's `$seconds` is not passed on. `messenger:consume --keepalive` calls it from a `SIGALRM` handler, where PHP cannot switch fibers, so it goes out the next time the event loop runs (#48). Nothing is dialled or checked first, and a transport without a connection sends nothing. |
-| `close()` | `CloseableTransportInterface`: disconnects the client and forgets the connection's state, so the next operation dials again, and with `auto_setup` the next send or read runs `setup()` once more; a no-op when no connection was opened. The Worker calls it each time it stops, from Symfony Messenger 7.4.24 and 8.1.12 on. |
+| `close()` | `CloseableTransportInterface`: ends the timer that wakes the event loop for `keepalive()` (#251), disconnects the client and forgets the connection's state, so the next operation dials again, and with `auto_setup` the next send or read runs `setup()` once more; a no-op when no connection was opened. The Worker calls it each time it stops, from Symfony Messenger 7.4.24 and 8.1.12 on. |
 
 Cross-cutting behavior:
 - **Lazy connection.** No socket is opened in the constructor. `jetStream()` calls `connectIfNeeded()`,

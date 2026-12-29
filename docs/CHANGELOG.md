@@ -108,6 +108,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "Upgrading from 5.18.2"). Without the option a worker ends as before. The README's new section on
   `cooldown_strategy` has a configuration, what a dial costs the worker's other transports, and what the option does
   not cover. Tested by the new `FailedGetTest`, through Symfony's Worker too, and by `examples/inbox-prefix.php`.
+- **`messenger:consume --keepalive` works with the PHP extension `event` while a handler is in one long asynchronous
+  wait (#251).** PHP runs a signal handler only once it is back in PHP code. With Revolt's `EventDriver`, which Revolt
+  picks by itself when `event` is loaded, a wait such as a slow HTTP response held Symfony's `SIGALRM` handler back
+  until the wait was over. `keepalive()` was not called, `ack_wait` ran out, and NATS gave the message to another
+  worker while the first one was still handling it. The transport now wakes the event loop once a second, from the
+  first message `get()` yields until `close()` or the end of the transport object, so a keepalive goes out at most
+  about a second late. The timer does not keep the loop running, and a transport that only sends has none. A handler
+  that only blocks still needs an `ack_wait` longer than its longest run. Tested by the new `KeepaliveTimerTest`; the
+  slow handler of the scenario in `nats_keepalive.feature` now waits once instead of every 100 ms, so that the
+  scenario fails without the timer where `event` is loaded.
 
 ### Testing & CI
 

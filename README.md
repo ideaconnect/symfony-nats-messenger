@@ -1997,16 +1997,18 @@ signal handler, so the transport queues the in-progress acknowledgement there, a
 the event loop runs:
 
 - **A handler that waits on asynchronous work** - any call to NATS through this library, such as dispatching
-  a message to a NATS transport, or amphp-based I/O - lets it out at once, so the keepalive works as intended.
+  a message to a NATS transport, or amphp-based I/O - lets it out at once, or up to a second late when an event
+  loop extension such as `event` is loaded. PHP runs the signal handler there only once something wakes the event
+  loop, so the transport wakes it once a second, from the first message it receives until `close()`.
 - **A handler that only blocks** - plain PHP work, or blocking calls such as PDO queries or curl requests -
   lets it out only once it returns, too late to restart the timer. For such a handler, set `ack_wait` longer
   than its longest run instead; with `batching` above 1, make it cover a whole pull too, the setting that is
   safe on every release.
 
-Keep the keepalive interval well below `ack_wait`, so a keepalive that goes out a little late still arrives in
-time.
+Keep `ack_wait` well above the keepalive interval plus that second, so a keepalive that goes out a little late
+still arrives in time.
 
-> **Tested by:** `testKeepaliveSendsInProgressForReplyToken`, `testKeepaliveFromASignalHandlerQueuesTheAcknowledgementInsteadOfWaiting`, `testKeepaliveDoesNotWaitForTheAcknowledgement`, `testKeepaliveWithoutAConnectionSendsNothingAndDoesNotDial`, `testKeepaliveWhoseAcknowledgementFailsRaisesNoUnhandledError`, `testKeepaliveThroughTheWorkerCoversTheWholePullFromMessenger8112On`, Behat scenario `A message handled for longer than ack_wait is not redelivered while keepalive runs`
+> **Tested by:** `testKeepaliveSendsInProgressForReplyToken`, `testKeepaliveFromASignalHandlerQueuesTheAcknowledgementInsteadOfWaiting`, `testKeepaliveDoesNotWaitForTheAcknowledgement`, `testKeepaliveWithoutAConnectionSendsNothingAndDoesNotDial`, `testKeepaliveWhoseAcknowledgementFailsRaisesNoUnhandledError`, `testKeepaliveThroughTheWorkerCoversTheWholePullFromMessenger8112On`, `testTheFirstMessageStartsOneUnreferencedTimerAndAnEmptyPullNone`, `testCloseEndsTheTimerAndTheNextMessageStartsAnother`, `testCloseEndsTheTimerOfATransportThatLostItsConnection`, `testATransportOutOfScopeLeavesNoTimer`, `testATransportThatOnlySendsHasNoTimer`, `testWithTheEventExtensionAnAlarmDuringOneLongWaitReachesKeepalive` (`KeepaliveTimerTest`), Behat scenario `A message handled for longer than ack_wait is not redelivered while keepalive runs`
 
 ## Important: Consumer Strategies
 
