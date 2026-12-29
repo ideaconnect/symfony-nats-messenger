@@ -1978,6 +1978,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * finishes. NATS resets the timer to the consumer's configured ack_wait, so the $seconds
      * hint from Symfony is advisory and not forwarded.
      *
+     * An envelope {@see all()} or {@see find()} read from the stream is no delivery: the consumer did not hand it out, so
+     * it has no redelivery timer to reset, and nothing is sent. Symfony releases with symfony/symfony#70439 call this
+     * for such an envelope from `messenger:failed:retry --keepalive`.
+     *
      * The acknowledgement is queued, not waited for. Symfony's `messenger:consume --keepalive` calls this
      * from its SIGALRM handler, which interrupts the message handler wherever it is, and PHP does not allow
      * switching fibers inside a signal handler: waiting there failed with "Cannot switch fibers in current
@@ -1992,6 +1996,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     public function keepalive(Envelope $envelope, ?int $seconds = null): void
     {
         $id = TypeCoercion::stringValue($this->findReceivedStamp($envelope)->getId());
+
+        if (self::listedSequence($envelope) !== null) {
+            return;
+        }
 
         // Nobody waits for it, so a failure stays on its own fiber instead of reaching the event loop; the
         // operation that next needs the connection finds out whether it is still there.

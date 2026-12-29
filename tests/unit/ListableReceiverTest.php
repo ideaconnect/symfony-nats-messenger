@@ -951,6 +951,50 @@ final class ListableReceiverTest extends TestCase
     }
 
     /**
+     * A listed envelope's id is its stream sequence, not a delivery's reply subject, so keepalive() has nobody to tell
+     * that the message is still being processed.
+     *
+     * @param array<string, mixed> $options
+     */
+    #[DataProvider('modesAndListings')]
+    public function testKeepaliveOfAListedEnvelopeSendsNothing(array $options, string $listing): void
+    {
+        $this->store(1, 'failed', 'first');
+        $transport = $this->transport($options);
+        $envelope = $listing === 'all' ? $this->onlyEnvelope($transport->all()) : $transport->find('1') ?? self::fail('Not found');
+        $this->requests = [];
+
+        $transport->keepalive($envelope);
+
+        self::assertSame([], $this->requests);
+        self::assertSame([1], array_keys($this->stored));
+    }
+
+    /** @return iterable<string, array{array<string, mixed>, string}> */
+    public static function modesAndListings(): iterable
+    {
+        foreach (self::modes() as $mode => [$options]) {
+            foreach (self::listings() as $name => [$listing]) {
+                yield $mode . ', ' . $name => [$options, $listing];
+            }
+        }
+    }
+
+    public function testKeepaliveOfAnEnvelopeWhoseIdIsNotItsListedSequenceKeepsTheDeliveryAlive(): void
+    {
+        $transport = $this->transport();
+        $envelope = new Envelope(new \stdClass(), [
+            new TransportMessageIdStamp('2'),
+            new ListedFromStreamStamp(2),
+            new TransportMessageIdStamp('$JS.ACK.failed-stream.client.1.9.1.0.0'),
+        ]);
+
+        $transport->keepalive($envelope);
+
+        self::assertSame(['inProgress $JS.ACK.failed-stream.client.1.9.1.0.0'], $this->requests);
+    }
+
+    /**
      * A message that is no longer stored (err_code 10043), deleted by another process meanwhile, counts as deleted, as
      * Doctrine's delete of a row that is gone.
      */

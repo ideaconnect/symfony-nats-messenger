@@ -13,8 +13,8 @@ use Symfony\Component\Messenger\Stamp\NonSendableStampInterface;
  *
  * The transport reads it next to the envelope's last TransportMessageIdStamp, which holds the same sequence as a decimal
  * string, the id Symfony's commands show. With both, ack() and reject() delete the message from the stream by its
- * sequence, which is how `messenger:failed:retry`, `messenger:failed:remove` and a redispatch remove it, and send()
- * publishes the retry Symfony sends of it, as no NAK can carry that retry.
+ * sequence, which is how `messenger:failed:retry`, `messenger:failed:remove` and a redispatch remove it, keepalive()
+ * sends nothing, and send() publishes the retry Symfony sends of it, as no NAK can carry that retry.
  *
  * It is not sendable: it describes one read of the stream, and the serializers strip it, so the copy of a listed
  * message that send() publishes does not carry it, and neither does a redispatch
