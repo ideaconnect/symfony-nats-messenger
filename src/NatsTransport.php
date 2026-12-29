@@ -45,6 +45,7 @@ use IDCT\NatsMessenger\Stamp\UnrecoverableFailureStamp;
 use LogicException;
 use Psr\Container\ContainerInterface;
 use Psr\Log\LoggerInterface;
+use Revolt\EventLoop;
 use RuntimeException;
 use Symfony\Component\Messenger\Envelope;
 use Symfony\Component\Messenger\Exception\MessageDecodingFailedException;
@@ -312,6 +313,13 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     private bool $delayedMessagesChecked = false;
 
     /**
+     * The event loop's id of the timer that wakes the loop for {@see keepalive()}, from the first message {@see get()}
+     * yields until {@see close()} or the end of this object; null while there is none
+     * ({@see startWakingTheEventLoop()}).
+     */
+    private ?string $wakeUpTimer = null;
+
+    /**
      * Creates a transport instance from DSN/options and optional serializer override.
      *
      * Parses the DSN and options via {@see NatsTransportConfigurationBuilder}, sets up
@@ -358,6 +366,15 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
         $this->topic = $configuration->topic;
         $this->streamName = $configuration->streamName;
         $this->client = $configuration->client;
+    }
+
+    /**
+     * Ends the timer that wakes the event loop ({@see startWakingTheEventLoop()}) of a transport dropped without
+     * {@see close()}. The connection is the client's, which this leaves alone.
+     */
+    public function __destruct()
+    {
+        $this->stopWakingTheEventLoop();
     }
 
     /**
@@ -1269,7 +1286,39 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
                 $stamps[] = new ReceivedInNatsModeStamp($replyTo);
             }
 
+            // Before the yield: the worker handles the message while this generator stands there.
+            $this->startWakingTheEventLoop();
+
             yield $this->withDeliveryCountAsRetryCount($decoded->with(...$stamps), $message);
+        }
+    }
+
+    /**
+     * Has the event loop wake up once a second from now on, so that Symfony's keepalive alarm is handled in time
+     * while a message handler waits on something asynchronous (#251). Does nothing when the timer runs already.
+     *
+     * The timer's callback is empty because waking up is all it is for. PHP runs a signal handler only once it is
+     * back in PHP code. With Revolt's StreamSelectDriver a signal ends the wait, but the loop call of the `event`
+     * extension, whose driver Revolt takes by itself when the extension is loaded, returns only when the loop has
+     * something to do. One long wait there held the SIGALRM handler back until it was over, so {@see keepalive()} was
+     * not called and the message was delivered again after ack_wait. The timer bounds that delay to a second.
+     *
+     * It is unreferenced, so it never keeps the loop running, and its callback is static, so it does not hold this
+     * transport. {@see close()} and the destructor end it.
+     */
+    private function startWakingTheEventLoop(): void
+    {
+        $this->wakeUpTimer ??= EventLoop::unreference(EventLoop::repeat(1, static function (): void {}));
+    }
+
+    /**
+     * Ends the timer of {@see startWakingTheEventLoop()}, if there is one. The next message starts another.
+     */
+    private function stopWakingTheEventLoop(): void
+    {
+        if ($this->wakeUpTimer !== null) {
+            EventLoop::cancel($this->wakeUpTimer);
+            $this->wakeUpTimer = null;
         }
     }
 
@@ -1652,9 +1701,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     }
 
     /**
-     * The stream sequence of an envelope {@see all()} or {@see find()} read, which ack() and reject() delete and send()
-     * never takes for a delivery; null for any other envelope. It has to carry a {@see ListedFromStreamStamp}, and its
-     * last TransportMessageIdStamp has to hold the same sequence: a copy send() made of it has an id of its own.
+     * The stream sequence of an envelope {@see all()} or {@see find()} read, which ack() and reject() delete, for which
+     * keepalive() sends nothing, and which send() never takes for a delivery; null for any other envelope. It has to
+     * carry a {@see ListedFromStreamStamp}, and its last TransportMessageIdStamp has to hold the same sequence: a copy
+     * send() made of it has an id of its own.
      */
     private static function listedSequence(Envelope $envelope): ?int
     {
@@ -1991,6 +2041,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * work, in which case ack_wait has to cover the handler instead. For the same reason nothing is dialled
      * or checked first, and a transport without a connection sends nothing.
      *
+     * While the handler waits on something asynchronous, the alarm's handler itself, and so this call, can come
+     * up to a second late: the driver of the `event` extension does not let PHP run it before the loop wakes,
+     * which the timer of {@see startWakingTheEventLoop()} makes it do once a second (#251).
+     *
      * @throws LogicException If the envelope lacks a TransportMessageIdStamp
      */
     public function keepalive(Envelope $envelope, ?int $seconds = null): void
@@ -2014,6 +2068,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      */
     public function close(): void
     {
+        // Before the return below: a transport that lost its connection and could not dial again has no JetStream
+        // context, and its timer still runs.
+        $this->stopWakingTheEventLoop();
+
         if ($this->jetStream === null) {
             return;
         }

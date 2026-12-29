@@ -7,9 +7,9 @@ use Symfony\Component\Messenger\Attribute\AsMessageHandler;
 use function Amp\delay;
 
 /**
- * Works on a message for as many seconds as it asks for. It waits on the event loop in short steps, as a
- * handler doing asynchronous I/O does, so a keepalive Symfony sends from its signal handler goes out while
- * the handler is still running.
+ * Works on a message for as many seconds as it asks for, in one wait on the event loop, as a handler waiting for
+ * a slow HTTP response does. Nothing of the handler wakes the loop before the wait is over, so a keepalive goes out
+ * in time only when the signal or the transport's own timer does (#251).
  */
 #[AsMessageHandler]
 class SlowMessageHandler
@@ -41,10 +41,7 @@ class SlowMessageHandler
 
         echo "[WORKING] Slow message {$message->messageId} attempt {$attempt} - {$message->seconds} seconds\n";
 
-        $end = microtime(true) + $message->seconds;
-        while (microtime(true) < $end) {
-            delay(0.1);
-        }
+        delay($message->seconds);
 
         $doneFile = sprintf('%s/slow_message_%d.txt', $this->testFilesDir, $message->messageId);
         file_put_contents($doneFile, sprintf(
