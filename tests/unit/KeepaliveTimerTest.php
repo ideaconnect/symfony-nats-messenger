@@ -19,6 +19,7 @@ use PHPUnit\Framework\TestCase;
 use Revolt\EventLoop;
 use Revolt\EventLoop\CallbackType;
 use Revolt\EventLoop\Driver\EventDriver;
+use Revolt\EventLoop\Internal\AbstractDriver;
 use Symfony\Component\Messenger\Envelope;
 use Symfony\Component\Messenger\Exception\TransportException;
 use Symfony\Component\Messenger\Transport\Serialization\PhpSerializer;
@@ -49,7 +50,9 @@ final class KeepaliveTimerTest extends TestCase
     /**
      * An empty pull has no message to keep alive, so an idle worker's loop gets no timer. The timer is there while the
      * first message is handled, which is while get() stands at its first yield. It is unreferenced, or it would keep
-     * a loop running that has nothing else to do. The second message of the pull, and the next pull, use the same one.
+     * a loop running that has nothing else to do. It runs once a second: with 0 the loop would never sleep and take a
+     * whole CPU core, and a longer interval would hold the keepalive back for longer than the README says. The second
+     * message of the pull, and the next pull, use the same one.
      */
     public function testTheFirstMessageStartsOneUnreferencedTimerAndAnEmptyPullNone(): void
     {
@@ -68,6 +71,7 @@ final class KeepaliveTimerTest extends TestCase
         self::assertSame(CallbackType::Repeat, EventLoop::getType($timers[0]));
         self::assertTrue(EventLoop::isEnabled($timers[0]));
         self::assertFalse(EventLoop::isReferenced($timers[0]));
+        self::assertSame(1.0, self::intervalOf($timers[0]), 'seconds between two wake-ups');
 
         $messages->next();
         self::assertInstanceOf(Envelope::class, $messages->current());
@@ -273,5 +277,19 @@ final class KeepaliveTimerTest extends TestCase
     private static function timersSince(array $before): array
     {
         return array_values(array_diff(EventLoop::getIdentifiers(), $before));
+    }
+
+    /**
+     * The seconds between two runs of a timer. EventLoop does not tell them, so this reads Revolt's internals: the
+     * driver's private list of callbacks, which holds the timer under its id with its interval. Should a Revolt release
+     * move either, give EventLoop::setDriver() a Driver of our own that notes what repeat() gets and passes every call
+     * on to a real one. That is public API only, but needs a process of its own, as setDriver() refuses once the loop
+     * has run.
+     */
+    private static function intervalOf(string $timer): float
+    {
+        $callbacks = (new \ReflectionProperty(AbstractDriver::class, 'callbacks'))->getValue(EventLoop::getDriver());
+
+        return $callbacks[$timer]->interval;
     }
 }

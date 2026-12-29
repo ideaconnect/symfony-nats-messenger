@@ -15,7 +15,7 @@ This document maps each feature of the Symfony NATS Messenger Bridge to the test
 | **Messenger's fetch size (`--fetch-size`, and `--concurrency` on Messenger 8.2) is passed to `get()` and not used: `batching` decides a pull's size (#150)** | `testGetCalledDirectlyPullsBatchingWhateverFetchSizeItIsGiven` (`get($fetchSize)` called directly, left out, 1, 5 and 50, for the default `batching` and for `batching: 20`), `testTheWorkersFetchSizeReachesGetButBatchingDecidesThePullSize` (through Symfony's Worker with `fetch_size: 5`, for the default `batching` and for `batching: 20`), `testGetsFetchSizeParameterSilencesSymfonysDebugClassLoaderDeprecation` (Symfony's `DebugClassLoader` no longer reports that `get()` will require the parameter, now declared as a comment with a matching `@param` line), `testGetDeclaresNoRealParameterSoASubclassThatOverridesItStillLoads` (`ReflectionMethod` sees no real parameter, so a subclass that overrides `get(): iterable` still loads) |
 | **ACK / reject** | `testFindReceivedStampReturnsTransportStamp`, `testAckWithoutTransportStampThrowsException`, `testAckAcknowledgesReceivedEnvelope`, `testAckUsesAckSyncWhenEnabled`, `testRejectWithoutTransportStampThrowsException`, `testRejectUsesTermByDefault`, `testRejectUsesNakWhenRetryHandlerIsNats`, `testAckPropagatesJetStreamErrorFromAckSync` |
 | **Keepalive (`messenger:consume --keepalive`)** | `testKeepaliveSendsInProgressForReplyToken`, `testKeepaliveFromASignalHandlerQueuesTheAcknowledgementInsteadOfWaiting` (needs the pcntl and posix extensions), `testKeepaliveDoesNotWaitForTheAcknowledgement`, `testKeepaliveWithoutAConnectionSendsNothingAndDoesNotDial`, `testKeepaliveWhoseAcknowledgementFailsRaisesNoUnhandledError`, `testKeepaliveWithoutTransportStampThrowsException`, `testKeepaliveNeitherPingsNorDials`, `testKeepaliveThroughTheWorkerCoversTheWholePullFromMessenger8112On` (through Symfony's Worker: covers the messages of the same pull that wait for their turn from Messenger 8.1.12 on, the message being handled only before) |
-| **The timer that wakes the event loop for the keepalive, with every driver (#251, `tests/unit/KeepaliveTimerTest.php`)** | `testTheFirstMessageStartsOneUnreferencedTimerAndAnEmptyPullNone` (none after an empty pull; one, enabled and unreferenced, while the first message is handled; the same one with the second message and the next pull), `testCloseEndsTheTimerAndTheNextMessageStartsAnother`, `testCloseEndsTheTimerOfATransportThatLostItsConnection` (the next dial failed, so `close()` has nothing to disconnect), `testATransportOutOfScopeLeavesNoTimer` (and nothing holds the transport), `testATransportThatOnlySendsHasNoTimer`, `testWithTheEventExtensionAnAlarmDuringOneLongWaitReachesKeepalive` (needs `event`, which CI does not install, and `pcntl`; in a process of its own with Revolt's `EventDriver`, an alarm set for 1 s reaches `keepalive()` in less than 5 s of a wait of up to 10 s; without the timer it takes the 10 s) |
+| **The timer that wakes the event loop for the keepalive, with every driver (#251, `tests/unit/KeepaliveTimerTest.php`)** | `testTheFirstMessageStartsOneUnreferencedTimerAndAnEmptyPullNone` (none after an empty pull; one, enabled, unreferenced and with an interval of 1 s, read from Revolt's driver by reflection, while the first message is handled; the same one with the second message and the next pull), `testCloseEndsTheTimerAndTheNextMessageStartsAnother`, `testCloseEndsTheTimerOfATransportThatLostItsConnection` (the next dial failed, so `close()` has nothing to disconnect), `testATransportOutOfScopeLeavesNoTimer` (and nothing holds the transport), `testATransportThatOnlySendsHasNoTimer`, `testWithTheEventExtensionAnAlarmDuringOneLongWaitReachesKeepalive` (needs `event`, which CI does not install, and `pcntl`; in a process of its own with Revolt's `EventDriver`, an alarm set for 1 s reaches `keepalive()` in less than 5 s of a wait of up to 10 s; without the timer it takes the 10 s) |
 | **Retry handler (TERM / NAK)** | `testHandleFailedDeliveryUsesTermByDefault`, `testHandleFailedDeliveryUsesNakWhenRetryHandlerIsNats`, `testHandleFailedDeliveryUsesBaseTermTransportPath`, `testHandleFailedDeliveryUsesBaseNakTransportPath`, `testConstructorWithInvalidRetryHandlerThrowsException` |
 | **NATS retry handler ignores Symfony's retry strategy** | `testNatsModeDoesNotPublishTheCopySymfonysRetrySends`, `testSymfonyModePublishesTheCopySymfonysRetrySends`, `testNatsModeStillPublishesWhatIsNotSymfonysRetryCopy` (failure-transport copy, message not received here, plain dispatch), `testWorkerRetryInNatsModeNaksTheOriginalWithoutPublishingACopy` (`testNatsModeDoesNotPublishTheCopySymfonysRetrySends` covers the retry on the receiving transport and the retry on the failure transport) |
 | **A delivery sent for retry in nats mode is NAKed, whether the worker acknowledges it (Messenger 7.4.22, 8.1.10 and later) or rejects it (#90)** | `testWorkerRetryInNatsModeNaksTheOriginalWithoutPublishingACopy` and `testWorkerInNatsModeNaksOnlyTheDeliveryItSentForRetry` (through Symfony's Worker; they fail on 7.4.22 / 8.1.10 without the fix), `testAckNaksADeliveryWhoseRetryCopyNatsModeLeftOut` (defaults, `nak_delay`, `ack_sync`), `testADeliverySentForRetryIsNakedOnce` (settled by `ack()` or `reject()`), `testAckNaksOnlyTheDeliveryTheRetryCopyBelongsTo` (another message, another delivery of the same message), `testEveryDeliverySentForRetryIsNakedWhenSettledLater`, `testSymfonyModeAcksADeliveryItPublishedTheRetryCopyOf` |
@@ -217,7 +217,7 @@ adds `Nats-Msg-Id` at publish. (The Behat scenario and the example pass with tha
 id.) The stamp on every listed envelope turns the #230 listing test red (2).
 
 Each of these wrong shapes, run on the whole unit suite, turns tests of this file red, and nothing else: `ack()` and
-`reject()` as in 5.17.0 (23 red), `send()` as in 5.17.0 (7), the walk from the floor instead of above it (6), the walks
+`reject()` as in 5.17.0 (30 red), `send()` as in 5.17.0 (7), the walk from the floor instead of above it (6), the walks
 not merged in stream order (2), the limit ignored (1), the walk read on from the listed message itself (28), `find()`
 at the floor (1), `find()` of any subject (1), the id not compared with the listed sequence (3), a delete of a message
 that is gone propagated (2), every 10057 taken for `deny_delete` (1), an unconfirmed delete passed (1), `find()` taking
@@ -1013,7 +1013,7 @@ mutation step fails.
 
 ### Surviving mutants
 
-Of the 32 mutants that survive:
+Of the 30 mutants that survive:
 
 - **23 are equivalent**: no input makes them behave differently.
 - **2 make no difference with the real client**: its acknowledgement calls do not read the `sid` of the
@@ -1024,8 +1024,6 @@ Of the 32 mutants that survive:
   hand, each fails a plain `composer test`.
 - **1 needs a moment no test can reach**: it differs from the original only when a run lasts exactly as long as its
   bound, and the clock the check reads moves on in real time between any two calls, so no test lands on the bound.
-- **2 change an interval the event loop does not tell**: a test could only measure its effect, with a bound on time or
-  CPU use too tight for a busy machine.
 
 | Mutant | Why it survives |
 |---|---|
@@ -1036,7 +1034,6 @@ Of the 32 mutants that survive:
 | `NatsTransportConfiguration`: the defaults of `batching` (0), `stream_max_age` (-1) and `stream_replicas` (0) (3 mutants) | `max()` clamps each to what the original default gives |
 | `assertPositiveNumber()`, `assertNonNegativeNumber()`: `ceil()` or `round()` instead of `floor()` (4 mutants) | All three return the number itself exactly when it is whole |
 | `assertDuplicateWindowNotExceedingMaxAge()`: a null max age read as -1 instead of 0 | Both mean no age limit there |
-| `startWakingTheEventLoop()`: an interval of 0 or 2 seconds instead of 1 (2 mutants, #251) | `testWithTheEventExtensionAnAlarmDuringOneLongWaitReachesKeepalive` passes with both, also where `event` is loaded: its alarm of 1 s is handled after 1 s with 0 and after 2 s with 2, and its bound is 5 s so that a busy machine keeps it. It fails with 30. The interval must not be 0: the loop then never sleeps and a waiting handler takes a whole CPU core |
 | `send()`: a missing `DelayStamp` read as -1 instead of 0 with `retry_via: nak` | `nakForRetry()` sends a plain NAK for any delay of 0 or below |
 | `firstReportOf()`: the name stored with `false` instead of `true` | `isset()` asks only whether the name is a key, and `false` is not `null` |
 | `isAFailureNatsModeCannotRetry()`: its check of the mode removed, or true in symfony mode (2 mutants) | In symfony mode `reject()` TERMs every failure without a retry anyway, through `handleFailedDelivery()`, which sends the same TERM |

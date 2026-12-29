@@ -1701,9 +1701,10 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
     }
 
     /**
-     * The stream sequence of an envelope {@see all()} or {@see find()} read, which ack() and reject() delete and send()
-     * never takes for a delivery; null for any other envelope. It has to carry a {@see ListedFromStreamStamp}, and its
-     * last TransportMessageIdStamp has to hold the same sequence: a copy send() made of it has an id of its own.
+     * The stream sequence of an envelope {@see all()} or {@see find()} read, which ack() and reject() delete, for which
+     * keepalive() sends nothing, and which send() never takes for a delivery; null for any other envelope. It has to
+     * carry a {@see ListedFromStreamStamp}, and its last TransportMessageIdStamp has to hold the same sequence: a copy
+     * send() made of it has an id of its own.
      */
     private static function listedSequence(Envelope $envelope): ?int
     {
@@ -2037,11 +2038,12 @@ class NatsTransport implements TransportInterface, MessageCountAwareInterface, S
      * execution context" at the first alarm, which stopped the worker or failed the message being handled
      * (#48). Queued, it goes out the next time the event loop runs: at once when the handler waits on
      * something asynchronous, such as a NATS call, and only after the handler returns when it does plain PHP
-     * work, in which case ack_wait has to cover the handler instead. During such an asynchronous wait the
-     * alarm's handler itself, and so this call, can come up to a second late: the driver of the `event`
-     * extension does not let PHP run it before the loop wakes, which the timer of
-     * {@see startWakingTheEventLoop()} makes it do once a second (#251). For the same reason nothing is dialled
+     * work, in which case ack_wait has to cover the handler instead. For the same reason nothing is dialled
      * or checked first, and a transport without a connection sends nothing.
+     *
+     * While the handler waits on something asynchronous, the alarm's handler itself, and so this call, can come
+     * up to a second late: the driver of the `event` extension does not let PHP run it before the loop wakes,
+     * which the timer of {@see startWakingTheEventLoop()} makes it do once a second (#251).
      *
      * @throws LogicException If the envelope lacks a TransportMessageIdStamp
      */
