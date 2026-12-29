@@ -159,7 +159,9 @@ apply only with the option on.
   deadline is also a JetStream 408, distinguished by the prefix `No messages received within
   timeout`. It triggers a check next time. A server-answered empty pull counts as connection use.
 - **Delivery identity:** outgoing `TransportMessageIdStamp` is a UUID; incoming it holds the
-  JetStream reply/ACK subject. ACK, reject and keepalive depend on that incoming token. Messages
+  JetStream reply/ACK subject. ACK, reject and keepalive depend on that incoming token. A listed
+  envelope (`all()`, `find()`) has its stream sequence there instead: `ack()` and `reject()` delete
+  it by that sequence, and `keepalive()` sends nothing (#252). Messages
   without it are skipped. A server marker (an empty body with a `Nats-Marker-Reason` header, ADR-43) is TERMed; every
   other message is decoded, one with an empty body too, as a serializer may encode a message to it (#245).
   A decode failure (a `MessageDecodingFailedException`) is handled as Symfony's own transports
