@@ -108,6 +108,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "Upgrading from 5.18.2"). Without the option a worker ends as before. The README's new section on
   `cooldown_strategy` has a configuration, what a dial costs the worker's other transports, and what the option does
   not cover. Tested by the new `FailedGetTest`, through Symfony's Worker too, and by `examples/inbox-prefix.php`.
+- `keepalive()` of an envelope that `all()` or `find()` read from the stream sends nothing (#252). It took the
+  envelope's id, the stream sequence, for a delivery's reply subject and published `+WPI` to the subject `1`, `2`
+  and so on: a permission violation for a user limited to its own subjects, a stray message otherwise. Symfony's
+  change symfony/symfony#70439 makes `messenger:failed:retry --keepalive` call `keepalive()` for such an envelope.
+  No Symfony release out today has it. Tested by `ListableReceiverTest`.
 
 ### Testing & CI
 
