@@ -138,6 +138,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `NATS_TEST_CLUSTER_REFORMS` times (default 2) when they do not: nats-server 2.10.29 can bootstrap such a group
   with a leader that never grows past two peers. Giving up fails "Start NATS servers" once, before Behat and the
   examples run, with one diagnostic line per server; the workflow file does not change.
+- **The Behat scenario of a delivery nobody settled no longer fails when its first run starts late (#258).** It
+  asked for at least 1000 ms from the first run to the second, but `ack_wait: 1` counts from the delivery, so a first
+  run that started late after its delivery made the wait a little shorter (999 ms). `nats_retry_via.feature` now asks
+  for 900 ms, and the scenario still fails when the wait is lost.
 
 ### Documentation
 

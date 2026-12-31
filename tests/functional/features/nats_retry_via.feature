@@ -109,7 +109,9 @@ Feature: Symfony's retries carried out by NATS (retry_via: nak)
     And the failure transport should contain 0 messages
 
   # A worker that dies while it handles a message settles nothing: the delivery comes back after ack_wait, and the
-  # transport counts it as a retry, so with max_retries 1 Symfony gives up on the second run.
+  # transport counts it as a retry, so with max_retries 1 Symfony gives up on the second run. ack_wait counts from the
+  # delivery and the wait is measured from run to run, so a first run that starts late after its delivery makes the
+  # wait a little shorter than ack_wait: the step asks for 900 ms of the 1 s (#258).
   @retry-via
   Scenario: A delivery nobody settled comes back after ack_wait and counts as a retry
     Given I have a messenger transport configured with "stream_max_age=900&retry_via=nak&ack_wait=1", the retry strategy "{ max_retries: 1, delay: 100, multiplier: 1, jitter: 0 }" and a failure transport
@@ -120,7 +122,7 @@ Feature: Symfony's retries carried out by NATS (retry_via: nak)
     And I start a messenger consumer that stops after 1 delivery
     And I wait for the consumer to finish or timeout
     Then the always-failing message should have been attempted 2 times
-    And the retries of the failing message should have waited at least "1000" ms, and less than 5 s more
+    And the retries of the failing message should have waited at least "900" ms, and less than 5 s more
     And the failure transport should contain 1 message
 
   # 10^13 ms is past the longest delay the client can send, 2^63 ns: the transport cuts it there, and the server holds
