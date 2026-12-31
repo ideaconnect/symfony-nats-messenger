@@ -62,6 +62,9 @@ use Symfony\Component\Messenger\EventListener\DispatchOnFailureListener;
 use Symfony\Component\Messenger\EventListener\SendFailedMessageForRetryListener;
 use Symfony\Component\Messenger\EventListener\SendFailedMessageToFailureTransportListener;
 use Symfony\Component\Messenger\EventListener\StopWorkerOnMessageLimitListener;
+use Symfony\Component\Messenger\Handler\Acknowledger;
+use Symfony\Component\Messenger\Handler\BatchHandlerInterface;
+use Symfony\Component\Messenger\Handler\BatchHandlerTrait;
 use Symfony\Component\Messenger\Handler\HandlerDescriptor;
 use Symfony\Component\Messenger\Handler\HandlersLocator;
 use Symfony\Component\Messenger\MessageBus;
@@ -1673,6 +1676,106 @@ final class NatsTransportTest extends TestCase
             ['ack', $firstDelivery],
             ['ack', $secondDelivery],
         ], $settled);
+    }
+
+    /**
+     * A batch handler (Symfony's BatchHandlerInterface) leaves a message unacknowledged until its batch is
+     * processed, the Worker goes on pulling meanwhile, and NATS counts ack_wait for the message all that time,
+     * so a keepalive has to cover it (the README's "Long-Running Handlers"). Through Symfony's Worker, with a
+     * batch size of 3 and three pulls of one message each, every pull calling `$worker->keepalive(null)` before
+     * it returns: each keepalive sends an in-progress acknowledgement for every message the batch holds by then,
+     * and the three are acknowledged only after the batch was processed.
+     */
+    public function testKeepaliveThroughTheWorkerCoversEveryMessageABatchHandlerHolds(): void
+    {
+        $deliveries = [
+            '$JS.ACK.test-stream.client.1.1.1.0.0',
+            '$JS.ACK.test-stream.client.1.2.2.0.0',
+            '$JS.ACK.test-stream.client.1.3.3.0.0',
+        ];
+
+        $worker = null;
+        $pulls = 0;
+        $jetStream = $this->createStub(JetStreamContext::class);
+        $jetStream->method('fetchBatch')->willReturnCallback(static function () use (&$worker, &$pulls, $deliveries): Future {
+            $replyTo = $deliveries[$pulls++] ?? null;
+            $worker->keepalive(null);
+
+            return Future::complete($replyTo === null ? [] : [
+                new NatsMessage(subject: 'test-topic', sid: 1, replyTo: $replyTo, payload: 'p'),
+            ]);
+        });
+
+        $inProgressByPull = [];
+        $jetStream->method('inProgress')->willReturnCallback(static function (NatsMessage $message) use (&$inProgressByPull, &$pulls): Future {
+            $inProgressByPull[$pulls][] = $message->replyTo;
+
+            return Future::complete();
+        });
+
+        $events = [];
+        foreach (['ack', 'ackSync', 'nak', 'nakWithDelay', 'term'] as $method) {
+            $jetStream->method($method)->willReturnCallback(static function (NatsMessage $message) use (&$events, $method): Future {
+                $events[] = [$method, $message->replyTo];
+
+                return Future::complete();
+            });
+        }
+
+        $processed = static function (int $messages) use (&$events): void {
+            $events[] = ['process', $messages];
+        };
+        $handler = new class ($processed) implements BatchHandlerInterface {
+            use BatchHandlerTrait;
+
+            public function __construct(private readonly \Closure $processed) {}
+
+            public function __invoke(\stdClass $message, ?Acknowledger $ack = null): mixed
+            {
+                return $this->handle($message, $ack);
+            }
+
+            private function process(array $jobs): void
+            {
+                ($this->processed)(\count($jobs));
+                foreach ($jobs as [, $ack]) {
+                    $ack->ack();
+                }
+            }
+
+            private function getBatchSize(): int
+            {
+                return 3;
+            }
+
+            // By default the trait also flushes a batch once its clock has moved a whole second past the last
+            // message, which a run paused at the wrong moment would reach before the batch is full.
+            private function getIdleTimeout(): ?int
+            {
+                return null;
+            }
+        };
+
+        $transport = new RuntimeTestableNatsTransport(self::VALID_DSN, [], $this->decodingSerializer());
+        $transport->setJetStreamContext($jetStream);
+
+        $bus = new MessageBus([new HandleMessageMiddleware(new HandlersLocator([\stdClass::class => [$handler]]))]);
+        $dispatcher = new EventDispatcher();
+        $dispatcher->addSubscriber(new StopWorkerOnMessageLimitListener(3));
+
+        $worker = new Worker(['async' => $transport], $bus, $dispatcher);
+        $worker->run(['sleep' => 0]);
+
+        self::assertSame([
+            2 => [$deliveries[0]],
+            3 => [$deliveries[0], $deliveries[1]],
+        ], $inProgressByPull);
+        self::assertSame([
+            ['process', 3],
+            ['ack', $deliveries[0]],
+            ['ack', $deliveries[1]],
+            ['ack', $deliveries[2]],
+        ], $events);
     }
 
     /**

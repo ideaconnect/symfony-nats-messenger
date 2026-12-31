@@ -141,7 +141,7 @@ scenario-to-test mapping, see [`docs/TESTS.md`](../../docs/TESTS.md) in the repo
 | `nats_auto_setup.feature` | `auto_setup`: the stream and consumer provisioned on the first send, a removed consumer provisioned again by a worker started after it, and no stream provisioned without it |
 | `nats_deduplicate.feature` | `deduplicate`: a message dispatched again with the same deduplication id stored once, distinct messages all stored, and a message routed to two deduplicating transports on one stream stored for each |
 | `nats_idle_connection.feature` | `ping_after_idle`: a message sent after the server dropped the idle connection goes out, and fails without the check |
-| `nats_keepalive.feature` | `messenger:consume --keepalive`: a message handled for longer than `ack_wait` is not redelivered |
+| `nats_keepalive.feature` | `messenger:consume --keepalive`: a message handled for longer than `ack_wait` is not redelivered, and neither are the messages a batch handler holds for longer |
 | `nats_large_messages.feature` | Large messages through one consumer, with the native PHP and the igbinary serializer, and load-balanced across consumers, each processed exactly once |
 | `nats_leaf_node.feature` | A transport on a leaf node: with the hub's JetStream domain it sets up, sends, counts and consumes; without one it meets no JetStream responder |
 | `nats_max_deliver.feature` | `retry_handler: nats` with `max_deliver`: redelivery stops after `max_deliver` attempts, Symfony's retry strategy is ignored, setup warns about an interest stream where the server deletes such a message, and a message stopped at `max_deliver` across a server restart |

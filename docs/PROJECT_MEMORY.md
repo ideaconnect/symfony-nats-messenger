@@ -244,10 +244,11 @@ apply only with the option on.
   signal handler only once something wakes the loop, so a timer wakes it once a second from the first
   message on (#251); `close()` and the destructor end it. From Messenger 8.1.12 on (8.2 included), the
   Worker reads the whole pull before it handles the first message, so the alarm also covers the messages of
-  that pull still waiting for their turn; before, it covers only the message being handled, which still needs
-  `batching: 1` or an `ack_wait` longer than a whole pull. A stop inside a pull (`--limit`, a stop signal)
-  settles only the message in hand: the Worker never registers the rest for keepalive, or clears them from its
-  own bookkeeping once it stops, so none of them is ACKed, NAKed, TERMed or kept alive, on any release.
+  that pull still waiting for their turn; before, it covers only the message being handled and the messages a
+  batch handler holds, so a pull of several still needs `batching: 1` or an `ack_wait` longer than a whole pull.
+  A stop inside a pull (`--limit`, a stop signal) settles only the message in hand: the Worker never registers the
+  rest for keepalive, or clears them from its own bookkeeping once it stops, so none of them is ACKed, NAKed,
+  TERMed or kept alive, on any release.
 - **Deduplication:** `deduplicate` adds a sendable `DeduplicationIdStamp` before encoding.
   An application-supplied stamp works with the option off too. Wire ID is
   `<id>:<subject>:<retry count>`, plus `:failed:<original receiver>` for a failure copy, and last
