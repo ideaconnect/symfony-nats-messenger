@@ -481,6 +481,7 @@ JWT-shaped strings whose claims the test chooses. The failures run with `zend.ex
 |---------|-------|
 | **Every README ` ```php ` block is valid PHP** | `testReadmePhpExampleIsSyntacticallyValid` (data provider, one case per block), `testReadmeContainsThePhpExamplesWeExpect` |
 | **The README names no NKey to paste** | `testTheReadmeNamesNoUsableNkey` (no public key or seed: a server example gets pasted, so a reader must generate their own pair) |
+| **No `nats consumer info` command reads a `state` key** | `testNoConsumerInfoCommandReadsAStateKey` (a consumer's JSON has its counts at the top level, so such a `jq` filter prints null; a stream's JSON has `state`, and `nats stream info` may read it) |
 
 ### Composer Scripts (`tests/unit/ComposerScriptsTest.php`)
 
@@ -1180,7 +1181,7 @@ Every fenced ` ```php ` block in `README.md` is additionally syntax-checked by
 | README Example | Verification |
 |---|---|
 | `nats-server -js` | Environment prerequisite; functional scenarios begin after JetStream is available |
-| `nats stream list/info`, `nats consumer list/info` | Manual NATS CLI inspection; underlying state is covered by Behat scenarios `Setup NATS stream with max age configuration`, `Custom consumer name is registered in JetStream`, and `Complete message flow - send, check stats, consume, verify` |
+| `nats stream list/info`, `nats consumer list/info` | Manual NATS CLI inspection; `testNoConsumerInfoCommandReadsAStateKey` keeps the `jq` filters of `nats consumer info` off a `state` key; underlying state is covered by Behat scenarios `Setup NATS stream with max age configuration`, `Custom consumer name is registered in JetStream`, and `Complete message flow - send, check stats, consume, verify` |
 | Troubleshooting consume/setup command snippets | Manual diagnosis commands; related transport behavior is covered by the setup, consumer, and message-flow scenarios listed above |
 | `composer require idct/symfony-nats-messenger` | Package installation step; the installed library is exercised by the unit and functional suites rather than by a separate installation test |
 | Contributor verification command blocks (`composer test`, `composer test:unit`, `composer test:functional`) | Repository workflow commands used directly to validate changes rather than library runtime behavior |

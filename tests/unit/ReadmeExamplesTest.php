@@ -58,6 +58,19 @@ final class ReadmeExamplesTest extends TestCase
     }
 
     /**
+     * A consumer's JSON has its counts at the top level and no `state` key, unlike a stream's, so a filter that
+     * reads `.state` prints null.
+     */
+    public function testNoConsumerInfoCommandReadsAStateKey(): void
+    {
+        $readme = (string) file_get_contents(self::README);
+        preg_match_all('/^nats consumer info .*\| *jq .*$/m', $readme, $commands);
+
+        self::assertNotEmpty($commands[0], 'The README pipes no `nats consumer info` into jq.');
+        self::assertSame([], preg_grep('/\.state\b/', $commands[0]), "A consumer's JSON has no `state` key.");
+    }
+
+    /**
      * @return iterable<string, array{string}>
      */
     public static function readmePhpBlocksProvider(): iterable

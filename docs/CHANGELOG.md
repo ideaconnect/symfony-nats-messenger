@@ -141,6 +141,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **README: the two `nats consumer info` commands that read a `state` key printed `null` (#256).** A consumer's JSON
+  has its counts at the top level. "View message count" now adds `num_pending` and `num_ack_pending`, which is what
+  `messenger:stats` shows, and "Messages not being consumed" prints the consumer's counters, with a list on how to read
+  them.
 - **docs/TESTS.md after #216 and #218**: the list of surviving mutants adds the bound check of
   `continueTheRunOfPullsThatFoundTheConsumer()` (30 survive, 23 of them equivalent) in a group of its own, which the
   README's summary of the list names too: only a run that lasts exactly the bound tells `<` from `<=`. Four rows that
