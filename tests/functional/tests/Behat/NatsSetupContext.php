@@ -3410,6 +3410,95 @@ class NatsSetupContext implements Context
     }
 
     /**
+     * Configures a transport for the messages of the batch handler, whose consumer redelivers a message that is
+     * not acknowledged within the ack wait, and whose pull that finds no message stays open for the whole max
+     * batch timeout.
+     */
+    #[Given('I have a messenger transport for batched messages with an ack wait of :seconds seconds and a max batch timeout of :timeout seconds')]
+    public function iHaveAMessengerTransportForBatchedMessages(int $seconds, int $timeout): void
+    {
+        $configContent = sprintf(
+            "framework:\n    messenger:\n        transports:\n            test_transport:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900&ack_wait=%d&max_batch_timeout=%d'\n                serializer: 'messenger.transport.native_php_serializer'\n        routing:\n            'App\\Async\\BatchedMessage': test_transport\n",
+            $this->testStreamName,
+            $this->testSubject,
+            $seconds,
+            $timeout
+        );
+
+        file_put_contents(__DIR__ . '/../../config/packages/test_messenger.yaml', $configContent);
+
+        $this->resetSymfonyCache();
+    }
+
+    #[When('I send :count messages to the batch handler')]
+    public function iSendMessagesToTheBatchHandler(int $count): void
+    {
+        $this->messagesSent += $count;
+
+        $sendProcess = new Process(['php', 'bin/console', 'app:send-batched-messages', (string) $count, '--env=test'], __DIR__ . '/../..');
+        $sendProcess->setTimeout(60);
+        $sendProcess->run();
+
+        if (!$sendProcess->isSuccessful()) {
+            throw new \RuntimeException(
+                sprintf(
+                    'Failed to send the batched messages. Exit code: %d. Output: %s. Error: %s',
+                    $sendProcess->getExitCode(),
+                    $sendProcess->getOutput(),
+                    $sendProcess->getErrorOutput()
+                )
+            );
+        }
+    }
+
+    /**
+     * Starts `messenger:consume --keepalive` for a fixed time, however many messages it receives: a batch
+     * handler's messages are not handled until its batch is processed, so a message limit says nothing here.
+     */
+    #[When('I start a messenger consumer with a keepalive every :seconds second that runs for :limit seconds')]
+    public function iStartAMessengerConsumerWithAKeepaliveThatRunsForSeconds(int $seconds, int $limit): void
+    {
+        $command = [
+            'php',
+            'bin/console',
+            'messenger:consume',
+            'test_transport',
+            '--keepalive=' . $seconds,
+            '--time-limit=' . $limit,
+            '--env=test',
+            '-vv'
+        ];
+
+        $process = new Process($command, __DIR__ . '/../..');
+        $process->setTimeout($limit + 60);
+        $process->start();
+
+        $this->consumerProcesses[] = $process;
+    }
+
+    /**
+     * Verifies, from the line the batch handler writes for each batch it processes, that there was one batch and
+     * that it held every message once: a redelivery adds an id to a batch, or starts another one.
+     */
+    #[Then('the batch handler should have processed one batch with each of the :count messages once')]
+    public function theBatchHandlerShouldHaveProcessedOneBatchWithEachMessageOnce(int $count): void
+    {
+        $batchesFile = $this->testFilesDir . '/batches.txt';
+        $batches = file_exists($batchesFile) ? file($batchesFile, FILE_IGNORE_NEW_LINES) : [];
+
+        if ($batches !== [implode(' ', range(1, $count))]) {
+            $consumerOutput = '';
+            foreach ($this->consumerProcesses as $process) {
+                $consumerOutput .= $process->getOutput() . $process->getErrorOutput();
+            }
+
+            throw new \RuntimeException(
+                sprintf("Expected one batch with each of the %d messages once, got %s.\n%s", $count, json_encode($batches), $consumerOutput)
+            );
+        }
+    }
+
+    /**
      * Configures a transport whose every message gets an id JetStream deduplicates it by.
      */
     #[Given('I have a messenger transport configured with deduplication')]
