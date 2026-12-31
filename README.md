@@ -3828,8 +3828,9 @@ nats consumer list my-stream
 # View consumer info
 nats consumer info my-stream my-consumer
 
-# View message count
-nats consumer info my-stream my-consumer --json | jq '.state.num_pending'
+# View message count, as messenger:stats shows it: num_pending (not delivered to a worker yet) plus
+# num_ack_pending (delivered, not acknowledged yet)
+nats consumer info my-stream my-consumer --json | jq '.num_pending + .num_ack_pending'
 ```
 
 ### Manual Message Operations
@@ -3944,9 +3945,24 @@ nats consumer list my-stream
 # View consumer status
 nats consumer info my-stream my-consumer
 
-# Check for errors in consumer
-nats consumer info my-stream my-consumer --json | jq '.state'
+# See what the consumer is doing: run it twice, a few seconds apart
+nats consumer info my-stream my-consumer --json | jq '{num_pending, num_ack_pending, num_redelivered, num_waiting, delivered, ack_floor}'
 ```
+
+How to read the last command:
+
+- `num_pending` above 0, `num_waiting` 0 and `delivered` the same in both runs: no worker is running, or each one is
+  still in a handler.
+- `num_waiting` 0 alone is no fault: it is also 0 while healthy workers go through a backlog.
+- `num_pending` and `num_waiting` both above 0 and `delivered` standing still: workers pull and NATS holds the messages
+  back. Either `num_ack_pending` has reached the consumer's `max_ack_pending`, or the consumer is paused
+  (`nats consumer pause`, NATS 2.11 and later).
+- `num_redelivered` counts messages delivered more than once and not acknowledged yet. They come from a NAK
+  (`retry_via: nak`, `retry_handler: nats`), a handler that outlasts `ack_wait`, or a worker that died. With the default
+  retries it stays 0 when a handler fails: look in the worker's log and the failure transport.
+
+> **Tested by:** `testNoConsumerInfoCommandReadsAStateKey` (no `jq` filter of a consumer command reads a `state` key).
+> The readings were measured by hand on nats-server 2.15.3 and 2.10.29, the paused consumer on 2.15.3 only.
 
 **Messages stuck in pending**
 ```bash
