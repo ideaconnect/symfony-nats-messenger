@@ -1996,8 +1996,9 @@ NATS that the message is still in progress, which restarts its `ack_wait`.
 From Symfony Messenger 8.1.12 on (8.2 included), each alarm covers the message being handled and the messages
 of the same pull that still wait for their turn: the Worker reads the whole pull before it handles the first
 message (see [Batching Explained](#batching-explained)) and keeps everything it already pulled alive. On every
-earlier release (7.4, 8.0, and 8.1.0 to 8.1.11), it covers only the message being handled. So before 8.1.12,
-with `batching` above 1, set an `ack_wait` longer than a whole pull takes, or use `batching: 1`.
+earlier release (7.4, 8.0, and 8.1.0 to 8.1.11), it covers only the message being handled and the messages a
+batch handler holds. So before 8.1.12, with `batching` above 1, set an `ack_wait` longer than a whole pull takes,
+or use `batching: 1`.
 
 ```bash
 symfony console messenger:consume nats_transport --keepalive=10
@@ -2012,15 +2013,31 @@ the event loop runs:
   a message to a NATS transport, or amphp-based I/O - lets it out at once, or up to a second late when an event
   loop extension such as `event` is loaded. PHP runs the signal handler there only once something wakes the event
   loop, so the transport wakes it once a second, from the first message it receives until `close()`.
-- **A handler that only blocks** - plain PHP work, or blocking calls such as PDO queries or curl requests -
-  lets it out only once it returns, too late to restart the timer. For such a handler, set `ack_wait` longer
-  than its longest run instead; with `batching` above 1, make it cover a whole pull too, the setting that is
-  safe on every release.
+- **A handler that only blocks**, in a worker without `--concurrency` - plain PHP work, or blocking calls such as
+  PDO queries or curl requests - lets it out only once it returns, too late to restart the timer. For such a
+  handler, set `ack_wait` longer than its longest run instead; with `batching` above 1, make it cover a whole pull
+  too, the setting that is safe on every release.
 
 Keep `ack_wait` well above the keepalive interval plus that second, so a keepalive that goes out a little late
 still arrives in time.
 
-> **Tested by:** `testKeepaliveSendsInProgressForReplyToken`, `testKeepaliveFromASignalHandlerQueuesTheAcknowledgementInsteadOfWaiting`, `testKeepaliveDoesNotWaitForTheAcknowledgement`, `testKeepaliveWithoutAConnectionSendsNothingAndDoesNotDial`, `testKeepaliveWhoseAcknowledgementFailsRaisesNoUnhandledError`, `testKeepaliveThroughTheWorkerCoversTheWholePullFromMessenger8112On`, `testTheFirstMessageStartsOneUnreferencedTimerAndAnEmptyPullNone`, `testCloseEndsTheTimerAndTheNextMessageStartsAnother`, `testCloseEndsTheTimerOfATransportThatLostItsConnection`, `testATransportOutOfScopeLeavesNoTimer`, `testATransportThatOnlySendsHasNoTimer`, `testWithTheEventExtensionAnAlarmDuringOneLongWaitReachesKeepalive` (`KeepaliveTimerTest`), Behat scenario `A message handled for longer than ack_wait is not redelivered while keepalive runs`
+**Batch handlers** (Symfony's `BatchHandlerInterface`) acknowledge a message only when its batch is processed,
+and the worker goes on pulling until then. `ack_wait` runs for every message the batch holds. A batch stays open
+until it is full or a pull comes back empty (from Messenger 7.4.7, 8.0.7 and 8.1 on, the Worker also processes it
+30 seconds after the last message joined it). So a steady trickle, or other messages on the same transport, can
+keep it open past `ack_wait`. NATS then delivers its messages again, to the same worker too, and the handler gets
+them twice, often within one batch. The transport's default options are enough for this: with `ack_wait` at its
+30 seconds, a batch size of 100 and a message every 0.4 s do it. Each extra delivery counts against `max_deliver`.
+Either run the worker with `--keepalive`, which covers every message the batch holds, or set `ack_wait` above the
+longest time a batch can stay open plus the run of `process()`. A `process()` that only blocks holds the keepalive
+back, so `ack_wait` has to be above its run with `--keepalive` too.
+
+**With `--concurrency`** (Messenger 8.2) child processes run the handlers, and the worker acknowledges a finished
+message only when the pull in progress ends, up to [`max_batch_timeout`](#batch-timeout) later. Set `ack_wait`
+above the handler's longest run plus `max_batch_timeout`, or use `--keepalive`. Here `--keepalive` also covers a
+handler that only blocks, a batch handler's `process()` included, because the worker's own process sends it.
+
+> **Tested by:** `testKeepaliveSendsInProgressForReplyToken`, `testKeepaliveFromASignalHandlerQueuesTheAcknowledgementInsteadOfWaiting`, `testKeepaliveDoesNotWaitForTheAcknowledgement`, `testKeepaliveWithoutAConnectionSendsNothingAndDoesNotDial`, `testKeepaliveWhoseAcknowledgementFailsRaisesNoUnhandledError`, `testKeepaliveThroughTheWorkerCoversTheWholePullFromMessenger8112On`, `testKeepaliveThroughTheWorkerCoversEveryMessageABatchHandlerHolds`, `testTheFirstMessageStartsOneUnreferencedTimerAndAnEmptyPullNone`, `testCloseEndsTheTimerAndTheNextMessageStartsAnother`, `testCloseEndsTheTimerOfATransportThatLostItsConnection`, `testATransportOutOfScopeLeavesNoTimer`, `testATransportThatOnlySendsHasNoTimer`, `testWithTheEventExtensionAnAlarmDuringOneLongWaitReachesKeepalive` (`KeepaliveTimerTest`), Behat scenarios `A message handled for longer than ack_wait is not redelivered while keepalive runs` and `Messages a batch handler holds past ack_wait are not redelivered while keepalive runs`. The `--concurrency` part was measured by hand on Messenger 8.2.3 and nats-server 2.15.4.
 
 ## Important: Consumer Strategies
 
@@ -2121,7 +2138,9 @@ From Messenger 8.1 on, the Worker passes its `fetch_size` (the `messenger:consum
 pull waits up to [`max_batch_timeout`](#batch-timeout) for its messages. To take more per call, set `batching`.
 On Messenger 8.2, `--concurrency` sets the fetch size to the same value unless `--fetch-size` is given
 ([`ConsumeMessagesCommand.php`](https://github.com/symfony/messenger/blob/v8.2.0/Command/ConsumeMessagesCommand.php#L388)
-at `v8.2.0`); read there, not tested.
+at `v8.2.0`), and that changes no pull: with `--concurrency=4` and the default `batching`, every pull still asked for
+one message (seen in the server's trace on 8.2.3). For what `--concurrency` means for `ack_wait`, see
+[Long-Running Handlers](#long-running-handlers---keepalive).
 
 ```yaml
 options:

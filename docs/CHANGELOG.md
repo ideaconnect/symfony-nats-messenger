@@ -145,6 +145,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `continueTheRunOfPullsThatFoundTheConsumer()` (30 survive, 23 of them equivalent) in a group of its own, which the
   README's summary of the list names too: only a run that lasts exactly the bound tells `<` from `<=`. Four rows that
   said `main` for the code before a fix name the release instead: 5.18.0, 5.18.1 or 5.11.1 (#224).
+- **README, "Long-Running Handlers": batch handlers and `--concurrency` (#255)**: a Symfony batch handler leaves
+  its messages unacknowledged until the batch is processed, so a batch open past `ack_wait` gets them delivered and
+  handled again, also with the transport's default options; run such a worker with `--keepalive` or raise `ack_wait`.
+  With `--concurrency` a finished message is acknowledged only when the pull in progress ends, so `ack_wait` has to
+  be above the handler's longest run plus `max_batch_timeout`, and `--keepalive` there covers a handler that only
+  blocks too. A unit test and a Behat scenario hold the keepalive of a batch.
 - **STRUCTURE.md names every interface the transport implements**: the "Symfony side" bullet adds
   `KeepaliveReceiverInterface` and `CloseableTransportInterface` and what they plug into
   (`messenger:consume --keepalive` and the Worker's `close()` when it stops), as the README, AGENTS.md and CLAUDE.md
