@@ -1996,9 +1996,9 @@ NATS that the message is still in progress, which restarts its `ack_wait`.
 From Symfony Messenger 8.1.12 on (8.2 included), each alarm covers the message being handled and the messages
 of the same pull that still wait for their turn: the Worker reads the whole pull before it handles the first
 message (see [Batching Explained](#batching-explained)) and keeps everything it already pulled alive. On every
-earlier release (7.4, 8.0, and 8.1.0 to 8.1.11), it covers only the message being handled and the messages a
-batch handler holds. So before 8.1.12, with `batching` above 1, set an `ack_wait` longer than a whole pull takes,
-or use `batching: 1`.
+earlier release (7.4, 8.0, and 8.1.0 to 8.1.11), it does not cover those that still wait. So before 8.1.12, with
+`batching` above 1, set an `ack_wait` longer than a whole pull takes, or use `batching: 1`. On every release it
+also covers the messages a batch handler holds.
 
 ```bash
 symfony console messenger:consume nats_transport --keepalive=10
@@ -2023,21 +2023,24 @@ still arrives in time.
 
 **Batch handlers** (Symfony's `BatchHandlerInterface`) acknowledge a message only when its batch is processed,
 and the worker goes on pulling until then. `ack_wait` runs for every message the batch holds. A batch stays open
-until it is full or a pull comes back empty (from Messenger 7.4.7, 8.0.7 and 8.1 on, the Worker also processes it
-30 seconds after the last message joined it). So a steady trickle, or other messages on the same transport, can
-keep it open past `ack_wait`. NATS then delivers its messages again, to the same worker too, and the handler gets
-them twice, often within one batch. The transport's default options are enough for this: with `ack_wait` at its
+until it is full or a pull comes back empty. From Messenger 8.1 on, an empty pull closes it only once its last
+message is as old as the handler's `getIdleTimeout()`: 1 second by default, and never with `null`. As long as no
+pull comes back empty, the Worker also processes a batch 30 seconds after its last message (from Messenger 7.4.7,
+8.0.7 and 8.1 on). So a steady trickle, other messages on the same transport, or a longer idle timeout can keep it
+open past `ack_wait`. NATS then delivers its messages again, to the same worker too, and the handler gets them
+twice, often within one batch. The transport's default options are enough for this: with `ack_wait` at its
 30 seconds, a batch size of 100 and a message every 0.4 s do it. Each extra delivery counts against `max_deliver`.
 Either run the worker with `--keepalive`, which covers every message the batch holds, or set `ack_wait` above the
-longest time a batch can stay open plus the run of `process()`. A `process()` that only blocks holds the keepalive
-back, so `ack_wait` has to be above its run with `--keepalive` too.
+longest time a batch can stay open plus the run of `process()`. With a `null` idle timeout there is no longest
+time, so such a handler needs `--keepalive`. A `process()` that only blocks holds the keepalive back, so `ack_wait`
+has to be above its run with `--keepalive` too.
 
 **With `--concurrency`** (Messenger 8.2) child processes run the handlers, and the worker acknowledges a finished
 message only when the pull in progress ends, up to [`max_batch_timeout`](#batch-timeout) later. Set `ack_wait`
 above the handler's longest run plus `max_batch_timeout`, or use `--keepalive`. Here `--keepalive` also covers a
 handler that only blocks, a batch handler's `process()` included, because the worker's own process sends it.
 
-> **Tested by:** `testKeepaliveSendsInProgressForReplyToken`, `testKeepaliveFromASignalHandlerQueuesTheAcknowledgementInsteadOfWaiting`, `testKeepaliveDoesNotWaitForTheAcknowledgement`, `testKeepaliveWithoutAConnectionSendsNothingAndDoesNotDial`, `testKeepaliveWhoseAcknowledgementFailsRaisesNoUnhandledError`, `testKeepaliveThroughTheWorkerCoversTheWholePullFromMessenger8112On`, `testKeepaliveThroughTheWorkerCoversEveryMessageABatchHandlerHolds`, `testTheFirstMessageStartsOneUnreferencedTimerAndAnEmptyPullNone`, `testCloseEndsTheTimerAndTheNextMessageStartsAnother`, `testCloseEndsTheTimerOfATransportThatLostItsConnection`, `testATransportOutOfScopeLeavesNoTimer`, `testATransportThatOnlySendsHasNoTimer`, `testWithTheEventExtensionAnAlarmDuringOneLongWaitReachesKeepalive` (`KeepaliveTimerTest`), Behat scenarios `A message handled for longer than ack_wait is not redelivered while keepalive runs` and `Messages a batch handler holds past ack_wait are not redelivered while keepalive runs`. The `--concurrency` part was measured by hand on Messenger 8.2.3 and nats-server 2.15.4.
+> **Tested by:** `testKeepaliveSendsInProgressForReplyToken`, `testKeepaliveFromASignalHandlerQueuesTheAcknowledgementInsteadOfWaiting`, `testKeepaliveDoesNotWaitForTheAcknowledgement`, `testKeepaliveWithoutAConnectionSendsNothingAndDoesNotDial`, `testKeepaliveWhoseAcknowledgementFailsRaisesNoUnhandledError`, `testKeepaliveThroughTheWorkerCoversTheWholePullFromMessenger8112On`, `testKeepaliveThroughTheWorkerCoversEveryMessageABatchHandlerHolds`, `testTheFirstMessageStartsOneUnreferencedTimerAndAnEmptyPullNone`, `testCloseEndsTheTimerAndTheNextMessageStartsAnother`, `testCloseEndsTheTimerOfATransportThatLostItsConnection`, `testATransportOutOfScopeLeavesNoTimer`, `testATransportThatOnlySendsHasNoTimer`, `testWithTheEventExtensionAnAlarmDuringOneLongWaitReachesKeepalive` (`KeepaliveTimerTest`), Behat scenarios `A message handled for longer than ack_wait is not redelivered while keepalive runs` and `Messages a batch handler holds past ack_wait are not redelivered while keepalive runs`. The idle timeout and the `--concurrency` part were measured by hand on Messenger 8.2.3 and nats-server 2.15.4.
 
 ## Important: Consumer Strategies
 
@@ -2139,7 +2142,7 @@ pull waits up to [`max_batch_timeout`](#batch-timeout) for its messages. To take
 On Messenger 8.2, `--concurrency` sets the fetch size to the same value unless `--fetch-size` is given
 ([`ConsumeMessagesCommand.php`](https://github.com/symfony/messenger/blob/v8.2.0/Command/ConsumeMessagesCommand.php#L388)
 at `v8.2.0`), and that changes no pull: with `--concurrency=4` and the default `batching`, every pull still asked for
-one message (seen in the server's trace on 8.2.3). For what `--concurrency` means for `ack_wait`, see
+one message (seen in the server's trace on Messenger 8.2.3). For what `--concurrency` means for `ack_wait`, see
 [Long-Running Handlers](#long-running-handlers---keepalive).
 
 ```yaml
